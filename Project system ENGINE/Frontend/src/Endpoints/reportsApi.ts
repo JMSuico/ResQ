@@ -210,6 +210,9 @@ export interface AlertItem {
   isRead: boolean;
   hasImage: boolean;
   imageUrl?: string | null;
+  targetAudience?: string | null;
+  targetUnit?: string | null;
+  reporterId?: string | null;
 }
 
 export interface EmergencyBroadcastPayload {

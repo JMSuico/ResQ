@@ -320,7 +320,8 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         string workspaceName = ResolveWorkspaceName();
         string apiBaseUrl = ResolveConfigValue("Roboflow:ApiUrl", "ROBOFLOW_API_URL", RoboflowPretrainedDatasets.ServerlessBaseUrl).TrimEnd('/');
         bool hasWorkflow = !string.IsNullOrWhiteSpace(workspaceName) && !string.IsNullOrWhiteSpace(workflowId);
-        bool usePythonSdk = ResolveUsePythonSdk() && hasWorkflow;
+        bool hasModelEndpoint = !string.IsNullOrWhiteSpace(modelEndpointPath);
+        bool usePythonSdk = ResolveUsePythonSdk() && (hasWorkflow || hasModelEndpoint);
 
         RoboflowWorkflowDetectionResult? onlineResult = null;
         if (usePythonSdk)
@@ -330,6 +331,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 apiKey,
                 workspaceName,
                 workflowId,
+                modelEndpointPath,
                 classes,
                 useCache,
                 taskType,
@@ -501,59 +503,42 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         CancellationToken ct)
     {
         string cleanedPath = modelEndpointPath.Trim().TrimStart('/');
-        string endpointUrl = $"{apiBaseUrl}/{cleanedPath}";
         string base64Image = Convert.ToBase64String(input.ImageBytes);
+        string[] candidateUrls =
+        [
+            $"{apiBaseUrl}/{cleanedPath}",
+            $"{apiBaseUrl}/{cleanedPath}?api_key={Uri.EscapeDataString(apiKey)}",
+            $"https://detect.roboflow.com/{cleanedPath}?api_key={Uri.EscapeDataString(apiKey)}"
+        ];
 
         try
         {
-            using var request = CreateHeaderAuthRequest(
-                HttpMethod.Post,
-                endpointUrl,
-                apiKey,
-                new StringContent(base64Image, Encoding.UTF8, "application/x-www-form-urlencoded"));
-
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
 
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, timeoutCts.Token);
-            string responseJson = await response.Content.ReadAsStringAsync(timeoutCts.Token);
-
-            if (!response.IsSuccessStatusCode && (int)response.StatusCode is 400 or 415)
+            foreach (string endpointUrl in candidateUrls.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                using var jsonReq = CreateHeaderAuthRequest(
-                    HttpMethod.Post,
-                    endpointUrl,
-                    apiKey,
-                    new StringContent(
-                        JsonSerializer.Serialize(new { image = new { type = "base64", value = base64Image } }),
-                        Encoding.UTF8,
-                        "application/json"));
-
-                using HttpResponseMessage jsonResp = await _httpClient.SendAsync(jsonReq, timeoutCts.Token);
-                responseJson = await jsonResp.Content.ReadAsStringAsync(timeoutCts.Token);
-                if (!jsonResp.IsSuccessStatusCode)
+                string? responseJson = await TrySendDatasetModelRequestAsync(endpointUrl, apiKey, base64Image, timeoutCts.Token);
+                if (!string.IsNullOrWhiteSpace(responseJson))
                 {
-                    return null;
+                    List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes);
+                    return BuildOnlineResult(
+                        taskType,
+                        datasetSlug,
+                        classes,
+                        ttlSeconds,
+                        transportMode: endpointUrl.Contains("api_key=", StringComparison.OrdinalIgnoreCase)
+                            ? "SERVERLESS_PRETRAINED_MODEL_HEADER_AND_KEY"
+                            : "SERVERLESS_PRETRAINED_MODEL_HEADER",
+                        predictions,
+                        responseJson);
                 }
             }
-            else if (!response.IsSuccessStatusCode)
-            {
-                _logger.LogWarning(
-                    "Roboflow pretrained dataset model {ModelPath} returned HTTP {StatusCode}.",
-                    cleanedPath,
-                    (int)response.StatusCode);
-                return null;
-            }
 
-            List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes);
-            return BuildOnlineResult(
-                taskType,
-                datasetSlug,
-                classes,
-                ttlSeconds,
-                transportMode: "SERVERLESS_PRETRAINED_MODEL_HEADER",
-                predictions,
-                responseJson);
+            _logger.LogWarning(
+                "Roboflow pretrained dataset model {ModelPath} returned no successful response across serverless/detect endpoints.",
+                cleanedPath);
+            return null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -566,11 +551,52 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         }
     }
 
+    private async Task<string?> TrySendDatasetModelRequestAsync(
+        string endpointUrl,
+        string apiKey,
+        string base64Image,
+        CancellationToken ct)
+    {
+        using var request = CreateHeaderAuthRequest(
+            HttpMethod.Post,
+            endpointUrl,
+            apiKey,
+            new StringContent(base64Image, Encoding.UTF8, "application/x-www-form-urlencoded"));
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
+        string responseJson = await response.Content.ReadAsStringAsync(ct);
+        if (response.IsSuccessStatusCode)
+        {
+            return responseJson;
+        }
+
+        if ((int)response.StatusCode is 400 or 415)
+        {
+            using var jsonReq = CreateHeaderAuthRequest(
+                HttpMethod.Post,
+                endpointUrl,
+                apiKey,
+                new StringContent(
+                    JsonSerializer.Serialize(new { image = new { type = "base64", value = base64Image } }),
+                    Encoding.UTF8,
+                    "application/json"));
+
+            using HttpResponseMessage jsonResp = await _httpClient.SendAsync(jsonReq, ct);
+            if (jsonResp.IsSuccessStatusCode)
+            {
+                return await jsonResp.Content.ReadAsStringAsync(ct);
+            }
+        }
+
+        return null;
+    }
+
     private async Task<RoboflowWorkflowDetectionResult?> TryExecuteViaPythonSdkAsync(
         string apiBaseUrl,
         string apiKey,
         string workspaceName,
         string workflowId,
+        string? modelEndpointPath,
         string classes,
         bool useCache,
         string taskType,
@@ -589,9 +615,9 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             return null;
         }
 
-        string pythonExe = File.Exists("/opt/roboflow-venv/bin/python")
-            ? "/opt/roboflow-venv/bin/python"
-            : "python3";
+        string pythonExe = ResolvePythonExecutablePath();
+        string cleanedModelId = (modelEndpointPath ?? string.Empty).Trim().TrimStart('/');
+        bool hasWorkflow = !string.IsNullOrWhiteSpace(workspaceName) && !string.IsNullOrWhiteSpace(workflowId);
 
         string tempFile = Path.Combine(Path.GetTempPath(), $"rf_{Guid.NewGuid():N}.jpg");
         try
@@ -608,10 +634,18 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             psi.ArgumentList.Add(scriptPath);
             psi.ArgumentList.Add("--api-url");
             psi.ArgumentList.Add(apiBaseUrl);
-            psi.ArgumentList.Add("--workspace");
-            psi.ArgumentList.Add(workspaceName);
-            psi.ArgumentList.Add("--workflow");
-            psi.ArgumentList.Add(workflowId);
+            if (hasWorkflow)
+            {
+                psi.ArgumentList.Add("--workspace");
+                psi.ArgumentList.Add(workspaceName);
+                psi.ArgumentList.Add("--workflow");
+                psi.ArgumentList.Add(workflowId);
+            }
+            else if (!string.IsNullOrWhiteSpace(cleanedModelId))
+            {
+                psi.ArgumentList.Add("--model-id");
+                psi.ArgumentList.Add(cleanedModelId);
+            }
             psi.ArgumentList.Add("--image");
             psi.ArgumentList.Add(tempFile);
             psi.ArgumentList.Add("--classes");
@@ -641,7 +675,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 datasetSlug,
                 classes,
                 ttlSeconds,
-                transportMode: "INFERENCE_SDK_PYTHON_HEADER",
+                transportMode: hasWorkflow ? "INFERENCE_SDK_PYTHON_HEADER" : "INFERENCE_SDK_PYTHON_MODEL_HEADER",
                 predictions,
                 stdout);
         }
@@ -661,6 +695,22 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 // Ignore temp cleanup failure.
             }
         }
+    }
+
+    private string ResolvePythonExecutablePath()
+    {
+        string configured = ResolveConfigValue("Roboflow:PythonExecutablePath", "ROBOFLOW_PYTHON_EXE", string.Empty);
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured;
+        }
+
+        if (File.Exists("/opt/roboflow-venv/bin/python"))
+        {
+            return "/opt/roboflow-venv/bin/python";
+        }
+
+        return OperatingSystem.IsWindows() ? "python" : "python3";
     }
 
     private static RoboflowWorkflowDetectionResult BuildOnlineResult(

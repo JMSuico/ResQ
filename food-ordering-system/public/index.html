@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#171717"><title>BiteHub | Food Ordering</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar"><a class="brand" href="#"><span class="brand-mark">B</span> bite<span>hub.</span></a>
+  <nav><a href="#menu">Menu</a><a href="#how">How it works</a></nav>
+  <div class="top-actions"><button class="icon-btn" id="trackOpen">Track order</button><button class="cart-pill" id="cartOpen">🛒 <span>Cart</span><b id="cartCount">0</b></button></div>
+</header>
+<main>
+<section class="hero">
+  <div class="hero-copy"><span class="eyebrow">FRESHLY MADE · DELIVERED WITH LOVE</span>
+    <h1>Good food.<br><em>Good mood.</em></h1>
+    <p>Your cravings called. Explore our menu, choose your favorites, and let the good stuff come to you.</p>
+    <a class="primary-btn" href="#menu">Explore menu <span>↗</span></a>
+    <div class="hero-meta"><div><strong>4.9/5</strong><small>Customer rating</small></div><div><strong>30–45 min</strong><small>Estimated delivery</small></div><div><strong>Fresh daily</strong><small>Made to order</small></div></div>
+  </div>
+  <div class="hero-art"><div class="hero-image"></div><div class="floating-note"><span>🔥</span><div><b>Made fresh</b><small>Just for you</small></div></div><div class="hero-sticker">HUNGRY?<br>WE GOT YOU.</div></div>
+</section>
+<section class="menu-section" id="menu">
+  <div class="section-head"><div><span class="eyebrow">WHAT'S COOKING</span><h2>Our <em>menu</em></h2><p>Big flavors, happy prices. Find your next favorite.</p></div>
+    <label class="search"><span>⌕</span><input id="searchInput" placeholder="Search dishes..."></label></div>
+  <div class="filters" id="filters"></div><div class="menu-grid" id="menuGrid"><div class="loading">Loading delicious things...</div></div>
+</section>
+<section class="how-section" id="how"><span class="eyebrow">SIMPLE AS 1, 2, 3</span><h2>Cravings made <em>easy.</em></h2>
+  <div class="steps"><article><span>01</span><h3>Pick your favorites</h3><p>Browse our menu and add whatever makes you happy.</p></article><article><span>02</span><h3>Place your order</h3><p>Choose pickup or delivery and tell us where to send it.</p></article><article><span>03</span><h3>Enjoy every bite</h3><p>We prepare your food fresh. You enjoy the goodness.</p></article></div>
+</section>
+</main>
+<footer><a class="brand" href="#"><span class="brand-mark">B</span> bite<span>hub.</span></a><p>Made with ♥ for hungry people.</p><small>© 2026 BiteHub Food Ordering</small></footer>
+
+<div class="overlay" id="cartOverlay"></div><aside class="drawer" id="cartDrawer"><div class="drawer-head"><div><span class="eyebrow">YOUR ORDER</span><h2>Your cart</h2></div><button class="close-btn" id="cartClose">×</button></div><div id="cartItems" class="cart-items"></div><div class="cart-bottom"><div class="subtotal"><span>Subtotal</span><b id="cartSubtotal">₱0.00</b></div><p class="muted">Delivery fee is calculated at checkout.</p><button class="primary-btn full" id="checkoutOpen">Continue to checkout <span>→</span></button></div></aside>
+
+<div class="modal-wrap" id="checkoutModal"><div class="modal"><button class="close-btn modal-close" data-close="checkoutModal">×</button><span class="eyebrow">ALMOST THERE</span><h2>Checkout</h2><form id="checkoutForm">
+  <div class="form-grid"><label>Full name<input name="customerName" required maxlength="120" placeholder="Your name"></label><label>Phone number<input name="phone" required maxlength="30" placeholder="09XX XXX XXXX"></label></div>
+  <label>Order type<select name="orderType" id="orderType"><option>Pickup</option><option>Delivery</option></select></label>
+  <label id="addressWrap" class="hidden">Delivery address<textarea name="address" rows="2" placeholder="House no., street, barangay, city"></textarea></label>
+  <label>Payment method<select name="paymentMethod"><option>Cash</option><option>GCash</option></select></label>
+  <label>Order notes <small>(optional)</small><textarea name="notes" rows="2" placeholder="Special instructions..."></textarea></label>
+  <div class="checkout-total"><span>Estimated total</span><b id="checkoutTotal">₱0.00</b></div><button class="primary-btn full" type="submit" id="placeOrder">Place my order <span>→</span></button>
+</form></div></div>
+
+<div class="modal-wrap" id="successModal"><div class="modal success-modal"><div class="success-icon">✓</div><span class="eyebrow">ORDER RECEIVED</span><h2>You're all set!</h2><p>Your order has been sent to the kitchen. Keep this code to check its status.</p><div class="order-code" id="successCode"></div><h3 id="successTotal"></h3><button class="primary-btn full" id="successTrack">Track my order</button><button class="text-btn" data-close="successModal">Back to menu</button></div></div>
+
+<div class="modal-wrap" id="trackModal"><div class="modal"><button class="close-btn modal-close" data-close="trackModal">×</button><span class="eyebrow">ORDER UPDATES</span><h2>Track your order</h2><form id="trackForm"><label>Order code<input name="code" required placeholder="e.g. BH12345678AB"></label><button class="primary-btn full">Find my order</button></form><div id="trackResult"></div></div></div>
+
+<div class="modal-wrap" id="adminModal"><div class="modal admin-modal"><button class="close-btn modal-close" data-close="adminModal">×</button><span class="eyebrow">STAFF AREA</span><h2>Admin dashboard</h2><div id="adminLogin"><label>Admin PIN<input id="adminPin" type="password" placeholder="Enter admin PIN"></label><button class="primary-btn full" id="adminLoginBtn">Open dashboard</button></div><div id="adminPanel" class="hidden"><div class="admin-tabs"><button class="active" data-tab="orders">Orders</button><button data-tab="menu">Menu</button></div><div id="adminContent"></div></div></div></div>
+<div class="toast" id="toast"></div><button class="admin-shortcut" id="adminOpen" title="Admin">⚙</button>
+<script src="/app.js"></script>
+</body></html>

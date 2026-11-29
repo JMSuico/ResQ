@@ -788,6 +788,89 @@ public class IncidentWorkflowAnalyticsClosureTests
         Assert.Equal(4, emptyDash.CategoryBreakdown.Count);
     }
 
+    [Fact]
+    public async Task AlertService_EnforcesStrictRoleAndResponderUnitExclusivity_AcrossAdminMedicFirePnpAndCivilians()
+    {
+        using var db = CreateInMemoryDbContext();
+        var admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, AccountStatus.Verified, "Admin Commander", "admin.alerts@resqtrack.gov.ph", "LDRRMO Admin", "ADM-01");
+        var medic = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.RHU, AccountStatus.Verified, "Medic Officer", "medic.alerts@resqtrack.gov.ph", "RHU Medic", "RHU-01");
+        var fire = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.FIRE, AccountStatus.Verified, "Fire Marshal", "fire.alerts@resqtrack.gov.ph", "BFP Fire", "FIRE-01");
+        var pnp = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, AccountStatus.Verified, "PNP Patrol", "pnp.alerts@resqtrack.gov.ph", "PNP Officer", "PNP-01");
+        var civilianA = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, AccountStatus.Verified, "Resident A", "civa.alerts@resqtrack.gov.ph", "Resident", "CIV-A");
+        var civilianB = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, AccountStatus.Verified, "Resident B", "civb.alerts@resqtrack.gov.ph", "Resident", "CIV-B");
+
+        var medicReport = await SeedReportAsync(db, civilianA.Id, "Resident A", ReportStatus.Verified, IncidentCategory.MedicalEmergency, IncidentSeverity.High, recommendedAgencyUnit: "RHU (Medical)");
+        var fireReport = await SeedReportAsync(db, civilianB.Id, "Resident B", ReportStatus.Verified, IncidentCategory.StructuralFire, IncidentSeverity.Critical, recommendedAgencyUnit: "FIRE (BFP)");
+        var pnpReport = await SeedReportAsync(db, civilianB.Id, "Resident B", ReportStatus.Reported, IncidentCategory.CrimeOrSecurity, IncidentSeverity.High, recommendedAgencyUnit: "PNP (Police Sector)");
+        var jointReport = await SeedReportAsync(db, civilianA.Id, "Resident A", ReportStatus.Verified, IncidentCategory.VehicularAccident, IncidentSeverity.Critical, recommendedAgencyUnit: "Joint Dispatch: RHU + FIRE + PNP");
+
+        var broadcastReport = new Report
+        {
+            ReferenceCode = "BRD-20261129-ALL",
+            ReporterId = admin.Id,
+            ReporterName = admin.FullName,
+            ReporterRole = UserRole.LDRRMO_Admin,
+            Title = "Municipal Typhoon Advisory",
+            Note = "Evacuate low-lying barangays immediately.",
+            Category = IncidentCategory.CrimeOrSecurity,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            Latitude = 8.5147,
+            Longitude = 123.2842,
+            LocationLabel = "Katipunan Municipal Hall",
+            CreatedAt = DateTime.UtcNow,
+            VerifiedAt = DateTime.UtcNow
+        };
+        db.Reports.Add(broadcastReport);
+        await db.SaveChangesAsync();
+
+        var alertService = new AlertService(
+            new AlertRepository(db),
+            new ReportRepository(db),
+            new AuditLogRepository(db),
+            new UserRepository(db));
+
+        List<AlertResponse> adminAlerts = await alertService.GetAlertsAsync(admin.Id);
+        Assert.Equal(5, adminAlerts.Count);
+        Assert.All(adminAlerts, a => Assert.Equal("ADMIN", a.TargetAudience));
+
+        List<AlertResponse> medicAlerts = await alertService.GetAlertsAsync(medic.Id);
+        Assert.Equal(2, medicAlerts.Count);
+        Assert.Contains(medicAlerts, a => a.ReportId == medicReport.Id);
+        Assert.Contains(medicAlerts, a => a.ReportId == jointReport.Id);
+        Assert.DoesNotContain(medicAlerts, a => a.ReportId == fireReport.Id);
+        Assert.DoesNotContain(medicAlerts, a => a.ReportId == pnpReport.Id);
+        Assert.All(medicAlerts, a => Assert.Equal("RESPONDER_RHU", a.TargetAudience));
+
+        List<AlertResponse> fireAlerts = await alertService.GetAlertsAsync(fire.Id);
+        Assert.Equal(2, fireAlerts.Count);
+        Assert.Contains(fireAlerts, a => a.ReportId == fireReport.Id);
+        Assert.Contains(fireAlerts, a => a.ReportId == jointReport.Id);
+        Assert.DoesNotContain(fireAlerts, a => a.ReportId == medicReport.Id);
+        Assert.DoesNotContain(fireAlerts, a => a.ReportId == pnpReport.Id);
+        Assert.All(fireAlerts, a => Assert.Equal("RESPONDER_FIRE", a.TargetAudience));
+
+        List<AlertResponse> pnpAlerts = await alertService.GetAlertsAsync(pnp.Id);
+        Assert.Equal(2, pnpAlerts.Count);
+        Assert.Contains(pnpAlerts, a => a.ReportId == pnpReport.Id);
+        Assert.Contains(pnpAlerts, a => a.ReportId == jointReport.Id);
+        Assert.DoesNotContain(pnpAlerts, a => a.ReportId == medicReport.Id);
+        Assert.DoesNotContain(pnpAlerts, a => a.ReportId == fireReport.Id);
+        Assert.All(pnpAlerts, a => Assert.Equal("RESPONDER_PNP", a.TargetAudience));
+
+        List<AlertResponse> civAAlerts = await alertService.GetAlertsAsync(civilianA.Id);
+        Assert.Equal(3, civAAlerts.Count);
+        Assert.Contains(civAAlerts, a => a.ReportId == medicReport.Id);
+        Assert.Contains(civAAlerts, a => a.ReportId == jointReport.Id);
+        Assert.Contains(civAAlerts, a => a.ReportId == broadcastReport.Id);
+        Assert.DoesNotContain(civAAlerts, a => a.ReportId == fireReport.Id);
+        Assert.DoesNotContain(civAAlerts, a => a.ReportId == pnpReport.Id);
+        Assert.All(civAAlerts, a => Assert.Equal("CIVILIAN", a.TargetAudience));
+
+        int markedForMedic = await alertService.MarkAllReadAsync(medic.Id);
+        Assert.Equal(2, markedForMedic);
+    }
+
     private sealed class MockClaudeMessagesClient(
         bool isConfigured,
         ClaudeMessageAttemptResult? mockResult,

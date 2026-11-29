@@ -2,6 +2,8 @@
 // Responsibility: xUnit contract tests for Incident AI Auto-Approval Strategy, monitor/camera prompt resilience, fail-closed checks, and ReportService 4-arg backward compatibility.
 // Invariant: C# .NET 10, xUnit 2.9.3, universal lambda expressions (=>), zero hardcoded API keys, zero emojis.
 
+using System.IO.Compression;
+using System.Net;
 using System.Text.Json;
 using Backend.Features.Api.Controllers;
 using Backend.Features.Api.DTOs;
@@ -336,6 +338,194 @@ public class IncidentAutoApprovalTests
         {
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
         }
+    }
+
+    [Fact]
+    public async Task DualStageIncidentSceneAiStrategy_FallbackDetectsBurningVehicleFlameAndNightCrash_WithoutMisclassifyingAsNonIncident()
+    {
+        var emptyConfig = new ConfigurationBuilder().Build();
+        var originalKey = Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY");
+        Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", null);
+        try
+        {
+            var dualStrategy = new DualStageIncidentSceneAiStrategy(
+                new RoboflowServerlessAccidentDetectionStrategy(configuration: emptyConfig),
+                new ClaudeHaikuIncidentVisionStrategy(new OfflineClaudeMessagesClient(), emptyConfig),
+                new ClaudeIncidentAutoApprovalStrategy());
+
+            // Case 1: Real photo >= 512 bytes showing flame + dark smoke (e.g., burning vehicle with VehicularAccident hint)
+            string burningCarPng = BuildTestPngDataUrl(64, 64, (x, y) =>
+            {
+                if (x >= 20 && x <= 44 && y >= 20 && y <= 44)
+                {
+                    return (245, 115, 20);
+                }
+                if (x >= 16 && x <= 48 && y < 20)
+                {
+                    return (38, 40, 42);
+                }
+                byte v = (byte)(95 + ((x * 7 + y * 13) % 55));
+                return (v, (byte)(v + 15), v);
+            });
+
+            var burningAnalysis = await dualStrategy.AnalyzeAsync(new AnalyzeIncidentImageRequest(
+                ImageDataUrl: burningCarPng,
+                TitleHint: null,
+                NoteHint: null,
+                CategoryHint: "VehicularAccident"));
+
+            Assert.True(burningAnalysis.IsGenuineIncident);
+            Assert.Equal("StructuralFire", burningAnalysis.DetectedCategory);
+            Assert.Equal("Critical", burningAnalysis.RecommendedSeverity);
+            Assert.Equal("fire", burningAnalysis.PointerIconType);
+            Assert.Equal("FIRE (BFP)", burningAnalysis.RecommendedAgencyUnit);
+            Assert.False(burningAnalysis.AutoApproveEligible);
+            Assert.Equal("PENDING_MANUAL_REVIEW", burningAnalysis.AiVerificationStatus);
+
+            // Case 2: Open Live Camera (zero hints) capture of night emergency crash with blue/bright strobes
+            string nightCrashPng = BuildTestPngDataUrl(64, 64, (x, y) =>
+            {
+                if ((x >= 8 && x <= 18 && y >= 10 && y <= 18) || (x >= 46 && x <= 56 && y >= 10 && y <= 18))
+                {
+                    return (40, 110, 240);
+                }
+                if (x >= 26 && x <= 38 && y >= 24 && y <= 34)
+                {
+                    return (242, 246, 255);
+                }
+                byte dark = (byte)(16 + ((x * 11 + y * 5) % 24));
+                return (dark, (byte)(dark + 2), (byte)(dark + 8));
+            });
+
+            var nightAnalysis = await dualStrategy.AnalyzeAsync(new AnalyzeIncidentImageRequest(
+                ImageDataUrl: nightCrashPng,
+                TitleHint: null,
+                NoteHint: null,
+                CategoryHint: null));
+
+            Assert.True(nightAnalysis.IsGenuineIncident);
+            Assert.Equal("VehicularAccident", nightAnalysis.DetectedCategory);
+            Assert.Equal("Critical", nightAnalysis.RecommendedSeverity);
+            Assert.Equal("car-crash", nightAnalysis.PointerIconType);
+            Assert.False(nightAnalysis.AutoApproveEligible);
+            Assert.Equal("PENDING_MANUAL_REVIEW", nightAnalysis.AiVerificationStatus);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", originalKey);
+        }
+    }
+
+    [Fact]
+    public async Task RoboflowServerlessAccidentDetectionStrategy_RetriesWithQueryKey_WhenHeaderOnlyReturns401()
+    {
+        int callCount = 0;
+        string? secondCallUri = null;
+        var handler = new InlineHttpMessageHandler(req =>
+        {
+            callCount++;
+            if (callCount == 1)
+            {
+                Assert.DoesNotContain("api_key=", req.RequestUri?.Query ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("{\"error\":\"Unauthorized header-only\"}")
+                };
+            }
+
+            secondCallUri = req.RequestUri?.ToString();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"predictions\":[{\"class\":\"Accident\",\"confidence\":0.92}]}", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Roboflow:ApiKey"] = "rf_retry_key_01"
+            })
+            .Build();
+
+        var strategy = new RoboflowServerlessAccidentDetectionStrategy(new HttpClient(handler), config);
+        var result = await strategy.DetectAccidentAsync(new RoboflowAccidentDetectionInput(TinyPngDataUrl));
+
+        Assert.Equal(2, callCount);
+        Assert.NotNull(secondCallUri);
+        Assert.Contains("api_key=rf_retry_key_01", secondCallUri!, StringComparison.Ordinal);
+        Assert.Equal("Accident", result.Prediction);
+        Assert.Equal(0.92, result.Confidence);
+        Assert.False(result.NeedsReview);
+    }
+
+    private static string BuildTestPngDataUrl(int width, int height, Func<int, int, (byte R, byte G, byte B)> pixelFn)
+    {
+        byte[] rawRows = new byte[height * (1 + width * 3)];
+        for (int y = 0; y < height; y++)
+        {
+            int rowStart = y * (1 + width * 3);
+            rawRows[rowStart] = 0;
+            for (int x = 0; x < width; x++)
+            {
+                var (r, g, b) = pixelFn(x, y);
+                int idx = rowStart + 1 + x * 3;
+                rawRows[idx] = r;
+                rawRows[idx + 1] = g;
+                rawRows[idx + 2] = b;
+            }
+        }
+
+        byte[] idatPayload;
+        using (var compressed = new MemoryStream())
+        {
+            using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                zlib.Write(rawRows, 0, rawRows.Length);
+            }
+            idatPayload = compressed.ToArray();
+        }
+
+        using var png = new MemoryStream();
+        png.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        WritePngChunk(png, "IHDR", [
+            (byte)(width >> 24), (byte)(width >> 16), (byte)(width >> 8), (byte)width,
+            (byte)(height >> 24), (byte)(height >> 16), (byte)(height >> 8), (byte)height,
+            8, 2, 0, 0, 0
+        ]);
+        WritePngChunk(png, "IDAT", idatPayload);
+        WritePngChunk(png, "IEND", []);
+        return "data:image/png;base64," + Convert.ToBase64String(png.ToArray());
+    }
+
+    private static void WritePngChunk(Stream dest, string type, byte[] data)
+    {
+        byte[] lenBytes = [(byte)(data.Length >> 24), (byte)(data.Length >> 16), (byte)(data.Length >> 8), (byte)data.Length];
+        byte[] typeBytes = System.Text.Encoding.ASCII.GetBytes(type);
+        dest.Write(lenBytes);
+        dest.Write(typeBytes);
+        dest.Write(data);
+        uint crc = ComputeCrc32(typeBytes, data);
+        dest.Write([(byte)(crc >> 24), (byte)(crc >> 16), (byte)(crc >> 8), (byte)crc]);
+    }
+
+    private static uint ComputeCrc32(byte[] typeBytes, byte[] data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte b in typeBytes.Concat(data))
+        {
+            crc ^= b;
+            for (int k = 0; k < 8; k++)
+            {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+        }
+        return ~crc;
+    }
+
+    private sealed class InlineHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
     }
 
     private sealed class StubRoboflowStrategy(RoboflowAccidentDetectionResult fixedResult) : IRoboflowAccidentDetectionStrategy
