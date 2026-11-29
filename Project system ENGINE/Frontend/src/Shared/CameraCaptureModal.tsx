@@ -43,6 +43,9 @@ export interface CameraCaptureModalProps {
   onCapture: (dataUrl: string, metadata: CameraCaptureMetadata) => void;
   title?: string;
   instructionText?: string;
+  categoryHint?: string;
+  titleHint?: string;
+  noteHint?: string;
 }
 
 export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
@@ -50,7 +53,10 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   onClose,
   onCapture,
   title = 'Reports Incident Camera',
-  instructionText = 'Take a live photo of the incident scene for AI verification.'
+  instructionText = 'Take a live photo of the incident scene for AI verification.',
+  categoryHint,
+  titleHint,
+  noteHint
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -130,7 +136,10 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     setAiPreview(null);
     try {
       const res = (await analyzeIncidentImage({
-        imageDataUrl: cleanDataUrl
+        imageDataUrl: cleanDataUrl,
+        categoryHint: categoryHint?.trim() || undefined,
+        titleHint: titleHint?.trim() || undefined,
+        noteHint: noteHint?.trim() || undefined
       })) as CameraCaptureAiPreview;
       if (isMountedOpenRef.current) {
         setAiPreview(res);
@@ -144,7 +153,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
         setIsAnalyzingAi(false);
       }
     }
-  }, []);
+  }, [categoryHint, titleHint, noteHint]);
 
   const handleCaptureFrame = useCallback(() => {
     const canvas = canvasRef.current || document.createElement('canvas');

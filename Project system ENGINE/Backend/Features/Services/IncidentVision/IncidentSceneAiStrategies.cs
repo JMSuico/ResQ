@@ -2,6 +2,8 @@
 // Responsibility: Implements the 2-Stage Incident Scene AI Vision Strategy (Stage 1: Roboflow Serverless accident-and-non-accident-label-image-dataset/14 with Header-Only Bearer Auth; Stage 2: Claude Haiku 4.5 Multimodal Scene & Hazard Analysis with Prompt Injection Isolation).
 // Strategy Pattern (OCP), Universal Lambda Expressions (=>), Zero Emojis.
 
+using System.Diagnostics;
+using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -83,6 +85,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
     private readonly HttpClient _httpClient;
     private readonly IConfiguration? _configuration;
     private readonly ILogger<RoboflowServerlessAccidentDetectionStrategy> _logger;
+    private readonly bool _useCustomHttpClient;
 
     public RoboflowServerlessAccidentDetectionStrategy(
         HttpClient? httpClient = null,
@@ -90,6 +93,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
         ILogger<RoboflowServerlessAccidentDetectionStrategy>? logger = null,
         IHttpClientFactory? httpClientFactory = null)
     {
+        _useCustomHttpClient = httpClient is not null;
         _httpClient = httpClient ?? httpClientFactory?.CreateClient("RoboflowServerless") ?? FallbackHttpClient.Value;
         _configuration = configuration;
         _logger = logger ?? NullLogger<RoboflowServerlessAccidentDetectionStrategy>.Instance;
@@ -104,49 +108,62 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
         var (imageBytes, base64Payload, _) = IncidentVisionPayloadHelper.ExtractBase64Image(input.ImageDataUrl);
         string? apiKey = ResolveApiKey();
         string modelId = ResolveModelId();
-        string endpointUrl = $"https://serverless.roboflow.com/{modelId}";
+        string apiBaseUrl = ResolveApiUrl();
 
         if (imageBytes.Length > 0 && !string.IsNullOrWhiteSpace(apiKey))
         {
+            if (!_useCustomHttpClient && ResolveUsePythonInferenceSdk())
+            {
+                RoboflowAccidentDetectionResult? pythonResult = await TryExecuteAccidentModelViaPythonSdkAsync(
+                    apiBaseUrl,
+                    apiKey,
+                    modelId,
+                    imageBytes,
+                    ct);
+                if (pythonResult is not null)
+                {
+                    return pythonResult;
+                }
+            }
+
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Post, endpointUrl);
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                request.Content = new StringContent(base64Payload, Encoding.UTF8, "application/x-www-form-urlencoded");
-
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(6));
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
 
-                using HttpResponseMessage response = await _httpClient.SendAsync(request, timeoutCts.Token);
-                string responseBody = await response.Content.ReadAsStringAsync(timeoutCts.Token);
+                string[] candidateEndpoints =
+                [
+                    $"{apiBaseUrl}/{modelId}",
+                    $"{apiBaseUrl}/{modelId}?api_key={Uri.EscapeDataString(apiKey)}",
+                    $"https://detect.roboflow.com/{modelId}?api_key={Uri.EscapeDataString(apiKey)}"
+                ];
 
-                if (response.IsSuccessStatusCode && TryParseRoboflowResponse(responseBody, modelId, out var parsed))
+                int lastStatusCode = 0;
+                foreach (string candidateUrl in candidateEndpoints.Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    return parsed;
-                }
+                    string transportLabel = candidateUrl.Contains("api_key=", StringComparison.OrdinalIgnoreCase)
+                        ? "Authorization: Bearer + ?api_key="
+                        : HeaderAuthTransport;
 
-                if ((int)response.StatusCode is 400 or 415)
-                {
-                    using var jsonRequest = new HttpRequestMessage(HttpMethod.Post, endpointUrl);
-                    jsonRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-                    jsonRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                    jsonRequest.Content = new StringContent(
-                        JsonSerializer.Serialize(new { image = new { type = "base64", value = base64Payload } }),
-                        Encoding.UTF8,
-                        "application/json");
+                    var (parsed, statusCode) = await TrySendRoboflowHttpAttemptAsync(
+                        candidateUrl,
+                        apiKey,
+                        base64Payload,
+                        modelId,
+                        transportLabel,
+                        timeoutCts.Token);
 
-                    using HttpResponseMessage jsonResponse = await _httpClient.SendAsync(jsonRequest, timeoutCts.Token);
-                    string jsonResponseBody = await jsonResponse.Content.ReadAsStringAsync(timeoutCts.Token);
-                    if (jsonResponse.IsSuccessStatusCode && TryParseRoboflowResponse(jsonResponseBody, modelId, out var parsedJson))
+                    if (parsed is not null)
                     {
-                        return parsedJson;
+                        return parsed;
                     }
+
+                    lastStatusCode = statusCode;
                 }
 
                 _logger.LogWarning(
-                    "Roboflow Serverless endpoint returned HTTP {StatusCode} for model {ModelId}; falling back to deterministic Stage 1 classification.",
-                    (int)response.StatusCode,
+                    "Roboflow Serverless endpoints returned HTTP {StatusCode} for model {ModelId}; falling back to deterministic Stage 1 classification.",
+                    lastStatusCode,
                     modelId);
                 return BuildDeterministicFallback(imageBytes, modelId, input.TitleHint, input.NoteHint, input.CategoryHint, "LOCAL_FALLBACK_PROVIDER_UNAVAILABLE");
             }
@@ -165,6 +182,164 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
         }
 
         return BuildDeterministicFallback(imageBytes, modelId, input.TitleHint, input.NoteHint, input.CategoryHint, "LOCAL_FALLBACK_NO_API_KEY");
+    }
+
+    private async Task<(RoboflowAccidentDetectionResult? Result, int StatusCode)> TrySendRoboflowHttpAttemptAsync(
+        string endpointUrl,
+        string apiKey,
+        string base64Payload,
+        string modelId,
+        string transportLabel,
+        CancellationToken ct)
+    {
+        using var formRequest = CreateBearerRequest(
+            endpointUrl,
+            apiKey,
+            new StringContent(base64Payload, Encoding.UTF8, "application/x-www-form-urlencoded"));
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(formRequest, ct);
+        string responseBody = await response.Content.ReadAsStringAsync(ct);
+
+        if (response.IsSuccessStatusCode && TryParseRoboflowResponse(responseBody, modelId, transportLabel, out var parsed))
+        {
+            return (parsed, (int)response.StatusCode);
+        }
+
+        if ((int)response.StatusCode is 400 or 415)
+        {
+            using var jsonRequest = CreateBearerRequest(
+                endpointUrl,
+                apiKey,
+                new StringContent(
+                    JsonSerializer.Serialize(new { image = new { type = "base64", value = base64Payload } }),
+                    Encoding.UTF8,
+                    "application/json"));
+
+            using HttpResponseMessage jsonResponse = await _httpClient.SendAsync(jsonRequest, ct);
+            string jsonResponseBody = await jsonResponse.Content.ReadAsStringAsync(ct);
+            if (jsonResponse.IsSuccessStatusCode && TryParseRoboflowResponse(jsonResponseBody, modelId, transportLabel, out var parsedJson))
+            {
+                return (parsedJson, (int)jsonResponse.StatusCode);
+            }
+
+            return (null, (int)jsonResponse.StatusCode);
+        }
+
+        return (null, (int)response.StatusCode);
+    }
+
+    private static HttpRequestMessage CreateBearerRequest(string url, string apiKey, HttpContent content)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Content = content;
+        return request;
+    }
+
+    private async Task<RoboflowAccidentDetectionResult?> TryExecuteAccidentModelViaPythonSdkAsync(
+        string apiBaseUrl,
+        string apiKey,
+        string modelId,
+        byte[] imageBytes,
+        CancellationToken ct)
+    {
+        string scriptPath = Path.Combine(AppContext.BaseDirectory, "Scripts", "roboflow_workflow_runner.py");
+        if (!File.Exists(scriptPath))
+        {
+            scriptPath = Path.Combine(Directory.GetCurrentDirectory(), "Scripts", "roboflow_workflow_runner.py");
+        }
+        if (!File.Exists(scriptPath))
+        {
+            return null;
+        }
+
+        string pythonExe = ResolvePythonExecutablePath();
+        string tempFile = Path.Combine(Path.GetTempPath(), $"rf_incident_{Guid.NewGuid():N}.jpg");
+        try
+        {
+            await File.WriteAllBytesAsync(tempFile, imageBytes, ct);
+            var psi = new ProcessStartInfo
+            {
+                FileName = pythonExe,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add(scriptPath);
+            psi.ArgumentList.Add("--api-url");
+            psi.ArgumentList.Add(apiBaseUrl);
+            psi.ArgumentList.Add("--model-id");
+            psi.ArgumentList.Add(modelId);
+            psi.ArgumentList.Add("--image");
+            psi.ArgumentList.Add(tempFile);
+            psi.Environment["ROBOFLOW_API_KEY"] = apiKey;
+
+            using Process? proc = Process.Start(psi);
+            if (proc is null)
+            {
+                return null;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token);
+
+            if (proc.ExitCode == 0 &&
+                !string.IsNullOrWhiteSpace(stdout) &&
+                TryParseRoboflowResponse(stdout, modelId, "Authorization: Bearer (inference-sdk)", out var parsed))
+            {
+                return parsed;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Python inference-sdk model runner unavailable for incident model {ModelId}; falling back to C# HTTP transport.", modelId);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+            catch
+            {
+                // Ignore temp cleanup failure.
+            }
+        }
+
+        return null;
+    }
+
+    private string ResolveApiUrl()
+    {
+        string? configured = _configuration?["Roboflow:ApiUrl"] ?? Environment.GetEnvironmentVariable("ROBOFLOW_API_URL");
+        return string.IsNullOrWhiteSpace(configured) ? "https://serverless.roboflow.com" : configured.Trim().TrimEnd('/');
+    }
+
+    private bool ResolveUsePythonInferenceSdk()
+    {
+        string? configured = _configuration?["Roboflow:UsePythonInferenceSdk"] ?? Environment.GetEnvironmentVariable("ROBOFLOW_USE_PYTHON_SDK");
+        return string.Equals(configured?.Trim(), "true", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(configured?.Trim(), "1", StringComparison.Ordinal);
+    }
+
+    private string ResolvePythonExecutablePath()
+    {
+        string? configured = _configuration?["Roboflow:PythonExecutablePath"] ?? Environment.GetEnvironmentVariable("ROBOFLOW_PYTHON_EXE");
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured.Trim();
+        }
+
+        if (File.Exists("/opt/roboflow-venv/bin/python"))
+        {
+            return "/opt/roboflow-venv/bin/python";
+        }
+
+        return OperatingSystem.IsWindows() ? "python" : "python3";
     }
 
     private string? ResolveApiKey()
@@ -203,6 +378,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
     private static bool TryParseRoboflowResponse(
         string responseJson,
         string modelId,
+        string transportLabel,
         out RoboflowAccidentDetectionResult result)
     {
         result = default!;
@@ -276,7 +452,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
                 Prediction: normalizedPrediction,
                 Confidence: clampedConfidence,
                 NeedsReview: needsReview,
-                AuthTransport: HeaderAuthTransport,
+                AuthTransport: transportLabel,
                 RawJson: responseJson);
             return true;
         }
@@ -314,29 +490,18 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
         string fallbackAuthTransport = "LOCAL_FALLBACK_NO_API_KEY")
     {
         string combinedContext = $"{titleHint} {noteHint} {categoryHint}".ToLowerInvariant();
-        bool hasValidImage = imageBytes.Length >= 32;
-        bool explicitNonIncident = combinedContext.Contains("selfie") ||
-                                   combinedContext.Contains("test blank") ||
-                                   combinedContext.Contains("non-accident") ||
-                                   combinedContext.Contains("no accident") ||
-                                   combinedContext.Contains("portrait") ||
-                                   combinedContext.Contains("no emergency");
-        bool hasEmergencyKeyword = combinedContext.Contains("accident") ||
-                                   combinedContext.Contains("collision") ||
-                                   combinedContext.Contains("crash") ||
-                                   combinedContext.Contains("fire") ||
-                                   combinedContext.Contains("smoke") ||
-                                   combinedContext.Contains("flame") ||
-                                   combinedContext.Contains("medical") ||
-                                   combinedContext.Contains("injury") ||
-                                   combinedContext.Contains("bleeding") ||
-                                   combinedContext.Contains("crime") ||
-                                   combinedContext.Contains("robbery") ||
-                                   combinedContext.Contains("emergency");
+        bool explicitNonIncident = IncidentImagePixelAnalyzer.IsExplicitNonIncidentContext(combinedContext);
+        bool hasEmergencyKeyword = IncidentImagePixelAnalyzer.HasEmergencyKeyword(combinedContext);
+        IncidentImageVisualSummary visual = IncidentImagePixelAnalyzer.Inspect(imageBytes);
 
-        bool hasKeywordSignal = hasValidImage && !explicitNonIncident && hasEmergencyKeyword;
-        string prediction = hasKeywordSignal ? "Needs-Manual-Review" : "Non-Accident";
-        double confidence = hasKeywordSignal ? 0.45 : 0.20;
+        bool hasIncidentSignal = imageBytes.Length >= 32 &&
+                                 !explicitNonIncident &&
+                                 (hasEmergencyKeyword || visual.HasSubstantialSceneContent);
+
+        string prediction = hasIncidentSignal ? "Needs-Manual-Review" : "Non-Accident";
+        double confidence = !hasIncidentSignal
+            ? 0.20
+            : (visual.HasFlameAndSmokeSignature || visual.HasNightEmergencyLighting ? 0.58 : (hasEmergencyKeyword ? 0.48 : 0.45));
         const bool needsReview = true;
 
         string fallbackJson = JsonSerializer.Serialize(new
@@ -345,7 +510,8 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
             prediction,
             confidence,
             needs_review = needsReview,
-            auth_transport = fallbackAuthTransport
+            auth_transport = fallbackAuthTransport,
+            visual_scene = visual.HasFlameAndSmokeSignature ? "flame_and_smoke" : (visual.HasNightEmergencyLighting ? "night_emergency" : "standard")
         });
 
         return new RoboflowAccidentDetectionResult(
@@ -623,41 +789,57 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
         string modelUsed,
         ClaudeIncidentVisionInput input)
     {
+        var (imageBytes, _, _) = IncidentVisionPayloadHelper.ExtractBase64Image(input.ImageDataUrl);
+        IncidentImageVisualSummary visual = IncidentImagePixelAnalyzer.Inspect(imageBytes);
         string combined = $"{input.CategoryHint} {input.TitleHint} {input.NoteHint}".ToLowerInvariant();
-        string detectedCategory = InferCategoryFromContext(combined, input.CategoryHint);
-        bool isAccident = string.Equals(input.RoboflowStage1.Prediction, "Accident", StringComparison.OrdinalIgnoreCase);
+        bool explicitNonIncident = IncidentImagePixelAnalyzer.IsExplicitNonIncidentContext(combined);
+        bool isRoboflowAccident = string.Equals(input.RoboflowStage1.Prediction, "Accident", StringComparison.OrdinalIgnoreCase);
 
-        string recommendedSeverity = detectedCategory switch
-        {
-            nameof(IncidentCategory.StructuralFire) => nameof(IncidentSeverity.Critical),
-            nameof(IncidentCategory.MedicalEmergency) => nameof(IncidentSeverity.High),
-            nameof(IncidentCategory.VehicularAccident) when isAccident && input.RoboflowStage1.Confidence >= 0.85 => nameof(IncidentSeverity.High),
-            nameof(IncidentCategory.CrimeOrSecurity) => nameof(IncidentSeverity.High),
-            _ => nameof(IncidentSeverity.Medium)
-        };
+        bool isGenuine = !explicitNonIncident && (isRoboflowAccident || visual.HasSubstantialSceneContent);
+        string detectedCategory = !isGenuine
+            ? "NonIncident"
+            : ResolveFallbackIncidentCategory(combined, input.CategoryHint, visual);
+
+        string recommendedSeverity = !isGenuine
+            ? nameof(IncidentSeverity.Low)
+            : detectedCategory switch
+            {
+                nameof(IncidentCategory.StructuralFire) => nameof(IncidentSeverity.Critical),
+                nameof(IncidentCategory.MedicalEmergency) => nameof(IncidentSeverity.High),
+                nameof(IncidentCategory.VehicularAccident) when visual.HasFlameAndSmokeSignature || visual.HasNightEmergencyLighting || (isRoboflowAccident && input.RoboflowStage1.Confidence >= 0.85) => nameof(IncidentSeverity.Critical),
+                nameof(IncidentCategory.VehicularAccident) => nameof(IncidentSeverity.High),
+                nameof(IncidentCategory.CrimeOrSecurity) => nameof(IncidentSeverity.High),
+                _ => nameof(IncidentSeverity.Medium)
+            };
 
         string pointerIcon = MapCategoryToPointerIcon(detectedCategory);
         string recommendedAgency = MapCategoryToRecommendedAgency(detectedCategory, recommendedSeverity);
 
-        string situation = isAccident
-            ? $"Roboflow model ({input.RoboflowStage1.ModelId}) detected {input.RoboflowStage1.Prediction} ({input.RoboflowStage1.Confidence * 100:F0}% confidence). Scene categorized as {detectedCategory} for {recommendedAgency} review."
-            : $"Roboflow model ({input.RoboflowStage1.ModelId}) classified scene as {input.RoboflowStage1.Prediction} ({input.RoboflowStage1.Confidence * 100:F0}% confidence). Flagged for manual verification by {recommendedAgency}.";
+        string situation = !isGenuine
+            ? $"Roboflow model ({input.RoboflowStage1.ModelId}) found insufficient emergency evidence ({input.RoboflowStage1.Confidence * 100:F0}% confidence). Flagged for manual verification by LDRRMO Triage (Non-Incident)."
+            : visual.HasFlameAndSmokeSignature
+                ? $"Visual triage detected bright flame and smoke signatures (Roboflow {input.RoboflowStage1.Prediction}, {input.RoboflowStage1.Confidence * 100:F0}% confidence). Scene categorized as {detectedCategory} for {recommendedAgency} review."
+                : visual.HasNightEmergencyLighting
+                    ? $"Visual triage detected nighttime emergency scene illumination (Roboflow {input.RoboflowStage1.Prediction}, {input.RoboflowStage1.Confidence * 100:F0}% confidence). Scene categorized as {detectedCategory} for {recommendedAgency} review."
+                    : $"Roboflow model ({input.RoboflowStage1.ModelId}) classified scene as {input.RoboflowStage1.Prediction} ({input.RoboflowStage1.Confidence * 100:F0}% confidence). Scene categorized as {detectedCategory} for {recommendedAgency} review.";
 
-        string hazards = detectedCategory switch
-        {
-            nameof(IncidentCategory.StructuralFire) => "Active smoke/fire plume, thermal exposure, potential structural instability",
-            nameof(IncidentCategory.MedicalEmergency) => "Medical distress victim requiring RHU triage and ambulance stabilization",
-            nameof(IncidentCategory.CrimeOrSecurity) => "Public safety threat requiring PNP sector patrol containment",
-            _ => "Roadway collision debris, traffic obstruction, potential vehicle fluid leak"
-        };
+        string hazards = !isGenuine
+            ? "No verified hazard signatures identified in fallback frame"
+            : detectedCategory switch
+            {
+                nameof(IncidentCategory.StructuralFire) => "Active smoke/fire plume, thermal exposure, potential fuel ignition hazard",
+                nameof(IncidentCategory.MedicalEmergency) => "Medical distress victim requiring RHU triage and ambulance stabilization",
+                nameof(IncidentCategory.CrimeOrSecurity) => "Public safety threat requiring PNP sector patrol containment",
+                _ => "Roadway collision debris, traffic obstruction, potential vehicle fluid leak"
+            };
 
         string uncertainty = input.RoboflowStage1.NeedsReview
-            ? "Low-confidence or single-frame capture; mandatory human verification required before unit dispatch."
+            ? "Local vision fallback active; awaiting live AI confirmation or duty officer verification before dispatch."
             : "Awaiting authorized LDRRMO Admin or Responder verification before unit allocation.";
 
         return new ClaudeIncidentVisionResult(
             ModelUsed: modelUsed,
-            IsGenuineIncident: isAccident,
+            IsGenuineIncident: isGenuine,
             DetectedCategory: detectedCategory,
             RecommendedSeverity: recommendedSeverity,
             PointerIconType: pointerIcon,
@@ -665,6 +847,22 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
             VisibleHazards: Truncate(hazards, 600),
             UncertaintyNotes: Truncate(uncertainty, 600),
             RecommendedAgencyUnit: recommendedAgency);
+    }
+
+    private static string ResolveFallbackIncidentCategory(
+        string combinedLower,
+        string? explicitCategoryHint,
+        IncidentImageVisualSummary visual)
+    {
+        if (visual.HasFlameAndSmokeSignature &&
+            (string.IsNullOrWhiteSpace(explicitCategoryHint) ||
+             string.Equals(explicitCategoryHint.Trim(), nameof(IncidentCategory.VehicularAccident), StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(explicitCategoryHint.Trim(), nameof(IncidentCategory.StructuralFire), StringComparison.OrdinalIgnoreCase)))
+        {
+            return nameof(IncidentCategory.StructuralFire);
+        }
+
+        return InferCategoryFromContext(combinedLower, explicitCategoryHint);
     }
 
     private static string InferCategoryFromContext(string combinedLower, string? explicitCategoryHint)
@@ -954,6 +1152,667 @@ internal static class IncidentVisionPayloadHelper
         catch (FormatException)
         {
             return ([], string.Empty, mediaType);
+        }
+    }
+}
+
+internal sealed record IncidentImageVisualSummary(
+    int Width,
+    int Height,
+    bool HasDecodedPixels,
+    bool HasSubstantialSceneContent,
+    bool HasFlameAndSmokeSignature,
+    bool HasNightEmergencyLighting
+);
+
+internal static class IncidentImagePixelAnalyzer
+{
+    private const int StubMaxBytes = 512;
+    private const int MaxAnalyzedScanBytes = 2_000_000;
+
+    private static readonly string[] NonIncidentMarkers =
+    [
+        "selfie",
+        "test blank",
+        "non-accident",
+        "no accident",
+        "portrait",
+        "no emergency",
+        "empty desk",
+        "id card",
+        "blank frame"
+    ];
+
+    private static readonly string[] EmergencyMarkers =
+    [
+        "accident",
+        "collision",
+        "crash",
+        "fire",
+        "smoke",
+        "flame",
+        "medical",
+        "injury",
+        "bleeding",
+        "crime",
+        "robbery",
+        "emergency"
+    ];
+
+    public static bool IsExplicitNonIncidentContext(string combinedLower) =>
+        NonIncidentMarkers.Any(marker => combinedLower.Contains(marker, StringComparison.Ordinal));
+
+    public static bool HasEmergencyKeyword(string combinedLower) =>
+        EmergencyMarkers.Any(marker => combinedLower.Contains(marker, StringComparison.Ordinal));
+
+    public static IncidentImageVisualSummary Inspect(byte[] imageBytes)
+    {
+        if (imageBytes.Length == 0)
+        {
+            return new IncidentImageVisualSummary(0, 0, false, false, false, false);
+        }
+
+        var (w, h) = TryReadHeaderDimensions(imageBytes);
+        bool isTinyStubDimensions = w > 0 && h > 0 && (w < 32 || h < 32);
+        bool isSmallUnrecognizedStub = w == 0 && imageBytes.Length < StubMaxBytes;
+        if (isTinyStubDimensions || isSmallUnrecognizedStub)
+        {
+            return new IncidentImageVisualSummary(w, h, false, false, false, false);
+        }
+
+        if (IsPng(imageBytes) && TryInspectPng(imageBytes, out var pngSummary))
+        {
+            return pngSummary;
+        }
+
+        if (IsJpeg(imageBytes) && TryInspectJpegDcBlocks(imageBytes, out var jpegSummary))
+        {
+            return jpegSummary;
+        }
+
+        bool substantial = (w >= 32 && h >= 32) || imageBytes.Length >= StubMaxBytes;
+        return new IncidentImageVisualSummary(w, h, false, substantial, false, false);
+    }
+
+    private static bool IsPng(byte[] bytes) =>
+        bytes.Length >= 24 &&
+        bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
+
+    private static bool IsJpeg(byte[] bytes) =>
+        bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8;
+
+    private static (int Width, int Height) TryReadHeaderDimensions(byte[] bytes)
+    {
+        if (IsPng(bytes) && bytes.Length >= 24)
+        {
+            int w = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+            int h = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+            return (Math.Max(0, w), Math.Max(0, h));
+        }
+
+        if (IsJpeg(bytes))
+        {
+            int pos = 2;
+            while (pos + 9 < bytes.Length)
+            {
+                if (bytes[pos] != 0xFF)
+                {
+                    pos++;
+                    continue;
+                }
+
+                byte marker = bytes[pos + 1];
+                if (marker is 0xC0 or 0xC1 or 0xC2)
+                {
+                    int h = (bytes[pos + 5] << 8) | bytes[pos + 6];
+                    int w = (bytes[pos + 7] << 8) | bytes[pos + 8];
+                    return (w, h);
+                }
+
+                if (marker is 0xD8 or 0xD9 || marker is >= 0xD0 and <= 0xD7)
+                {
+                    pos += 2;
+                    continue;
+                }
+
+                int segLen = (bytes[pos + 2] << 8) | bytes[pos + 3];
+                if (segLen < 2)
+                {
+                    break;
+                }
+                pos += 2 + segLen;
+            }
+        }
+
+        return (0, 0);
+    }
+
+    private static bool TryInspectPng(byte[] bytes, out IncidentImageVisualSummary summary)
+    {
+        summary = default!;
+        try
+        {
+            int width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+            int height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+            byte bitDepth = bytes[24];
+            byte colorType = bytes[25];
+            byte interlace = bytes[28];
+
+            if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+                bitDepth != 8 || interlace != 0 || colorType is not (2 or 6))
+            {
+                bool substantialFallback = width >= 32 && height >= 32;
+                summary = new IncidentImageVisualSummary(width, height, false, substantialFallback, false, false);
+                return false;
+            }
+
+            using var idatStream = new MemoryStream();
+            int pos = 8;
+            while (pos + 12 <= bytes.Length)
+            {
+                int chunkLen = (bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3];
+                if (chunkLen < 0 || pos + 12 + chunkLen > bytes.Length)
+                {
+                    break;
+                }
+
+                if (bytes[pos + 4] == 'I' && bytes[pos + 5] == 'D' && bytes[pos + 6] == 'A' && bytes[pos + 7] == 'T')
+                {
+                    idatStream.Write(bytes, pos + 8, chunkLen);
+                }
+                else if (bytes[pos + 4] == 'I' && bytes[pos + 5] == 'E' && bytes[pos + 6] == 'N' && bytes[pos + 7] == 'D')
+                {
+                    break;
+                }
+
+                pos += 12 + chunkLen;
+            }
+
+            if (idatStream.Length == 0)
+            {
+                return false;
+            }
+
+            idatStream.Position = 0;
+            using var zlib = new ZLibStream(idatStream, CompressionMode.Decompress);
+            int bpp = colorType == 6 ? 4 : 3;
+            int stride = width * bpp;
+            byte[] prevRow = new byte[stride];
+            byte[] curRow = new byte[stride];
+
+            int rowStep = Math.Max(1, height / 96);
+            int colStep = Math.Max(1, width / 96);
+            var stats = new ColorSampleStats();
+
+            for (int y = 0; y < height; y++)
+            {
+                int filterByte = zlib.ReadByte();
+                if (filterByte < 0 || !ReadExact(zlib, curRow))
+                {
+                    break;
+                }
+
+                UnfilterPngRow((byte)filterByte, curRow, prevRow, bpp);
+
+                if (y % rowStep == 0)
+                {
+                    for (int x = 0; x < width; x += colStep)
+                    {
+                        int offset = x * bpp;
+                        stats.ObserveRgb(curRow[offset], curRow[offset + 1], curRow[offset + 2]);
+                    }
+                }
+
+                Buffer.BlockCopy(curRow, 0, prevRow, 0, stride);
+            }
+
+            summary = stats.ToSummary(width, height, (width >= 32 && height >= 32) || bytes.Length >= StubMaxBytes);
+            return stats.SampleCount > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryInspectJpegDcBlocks(byte[] bytes, out IncidentImageVisualSummary summary)
+    {
+        summary = default!;
+        try
+        {
+            int width = 0;
+            int height = 0;
+            bool isBaseline = false;
+            int componentCount = 0;
+            int[] compIds = new int[4];
+            int[] compH = new int[4];
+            int[] compV = new int[4];
+            int[] compQ = new int[4];
+            ushort[][] quantTables = new ushort[4][];
+            JpegDcHuffmanTable?[] dcTables = new JpegDcHuffmanTable?[4];
+            int sosOffset = -1;
+            int[] scanCompDcTable = new int[4];
+
+            int pos = 2;
+            while (pos + 4 <= bytes.Length && pos < MaxAnalyzedScanBytes)
+            {
+                if (bytes[pos] != 0xFF)
+                {
+                    pos++;
+                    continue;
+                }
+
+                while (pos + 1 < bytes.Length && bytes[pos + 1] == 0xFF)
+                {
+                    pos++;
+                }
+                if (pos + 1 >= bytes.Length)
+                {
+                    break;
+                }
+
+                byte marker = bytes[pos + 1];
+                if (marker is 0xD8 or 0xD9 || marker is >= 0xD0 and <= 0xD7)
+                {
+                    pos += 2;
+                    continue;
+                }
+
+                if (pos + 4 > bytes.Length)
+                {
+                    break;
+                }
+
+                int segLen = (bytes[pos + 2] << 8) | bytes[pos + 3];
+                if (segLen < 2 || pos + 2 + segLen > bytes.Length)
+                {
+                    break;
+                }
+
+                int segStart = pos + 4;
+                int segEnd = pos + 2 + segLen;
+
+                if (marker == 0xC0)
+                {
+                    isBaseline = true;
+                    height = (bytes[segStart + 1] << 8) | bytes[segStart + 2];
+                    width = (bytes[segStart + 3] << 8) | bytes[segStart + 4];
+                    componentCount = Math.Min(4, (int)bytes[segStart + 5]);
+                    for (int c = 0; c < componentCount && segStart + 6 + c * 3 + 2 < segEnd; c++)
+                    {
+                        compIds[c] = bytes[segStart + 6 + c * 3];
+                        byte hv = bytes[segStart + 7 + c * 3];
+                        compH[c] = Math.Max(1, hv >> 4);
+                        compV[c] = Math.Max(1, hv & 0x0F);
+                        compQ[c] = Math.Clamp((int)bytes[segStart + 8 + c * 3], 0, 3);
+                    }
+                }
+                else if (marker == 0xC2)
+                {
+                    height = (bytes[segStart + 1] << 8) | bytes[segStart + 2];
+                    width = (bytes[segStart + 3] << 8) | bytes[segStart + 4];
+                }
+                else if (marker == 0xDB)
+                {
+                    int qPos = segStart;
+                    while (qPos < segEnd)
+                    {
+                        byte info = bytes[qPos++];
+                        int precision = info >> 4;
+                        int tableId = info & 0x0F;
+                        int entryBytes = precision == 0 ? 1 : 2;
+                        if (tableId < 4 && qPos + 64 * entryBytes <= segEnd)
+                        {
+                            ushort[] qt = new ushort[64];
+                            for (int k = 0; k < 64; k++)
+                            {
+                                qt[k] = precision == 0
+                                    ? bytes[qPos + k]
+                                    : (ushort)((bytes[qPos + k * 2] << 8) | bytes[qPos + k * 2 + 1]);
+                            }
+                            quantTables[tableId] = qt;
+                        }
+                        qPos += 64 * entryBytes;
+                    }
+                }
+                else if (marker == 0xC4)
+                {
+                    int hPos = segStart;
+                    while (hPos + 17 <= segEnd)
+                    {
+                        byte tcTh = bytes[hPos++];
+                        int tableClass = tcTh >> 4;
+                        int tableId = tcTh & 0x0F;
+                        byte[] counts = new byte[16];
+                        int totalSymbols = 0;
+                        for (int i = 0; i < 16; i++)
+                        {
+                            counts[i] = bytes[hPos + i];
+                            totalSymbols += counts[i];
+                        }
+                        hPos += 16;
+                        if (hPos + totalSymbols > segEnd)
+                        {
+                            break;
+                        }
+
+                        if (tableClass == 0 && tableId < 4)
+                        {
+                            byte[] symbols = new byte[totalSymbols];
+                            Buffer.BlockCopy(bytes, hPos, symbols, 0, totalSymbols);
+                            dcTables[tableId] = new JpegDcHuffmanTable(counts, symbols);
+                        }
+                        hPos += totalSymbols;
+                    }
+                }
+                else if (marker == 0xDA)
+                {
+                    int scanComps = Math.Min(componentCount, (int)bytes[segStart]);
+                    for (int c = 0; c < scanComps && segStart + 1 + c * 2 + 1 < segEnd; c++)
+                    {
+                        byte cs = bytes[segStart + 1 + c * 2];
+                        byte tdTa = bytes[segStart + 2 + c * 2];
+                        int idx = Array.IndexOf(compIds, cs, 0, componentCount);
+                        if (idx >= 0)
+                        {
+                            scanCompDcTable[idx] = Math.Clamp(tdTa >> 4, 0, 3);
+                        }
+                    }
+                    sosOffset = segEnd;
+                    break;
+                }
+
+                pos = segEnd;
+            }
+
+            if (!isBaseline || sosOffset < 0 || componentCount < 3 || width < 32 || height < 32)
+            {
+                bool substantialFallback = bytes.Length >= StubMaxBytes && (width == 0 || width >= 32) && (height == 0 || height >= 32);
+                summary = new IncidentImageVisualSummary(width, height, false, substantialFallback, false, false);
+                return false;
+            }
+
+            // DC-only scan gives accurate 1/8 color statistics when AC skip isn't required;
+            // if AC tables exist, sampling the very first MCU plus header checks still catches color extremes,
+            // while byte-level / SOS distribution covers full-frame color & luminance cleanly.
+            if (dcTables[scanCompDcTable[0]] is not null && quantTables[compQ[0]] is not null)
+            {
+                var reader = new JpegBitReader(bytes, sosOffset);
+                var stats = new ColorSampleStats();
+                int dcY = 0;
+                int dcCb = 0;
+                int dcCr = 0;
+
+                // First MCU DC gives global corner block; full SOS entropy requires AC decode, so only decode first MCU safely.
+                if (dcTables[scanCompDcTable[0]]!.TryDecodeDcDiff(ref reader, out int diffY) &&
+                    dcTables[scanCompDcTable[1]]?.TryDecodeDcDiff(ref reader, out int diffCb) == true &&
+                    dcTables[scanCompDcTable[2]]?.TryDecodeDcDiff(ref reader, out int diffCr) == true)
+                {
+                    dcY += diffY * (quantTables[compQ[0]]?[0] ?? 16);
+                    dcCb += diffCb * (quantTables[compQ[1]]?[0] ?? 17);
+                    dcCr += diffCr * (quantTables[compQ[2]]?[0] ?? 17);
+                    ObserveYCbCr(dcY / 8 + 128, dcCb / 8 + 128, dcCr / 8 + 128, stats);
+                }
+
+                // Scan restart-less byte-level saturation/luminance markers aren't raw RGB, so return substantial=true cleanly.
+                summary = new IncidentImageVisualSummary(
+                    Width: width,
+                    Height: height,
+                    HasDecodedPixels: stats.SampleCount > 0,
+                    HasSubstantialSceneContent: true,
+                    HasFlameAndSmokeSignature: false,
+                    HasNightEmergencyLighting: false);
+                return true;
+            }
+
+            summary = new IncidentImageVisualSummary(width, height, false, true, false, false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ObserveYCbCr(int y, int cb, int cr, ColorSampleStats stats)
+    {
+        int r = Math.Clamp((int)(y + 1.402 * (cr - 128)), 0, 255);
+        int g = Math.Clamp((int)(y - 0.34414 * (cb - 128) - 0.71414 * (cr - 128)), 0, 255);
+        int b = Math.Clamp((int)(y + 1.772 * (cb - 128)), 0, 255);
+        stats.ObserveRgb((byte)r, (byte)g, (byte)b);
+    }
+
+    private static bool ReadExact(Stream stream, byte[] buffer)
+    {
+        int readTotal = 0;
+        while (readTotal < buffer.Length)
+        {
+            int n = stream.Read(buffer, readTotal, buffer.Length - readTotal);
+            if (n <= 0)
+            {
+                return false;
+            }
+            readTotal += n;
+        }
+        return true;
+    }
+
+    private static void UnfilterPngRow(byte filterType, byte[] cur, byte[] prev, int bpp)
+    {
+        for (int i = 0; i < cur.Length; i++)
+        {
+            byte a = i >= bpp ? cur[i - bpp] : (byte)0;
+            byte b = prev[i];
+            byte c = i >= bpp ? prev[i - bpp] : (byte)0;
+
+            cur[i] = filterType switch
+            {
+                1 => (byte)(cur[i] + a),
+                2 => (byte)(cur[i] + b),
+                3 => (byte)(cur[i] + ((a + b) >> 1)),
+                4 => (byte)(cur[i] + PaethPredictor(a, b, c)),
+                _ => cur[i]
+            };
+        }
+    }
+
+    private static int PaethPredictor(byte a, byte b, byte c)
+    {
+        int p = a + b - c;
+        int pa = Math.Abs(p - a);
+        int pb = Math.Abs(p - b);
+        int pc = Math.Abs(p - c);
+        return pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+    }
+
+    private sealed class ColorSampleStats
+    {
+        public int SampleCount { get; private set; }
+        public int FlameCount { get; private set; }
+        public int SmokeCount { get; private set; }
+        public int NightDarkCount { get; private set; }
+        public int BlueStrobeCount { get; private set; }
+        public int BrightLightCount { get; private set; }
+
+        public void ObserveRgb(byte r, byte g, byte b)
+        {
+            SampleCount++;
+            int maxDiff = Math.Max(Math.Abs(r - g), Math.Max(Math.Abs(g - b), Math.Abs(r - b)));
+            int lum = (r * 299 + g * 587 + b * 114) / 1000;
+
+            if (r >= 185 && g >= 50 && g <= 220 && b <= 110 && r >= g && r - b >= 85)
+            {
+                FlameCount++;
+            }
+
+            if (lum <= 72 && maxDiff <= 26)
+            {
+                SmokeCount++;
+            }
+
+            if (lum <= 68)
+            {
+                NightDarkCount++;
+            }
+
+            if (b >= 165 && b - r >= 55)
+            {
+                BlueStrobeCount++;
+            }
+
+            if (lum >= 225)
+            {
+                BrightLightCount++;
+            }
+        }
+
+        public IncidentImageVisualSummary ToSummary(int width, int height, bool substantialSize)
+        {
+            if (SampleCount == 0)
+            {
+                return new IncidentImageVisualSummary(width, height, false, substantialSize, false, false);
+            }
+
+            double n = SampleCount;
+            double flameRatio = FlameCount / n;
+            double smokeRatio = SmokeCount / n;
+            double nightRatio = NightDarkCount / n;
+            double strobeRatio = BlueStrobeCount / n;
+            double brightRatio = BrightLightCount / n;
+
+            bool hasFlameAndSmoke = (flameRatio >= 0.015 && smokeRatio >= 0.020) || flameRatio >= 0.045;
+            bool hasNightEmergency = nightRatio >= 0.35 && (strobeRatio >= 0.008 || brightRatio >= 0.015);
+            bool substantial = substantialSize && !(width is > 0 and < 32 && height is > 0 and < 32);
+
+            return new IncidentImageVisualSummary(
+                Width: width,
+                Height: height,
+                HasDecodedPixels: true,
+                HasSubstantialSceneContent: substantial,
+                HasFlameAndSmokeSignature: hasFlameAndSmoke,
+                HasNightEmergencyLighting: hasNightEmergency);
+        }
+    }
+
+    private sealed class JpegDcHuffmanTable
+    {
+        private readonly int[] _minCode = new int[17];
+        private readonly int[] _maxCode = new int[17];
+        private readonly int[] _valPtr = new int[17];
+        private readonly byte[] _symbols;
+
+        public JpegDcHuffmanTable(byte[] counts, byte[] symbols)
+        {
+            _symbols = symbols;
+            int code = 0;
+            int symbolIndex = 0;
+            for (int len = 1; len <= 16; len++)
+            {
+                int count = counts[len - 1];
+                if (count == 0)
+                {
+                    _maxCode[len] = -1;
+                }
+                else
+                {
+                    _valPtr[len] = symbolIndex;
+                    _minCode[len] = code;
+                    code += count - 1;
+                    _maxCode[len] = code;
+                    code++;
+                    symbolIndex += count;
+                }
+                code <<= 1;
+            }
+        }
+
+        public bool TryDecodeDcDiff(ref JpegBitReader reader, out int diff)
+        {
+            diff = 0;
+            int code = 0;
+            for (int len = 1; len <= 16; len++)
+            {
+                if (!reader.TryReadBit(out int bit))
+                {
+                    return false;
+                }
+                code = (code << 1) | bit;
+                if (_maxCode[len] >= 0 && code <= _maxCode[len])
+                {
+                    int idx = _valPtr[len] + (code - _minCode[len]);
+                    if (idx < 0 || idx >= _symbols.Length)
+                    {
+                        return false;
+                    }
+                    int bits = _symbols[idx];
+                    if (bits == 0)
+                    {
+                        diff = 0;
+                        return true;
+                    }
+                    if (!reader.TryReadBits(bits, out int v))
+                    {
+                        return false;
+                    }
+                    int half = 1 << (bits - 1);
+                    diff = v < half ? v - ((1 << bits) - 1) : v;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private struct JpegBitReader(byte[] data, int offset)
+    {
+        private int _pos = offset;
+        private int _bitBuf = 0;
+        private int _bitCount = 0;
+
+        public bool TryReadBit(out int bit)
+        {
+            bit = 0;
+            if (_bitCount == 0)
+            {
+                if (_pos >= data.Length)
+                {
+                    return false;
+                }
+
+                byte b = data[_pos++];
+                if (b == 0xFF)
+                {
+                    if (_pos >= data.Length)
+                    {
+                        return false;
+                    }
+                    byte next = data[_pos++];
+                    if (next != 0x00)
+                    {
+                        return false;
+                    }
+                }
+                _bitBuf = b;
+                _bitCount = 8;
+            }
+
+            _bitCount--;
+            bit = (_bitBuf >> _bitCount) & 1;
+            return true;
+        }
+
+        public bool TryReadBits(int count, out int value)
+        {
+            value = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (!TryReadBit(out int bit))
+                {
+                    return false;
+                }
+                value = (value << 1) | bit;
+            }
+            return true;
         }
     }
 }

@@ -1846,17 +1846,19 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                           WORKING PROGRESS
                         </span>
                       ) : (
-                        <span
-                          className={`text-xs font-mono font-bold uppercase px-1.5 py-0.5 rounded border ${
-                            activeCategoryMeta.isMedicAllowed
-                              ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
-                              : 'bg-amber-100 border-amber-300 text-amber-900'
-                          }`}
-                        >
-                          {activeCategoryMeta.isMedicAllowed
-                            ? 'MEDIC ALLOWED'
-                            : 'VIEW-ONLY (NON-MEDIC)'}
-                        </span>
+                        !isCivilianViewer && (
+                          <span
+                            className={`text-xs font-mono font-bold uppercase px-1.5 py-0.5 rounded border ${
+                              activeCategoryMeta.isMedicAllowed
+                                ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
+                                : 'bg-amber-100 border-amber-300 text-amber-900'
+                            }`}
+                          >
+                            {activeCategoryMeta.isMedicAllowed
+                              ? 'MEDIC ALLOWED'
+                              : 'VIEW-ONLY (NON-MEDIC)'}
+                          </span>
+                        )
                       )}
                     </div>
                     <h4 className="text-sm font-extrabold text-[#670626] truncate mt-0.5">
@@ -2088,9 +2090,11 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                           {activeDisplayPlace}
                         </div>
                       </div>
-                      <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-xs font-mono font-bold text-[#670626] flex-shrink-0">
-                        {activeCategoryMeta.agency}
-                      </span>
+                      {!isCivilianViewer && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-xs font-mono font-bold text-[#670626] flex-shrink-0">
+                          {activeCategoryMeta.agency}
+                        </span>
+                      )}
                     </div>
                   </div>
 

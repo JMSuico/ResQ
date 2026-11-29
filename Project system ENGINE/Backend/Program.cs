@@ -29,6 +29,12 @@ if (args.Length > 0 && CliCommandRunner.IsCliCommand(args))
 {
     builder.Logging.ClearProviders();
 }
+builder.Configuration.AddUserSecrets<Program>(optional: true, reloadOnChange: true);
+string mountedUserSecretsPath = "/app/UserSecrets/secrets.json";
+if (File.Exists(mountedUserSecretsPath))
+{
+    builder.Configuration.AddJsonFile(mountedUserSecretsPath, optional: true, reloadOnChange: true);
+}
 string[] localConfigPaths =
 [
     "appsettings.Local.json",

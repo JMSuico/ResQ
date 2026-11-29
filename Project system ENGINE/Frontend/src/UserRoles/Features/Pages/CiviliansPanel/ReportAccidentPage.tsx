@@ -263,8 +263,6 @@ export const ReportAccidentPage: React.FC = () => {
     setCaptureMetadata(meta);
     if (meta.aiPreview) {
       applyAiAnalysisResult(meta.aiPreview);
-      setIsAnalyzingAi(false);
-      return;
     }
     void triggerDualAiVisionAnalysis(meta.analysisImageDataUrl || dataUrl);
   };
@@ -1006,7 +1004,7 @@ export const ReportAccidentPage: React.FC = () => {
                     ? 'Non-incident detected — flagged for duty officer triage'
                     : isAutoApproveEligible
                     ? 'AI Verified — AI Auto-Approved Eligible'
-                    : aiAnalysis.aiVerificationStatus || 'Awaiting Triage — Duty Officer Verification'}
+                    : 'Incident detected — queued for duty officer verification'}
                 </span>
               </div>
 
@@ -1348,6 +1346,9 @@ export const ReportAccidentPage: React.FC = () => {
         onClose={() => setIsCameraOpen(false)}
         onCapture={handleCaptureComplete}
         title="Reports Incident Camera"
+        categoryHint={category}
+        titleHint={title}
+        noteHint={note}
       />
     </div>
   );

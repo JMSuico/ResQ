@@ -291,7 +291,10 @@ public record AlertResponse(
     DateTime Timestamp,
     bool IsRead,
     bool HasImage,
-    string? ImageUrl
+    string? ImageUrl,
+    string? TargetAudience = null,
+    string? TargetUnit = null,
+    Guid? ReporterId = null
 );
 
 public record SettingResponse(

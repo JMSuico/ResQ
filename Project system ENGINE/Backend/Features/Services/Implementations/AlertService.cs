@@ -27,28 +27,160 @@ public class AlertService(
     public async Task MarkReadAsync(Guid userId, string reportId, CancellationToken ct = default) =>
         await ExecuteMarkReadInternalAsync(userId, reportId, ct);
 
-    public async Task<int> MarkAllReadAsync(Guid userId, CancellationToken ct = default) =>
-        userId == Guid.Empty
-            ? 0
-            : await alertRepo.MarkAllAsReadAsync(userId, (await reportRepo.GetAllAsync(ct)).Select(r => r.Id), ct);
+    public async Task<int> MarkAllReadAsync(Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty)
+        {
+            return 0;
+        }
 
-    private async Task<List<AlertResponse>> LoadAlertsInternalAsync(Guid userId, CancellationToken ct) =>
-        await reportRepo.GetAllAsync(ct) is var reports
-        && await alertRepo.GetUserAlertsAsync(userId, ct) is var readStates
-        && readStates.Where(s => s.IsRead).Select(s => s.ReportId).ToHashSet() is var readReportIds
-            ? reports.Take(25).Select(r => new AlertResponse(
-                r.Id,
-                r.ReferenceCode,
-                r.Title,
-                Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident,
-                Enum.IsDefined(r.Severity) ? r.Severity : IncidentSeverity.Medium,
-                Enum.IsDefined(r.Status) ? r.Status : ReportStatus.Reported,
-                r.CreatedAt,
-                readReportIds.Contains(r.Id),
-                !string.IsNullOrWhiteSpace(r.ImageCapturePath),
-                !string.IsNullOrWhiteSpace(r.ImageCapturePath) ? $"/api/reports/{r.Id}/image" : null
-            )).ToList()
+        User? activeUser = await userRepo.GetByIdAsync(userId, ct);
+        List<Report> visibleReports = (await reportRepo.GetAllAsync(ct))
+            .Where(r => IsReportVisibleInRoleAlerts(r, activeUser))
+            .ToList();
+        return await alertRepo.MarkAllAsReadAsync(userId, visibleReports.Select(r => r.Id), ct);
+    }
+
+    private async Task<List<AlertResponse>> LoadAlertsInternalAsync(Guid userId, CancellationToken ct)
+    {
+        User? activeUser = userId != Guid.Empty ? await userRepo.GetByIdAsync(userId, ct) : null;
+        List<Report> reports = await reportRepo.GetAllAsync(ct);
+        List<AlertReadState> readStates = userId != Guid.Empty
+            ? await alertRepo.GetUserAlertsAsync(userId, ct)
             : [];
+        HashSet<Guid> readReportIds = readStates.Where(s => s.IsRead).Select(s => s.ReportId).ToHashSet();
+
+        return reports
+            .Where(r => IsReportVisibleInRoleAlerts(r, activeUser))
+            .Take(25)
+            .Select(r =>
+            {
+                var (audience, targetUnit) = ResolveAlertTargetScope(r, activeUser);
+                return new AlertResponse(
+                    r.Id,
+                    r.ReferenceCode,
+                    r.Title,
+                    Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident,
+                    Enum.IsDefined(r.Severity) ? r.Severity : IncidentSeverity.Medium,
+                    Enum.IsDefined(r.Status) ? r.Status : ReportStatus.Reported,
+                    r.CreatedAt,
+                    readReportIds.Contains(r.Id),
+                    !string.IsNullOrWhiteSpace(r.ImageCapturePath),
+                    !string.IsNullOrWhiteSpace(r.ImageCapturePath) ? $"/api/reports/{r.Id}/image" : null,
+                    audience,
+                    targetUnit,
+                    r.ReporterId
+                );
+            })
+            .ToList();
+    }
+
+    private static bool IsMunicipalBroadcast(Report report) =>
+        report.ReferenceCode.StartsWith("BRD-", StringComparison.OrdinalIgnoreCase);
+
+    private static string NormalizeResponderUnit(ResponderUnitType? unit) =>
+        unit switch
+        {
+            ResponderUnitType.RHU => "RHU",
+            ResponderUnitType.FIRE => "FIRE",
+            ResponderUnitType.PNP or ResponderUnitType.Security => "PNP",
+            _ => string.Empty
+        };
+
+    private static string NormalizeUnitCodeText(string? rawUnit)
+    {
+        string upper = (rawUnit ?? string.Empty).Trim().ToUpperInvariant();
+        if (upper.Contains("RHU", StringComparison.Ordinal) || upper.Contains("MEDIC", StringComparison.Ordinal))
+        {
+            return "RHU";
+        }
+        if (upper.Contains("FIRE", StringComparison.Ordinal) || upper.Contains("BFP", StringComparison.Ordinal))
+        {
+            return "FIRE";
+        }
+        if (upper.Contains("PNP", StringComparison.Ordinal) || upper.Contains("POLICE", StringComparison.Ordinal) || upper.Contains("SECURITY", StringComparison.Ordinal))
+        {
+            return "PNP";
+        }
+        return string.Empty;
+    }
+
+    private static bool MatchesResponderUnit(Report report, string unitCode)
+    {
+        if (string.IsNullOrEmpty(unitCode) || IsMunicipalBroadcast(report))
+        {
+            return false;
+        }
+
+        // If explicitly allocated to a unit, restrict strictly to that allocated unit.
+        string allocatedUnit = NormalizeUnitCodeText(report.AllocatedUnitCode);
+        if (!string.IsNullOrEmpty(allocatedUnit))
+        {
+            return string.Equals(allocatedUnit, unitCode, StringComparison.Ordinal);
+        }
+
+        // Evaluate multi-agency or AI-recommended agency strings before falling back to category.
+        string rec = (report.RecommendedAgencyUnit ?? string.Empty).Trim().ToUpperInvariant();
+        if (!string.IsNullOrEmpty(rec))
+        {
+            if (rec.Contains("NON-INCIDENT", StringComparison.Ordinal) || rec.Contains("NONINCIDENT", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (rec.Contains("JOINT DISPATCH", StringComparison.Ordinal))
+            {
+                return unitCode is "RHU" or "FIRE" or "PNP";
+            }
+
+            string recUnit = NormalizeUnitCodeText(rec);
+            if (!string.IsNullOrEmpty(recUnit))
+            {
+                return string.Equals(recUnit, unitCode, StringComparison.Ordinal);
+            }
+        }
+
+        return unitCode switch
+        {
+            "RHU" => report.Category == IncidentCategory.MedicalEmergency,
+            "FIRE" => report.Category == IncidentCategory.StructuralFire,
+            "PNP" => report.Category is IncidentCategory.CrimeOrSecurity or IncidentCategory.VehicularAccident,
+            _ => false
+        };
+    }
+
+    private static bool IsReportVisibleInRoleAlerts(Report report, User? activeUser)
+    {
+        if (activeUser is null)
+        {
+            return IsMunicipalBroadcast(report);
+        }
+
+        return activeUser.Role switch
+        {
+            UserRole.LDRRMO_Admin => true,
+            UserRole.Responder => MatchesResponderUnit(report, NormalizeResponderUnit(activeUser.Unit)),
+            UserRole.Civilian => report.ReporterId == activeUser.Id || IsMunicipalBroadcast(report),
+            _ => false
+        };
+    }
+
+    private static (string Audience, string TargetUnit) ResolveAlertTargetScope(Report report, User? activeUser)
+    {
+        if (activeUser is null)
+        {
+            return ("CIVILIAN", "CIVILIAN");
+        }
+
+        return activeUser.Role switch
+        {
+            UserRole.LDRRMO_Admin => ("ADMIN", "LDRRMO"),
+            UserRole.Responder => NormalizeResponderUnit(activeUser.Unit) is var unit && !string.IsNullOrEmpty(unit)
+                ? ($"RESPONDER_{unit}", unit)
+                : ("RESPONDER", string.Empty),
+            UserRole.Civilian => ("CIVILIAN", "CIVILIAN"),
+            _ => ("CIVILIAN", "CIVILIAN")
+        };
+    }
 
     private async Task<object> ExecuteBroadcastInternalAsync(Guid adminId, CreateAlertBroadcastRequest request, CancellationToken ct)
     {

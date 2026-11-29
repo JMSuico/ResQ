@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-ResQTrack Roboflow Serverless Workflow Runner (inference-sdk >= 1.5.0).
-Executes header-authenticated Roboflow Workflows with 15-minute workflow caching
-for both face detection (classes: "face") and Philippine ID detection
-(classes: "driver, postal, umid", dataset: yolov8-ctdd4/philippine-ids).
+ResQTrack Roboflow Serverless & Dataset Inference Runner (inference-sdk >= 1.5.0).
+Executes header-authenticated Roboflow Workflows (--workspace + --workflow) with
+15-minute workflow caching OR direct Roboflow dataset model inference (--model-id)
+for incident accident detection (accident-and-non-accident-label-image-dataset/14),
+face detection (classes: "face"), and Philippine IDs (yolov8-ctdd4/philippine-ids).
 Zero emojis, pure ASCII JSON output on stdout.
 """
 
@@ -14,12 +15,13 @@ import sys
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run Roboflow Serverless Workflow via inference-sdk")
+    parser = argparse.ArgumentParser(description="Run Roboflow Serverless Workflow or Dataset Model via inference-sdk")
     parser.add_argument("--api-url", default="https://serverless.roboflow.com")
-    parser.add_argument("--workspace", required=True)
-    parser.add_argument("--workflow", required=True)
+    parser.add_argument("--workspace", default="")
+    parser.add_argument("--workflow", default="")
+    parser.add_argument("--model-id", default="")
     parser.add_argument("--image", required=True)
-    parser.add_argument("--classes", required=True)
+    parser.add_argument("--classes", default="")
     parser.add_argument("--use-cache", default="true")
     args = parser.parse_args()
 
@@ -31,6 +33,14 @@ def main() -> int:
     if not os.path.exists(args.image):
         print(json.dumps({"error": "MISSING_IMAGE_FILE"}))
         return 3
+
+    workspace = str(args.workspace or "").strip()
+    workflow = str(args.workflow or "").strip()
+    model_id = str(args.model_id or "").strip().lstrip("/")
+    has_workflow = bool(workspace and workflow)
+    if not has_workflow and not model_id:
+        print(json.dumps({"error": "MISSING_WORKFLOW_OR_MODEL_ID"}))
+        return 5
 
     try:
         from inference_sdk import InferenceHTTPClient, InferenceConfiguration
@@ -50,17 +60,22 @@ def main() -> int:
             )
         )
 
-        result = client.run_workflow(
-            workspace_name=args.workspace,
-            workflow_id=args.workflow,
-            images={
-                "image": args.image,
-            },
-            parameters={
-                "classes": args.classes,
-            },
-            use_cache=use_cache_flag,  # cache workflow definition for 15 minutes
-        )
+        if has_workflow:
+            workflow_params = {"classes": args.classes} if str(args.classes or "").strip() else {}
+            result = client.run_workflow(
+                workspace_name=workspace,
+                workflow_id=workflow,
+                images={
+                    "image": args.image,
+                },
+                parameters=workflow_params,
+                use_cache=use_cache_flag,  # cache workflow definition for 15 minutes
+            )
+        else:
+            result = client.infer(
+                args.image,
+                model_id=model_id,
+            )
 
         print(json.dumps(result, default=str))
         return 0

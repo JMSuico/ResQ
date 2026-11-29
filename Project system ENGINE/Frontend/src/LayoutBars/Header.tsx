@@ -19,7 +19,6 @@ import {
   CheckCircle2,
   Check,
   CheckCheck,
-  Trash2,
   X,
   Clock,
   Volume2,
@@ -29,7 +28,15 @@ import {
 import { UserSessionChip, UserSessionChipProps } from './UserSessionChip';
 import { useDrawerSidebar } from '@/Shared/ToggleDrawerSidebarMenu';
 import { requestJson } from '@/Endpoints/apiClient';
-import { getAlerts, getAllReports, markAlertRead, markAllAlertsRead, AlertItem, ReportItem } from '@/Endpoints/reportsApi';
+import {
+  getAlerts,
+  getAllReports,
+  getMyReports,
+  markAlertRead,
+  markAllAlertsRead,
+  AlertItem,
+  ReportItem
+} from '@/Endpoints/reportsApi';
 import { getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { createPortal } from 'react-dom';
@@ -53,7 +60,9 @@ export interface ResponderNotificationItem {
   category: ResponderNotificationCategory;
   statusLabel?: string;
   incidentCategory?: string;
+  targetAudience?: string;
   targetUnit?: string;
+  reporterId?: string;
   title: string;
   message: string;
   timestamp: string;
@@ -67,6 +76,7 @@ interface RawNotificationPayload {
   id?: string;
   reportId?: string;
   referenceCode?: string;
+  reporterId?: string | null;
   type?: string;
   notificationType?: string;
   category?: string;
@@ -78,6 +88,7 @@ interface RawNotificationPayload {
   closedAt?: string | null;
   resolvedAt?: string | null;
   incidentCategory?: string;
+  targetAudience?: string | null;
   targetUnit?: string;
   unit?: string;
   agency?: string;
@@ -105,45 +116,55 @@ const ALERT_POLL_INTERVAL_MS = 10000;
 const MAX_DISPLAY_UNREAD_COUNT = 99;
 const LOCAL_STORAGE_READ_KEY = 'resqtrack.alerts.read';
 
-const COMPACT_FILTER_CATEGORIES: ReadonlyArray<{
-  category: ResponderNotificationCategory;
-  label: string;
-}> = [
-  { category: 'REQUEST DISPATCH DEPLOY', label: 'Dispatch' },
-  { category: 'ADMIN REQUEST YOU TO DEPLOY', label: 'Admin Deploy' },
-  { category: 'INCIDENT HAPPENS ON', label: 'Incident Reported' },
-  { category: 'VERIFIED SUBMITTED INCIDENT LOGS', label: 'Approved' }
-];
-
-const SEVERITY_PRIORITY_RANK: Record<string, number> = {
-  CRITICAL: 4,
-  SEVERE: 4,
-  HIGH: 3,
-  MEDIUM: 2,
-  LOW: 1
-};
-
 const normalizeUnitCode = (unit?: string): string => {
   const upper = (unit || '').toUpperCase().trim();
-  if (upper === 'MEDIC') return 'RHU';
-  if (upper === 'BFP') return 'FIRE';
-  if (upper === 'SECURITY' || upper === 'POLICE') return 'PNP';
+  if (upper.includes('MEDIC') || upper.includes('RHU')) return 'RHU';
+  if (upper.includes('FIRE') || upper.includes('BFP')) return 'FIRE';
+  if (upper.includes('SECURITY') || upper.includes('POLICE') || upper.includes('PNP')) return 'PNP';
   return upper;
+};
+
+const extractCanonicalTargetUnits = (rawUnit?: string): string[] => {
+  const upper = (rawUnit || '').toUpperCase().trim();
+  if (!upper || upper === 'NONE' || upper.includes('NON-INCIDENT') || upper.includes('NONINCIDENT')) {
+    return [];
+  }
+  if (upper.includes('JOINT DISPATCH')) {
+    return ['RHU', 'FIRE', 'PNP'];
+  }
+  const matched: string[] = [];
+  if (upper.includes('RHU') || upper.includes('MEDIC')) matched.push('RHU');
+  if (upper.includes('FIRE') || upper.includes('BFP')) matched.push('FIRE');
+  if (upper.includes('PNP') || upper.includes('POLICE') || upper.includes('SECURITY')) matched.push('PNP');
+  return matched;
+};
+
+const normalizeSessionRole = (rawRole?: string): 'admin' | 'responder' | 'civilian' => {
+  const lower = (rawRole || '').toLowerCase().trim();
+  if (lower.includes('admin') || lower.includes('ldrrmo') || lower === '1') {
+    return 'admin';
+  }
+  if (lower.includes('responder')) {
+    return 'responder';
+  }
+  return 'civilian';
 };
 
 const resolveActiveSessionScope = (
   propUser?: HeaderProps['user']
-): { role: string; unit: string } => {
+): { userId: string; role: 'admin' | 'responder' | 'civilian'; unit: string } => {
+  let userId = propUser?.id && propUser.id !== '-' ? propUser.id : '';
   let role = propUser?.role || '';
   let unit = propUser?.unit || '';
 
-  if (typeof window !== 'undefined' && (!role || !unit || unit === 'None')) {
+  if (typeof window !== 'undefined') {
     try {
       const tabRaw =
         window.sessionStorage.getItem('resqtrack_session') ||
         window.sessionStorage.getItem('resqtrack_user');
       if (tabRaw) {
-        const parsed = JSON.parse(tabRaw) as { role?: string; unit?: string };
+        const parsed = JSON.parse(tabRaw) as { userId?: string; id?: string; role?: string; unit?: string };
+        userId = userId || parsed.userId || parsed.id || '';
         role = role || parsed.role || '';
         if (!unit || unit === 'None') unit = parsed.unit || '';
       }
@@ -157,28 +178,92 @@ const resolveActiveSessionScope = (
   }
 
   return {
-    role: String(role ?? '').toLowerCase().trim(),
+    userId: String(userId).trim(),
+    role: normalizeSessionRole(role),
     unit: normalizeUnitCode(unit)
   };
 };
 
-const doesNotificationMatchUnit = (
-  item: ResponderNotificationItem,
-  activeRole: string,
-  activeUnit: string
-): boolean => {
-  if (activeRole !== 'responder') return true;
-  if (!activeUnit || activeUnit === 'NONE') return true;
+const getScopeDisplayMeta = (scope: { role: 'admin' | 'responder' | 'civilian'; unit: string }) => {
+  if (scope.role === 'admin') {
+    return {
+      badge: 'ADMIN',
+      subtitle: 'Admin command alerts, pending verifications & dispatch oversight'
+    };
+  }
+  if (scope.role === 'civilian') {
+    return {
+      badge: 'CIVILIAN',
+      subtitle: 'Your report status updates & official Katipunan advisories'
+    };
+  }
+  switch (scope.unit) {
+    case 'FIRE':
+      return {
+        badge: 'FIRE (BFP)',
+        subtitle: 'Exclusive BFP Fire & Rescue incidents & deploy orders'
+      };
+    case 'PNP':
+      return {
+        badge: 'PNP',
+        subtitle: 'Exclusive PNP Police patrol, traffic & security alerts'
+      };
+    case 'RHU':
+    default:
+      return {
+        badge: 'MEDIC (RHU)',
+        subtitle: 'Exclusive RHU Medic trauma, medical & EMS dispatches'
+      };
+  }
+};
 
-  const explicitTarget = normalizeUnitCode(item.targetUnit);
-  if (explicitTarget && explicitTarget !== 'NONE') {
-    return explicitTarget === activeUnit;
+const isNotificationExclusiveToSession = (
+  item: ResponderNotificationItem,
+  scope: { userId: string; role: 'admin' | 'responder' | 'civilian'; unit: string }
+): boolean => {
+  const audienceUpper = (item.targetAudience || '').toUpperCase().trim();
+  const isBroadcast = (item.referenceCode || '').toUpperCase().startsWith('BRD-');
+
+  if (scope.role === 'admin') {
+    if (audienceUpper === 'CIVILIAN') {
+      return isBroadcast;
+    }
+    return true;
+  }
+
+  if (scope.role === 'civilian') {
+    if (item.category === 'REQUEST DISPATCH DEPLOY' || item.category === 'ADMIN REQUEST YOU TO DEPLOY') {
+      return false;
+    }
+    if (audienceUpper.startsWith('RESPONDER_') || audienceUpper === 'ADMIN') {
+      return false;
+    }
+    if (isBroadcast || audienceUpper === 'CIVILIAN') {
+      return true;
+    }
+    return Boolean(scope.userId && item.reporterId && item.reporterId.toLowerCase() === scope.userId.toLowerCase());
+  }
+
+  // Strictly segregated Responder unit channels: RHU (Medic) vs FIRE (BFP) vs PNP
+  const activeUnit = normalizeUnitCode(scope.unit);
+  if (!activeUnit || activeUnit === 'NONE') {
+    return false;
+  }
+
+  if (audienceUpper.startsWith('RESPONDER_') && audienceUpper !== `RESPONDER_${activeUnit}`) {
+    return false;
+  }
+
+  const explicitUnits = extractCanonicalTargetUnits(item.targetUnit);
+  if (explicitUnits.length > 0) {
+    return explicitUnits.includes(activeUnit);
   }
 
   const text = `${item.incidentCategory || ''} ${item.title || ''} ${item.message || ''} ${item.referenceCode || ''}`.toUpperCase();
 
   if (activeUnit === 'FIRE') {
     return (
+      text.includes('STRUCTURALFIRE') ||
       text.includes('FIRE') ||
       text.includes('HAZMAT') ||
       text.includes('FLAME') ||
@@ -195,6 +280,7 @@ const doesNotificationMatchUnit = (
 
   if (activeUnit === 'RHU') {
     return (
+      text.includes('MEDICALEMERGENCY') ||
       text.includes('MEDICAL') ||
       text.includes('MEDIC') ||
       text.includes('RHU') ||
@@ -219,11 +305,13 @@ const doesNotificationMatchUnit = (
 
   if (activeUnit === 'PNP') {
     return (
+      text.includes('CRIMEORSECURITY') ||
       text.includes('CRIME') ||
       text.includes('SECURITY') ||
       text.includes('PNP') ||
       text.includes('POLICE') ||
       text.includes('PATROL') ||
+      text.includes('VEHICULARACCIDENT') ||
       text.includes('VEHICULAR') ||
       text.includes('TRAFFIC') ||
       text.includes('COLLISION') ||
@@ -238,7 +326,7 @@ const doesNotificationMatchUnit = (
     );
   }
 
-  return true;
+  return false;
 };
 
 const normalizeNotificationCategory = (
@@ -360,7 +448,7 @@ const resolveIncidentStatusLabel = (
   if (category === 'ADMIN REQUEST YOU TO DEPLOY') {
     return 'Admin Deploy Order';
   }
-  return 'Incident Reported';
+  return 'Incident Alert';
 };
 
 const resolveTargetRoute = (
@@ -375,8 +463,10 @@ const resolveTargetRoute = (
     }
     return explicitRoute;
   }
-  if (activeRole === 'ldrrmo_admin' || activeRole === 'admin') {
-    return '/admin/incidents';
+  if (activeRole === 'admin' || activeRole === 'ldrrmo_admin') {
+    return category === 'REQUEST DISPATCH DEPLOY' || category === 'ADMIN REQUEST YOU TO DEPLOY'
+      ? '/admin/dispatch'
+      : '/admin/incidents';
   }
   if (activeRole === 'civilian') {
     return '/civilian/my-reports';
@@ -445,7 +535,9 @@ const normalizeRawNotification = (
     category,
     statusLabel,
     incidentCategory: raw.incidentCategory || raw.category,
+    targetAudience: raw.targetAudience || undefined,
     targetUnit: raw.targetUnit || raw.recommendedAgencyUnit || raw.unit || raw.agency,
+    reporterId: raw.reporterId || undefined,
     title,
     message,
     timestamp,
@@ -482,6 +574,9 @@ const mapAlertToNotification = (
       id: alert.reportId,
       reportId: alert.reportId,
       referenceCode: alert.referenceCode,
+      reporterId: alert.reporterId,
+      targetAudience: alert.targetAudience,
+      targetUnit: alert.targetUnit || undefined,
       title: alert.title,
       category: alert.category,
       status: alert.status,
@@ -503,7 +598,8 @@ const mapReportToNotification = (
   idx: number,
   readIds: string[],
   activeRole: string,
-  activeUnit: string
+  activeUnit: string,
+  fromCivilianMine = false
 ): ResponderNotificationItem => {
   const statusLower = (report.status || '').trim().toLowerCase();
   const isDone =
@@ -538,6 +634,8 @@ const mapReportToNotification = (
       id: report.id,
       reportId: report.id,
       referenceCode: report.referenceCode || report.id.slice(0, 8).toUpperCase(),
+      reporterId: report.reporterId,
+      targetAudience: fromCivilianMine ? 'CIVILIAN' : undefined,
       title: report.title,
       message: report.note || `${report.category} reported at ${report.locationLabel || 'Katipunan'}`,
       category: report.category,
@@ -545,7 +643,7 @@ const mapReportToNotification = (
       aiAutoApproved: report.aiAutoApproved,
       aiVerificationStatus: report.aiVerificationStatus,
       incidentCategory: report.category,
-      targetUnit: report.recommendedAgencyUnit || report.allocatedUnitCode || undefined,
+      targetUnit: report.allocatedUnitCode || report.recommendedAgencyUnit || undefined,
       severity: report.severity,
       timestamp: report.createdAt,
       locationLabel: report.locationLabel,
@@ -593,7 +691,7 @@ const mapDispatchToNotification = (
       category: dispatch.category,
       statusLabel,
       incidentCategory: dispatch.category,
-      targetUnit: dispatch.responderId,
+      targetUnit: dispatch.responderId || dispatch.responderName,
       severity: dispatch.severity,
       timestamp: dispatch.updatedAt || dispatch.requestedAt,
       locationLabel: dispatch.location,
@@ -623,8 +721,6 @@ const formatTimeAgo = (iso?: string): string => {
 export const Header: React.FC<HeaderProps> = ({ user }) => {
   const [isAlertsOpen, setIsAlertsOpen] = useState<boolean>(false);
   const [notifications, setNotifications] = useState<ResponderNotificationItem[]>([]);
-  const [activeFilter, setActiveFilter] = useState<'ALL' | 'UNREAD' | ResponderNotificationCategory>('ALL');
-  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest' | 'unread'>('newest');
   const [sirenMuted, setSirenMuted] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const { isCollapsed } = useDrawerSidebar();
@@ -633,9 +729,9 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   const bellWrapperRef = useRef<HTMLDivElement | null>(null);
   const alertsPanelRef = useRef<HTMLElement | null>(null);
   const liveEventsRef = useRef<ResponderNotificationItem[]>([]);
-  const clearedIdsRef = useRef<Set<string>>(new Set());
 
   const sessionScope = useMemo(() => resolveActiveSessionScope(user), [user]);
+  const scopeMeta = useMemo(() => getScopeDisplayMeta(sessionScope), [sessionScope]);
 
   const getLocallyReadIds = useCallback((): string[] => {
     try {
@@ -648,19 +744,19 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
   const synchronizeAllNotifications = useCallback(async () => {
     const readIds = getLocallyReadIds();
+    const isCivilian = sessionScope.role === 'civilian';
 
     const [alertsRes, reportsRes, dispatchesRes] = await Promise.allSettled([
       getAlerts(),
-      getAllReports(),
-      sessionScope.role !== 'civilian' ? getDispatchRequests() : Promise.resolve([] as DispatchRequestRecord[])
+      isCivilian ? getMyReports() : getAllReports(),
+      !isCivilian ? getDispatchRequests() : Promise.resolve([] as DispatchRequestRecord[])
     ]);
 
     const itemMap = new Map<string, ResponderNotificationItem>();
 
     // 1. Live in-session custom events
     for (const evtItem of liveEventsRef.current) {
-      if (clearedIdsRef.current.has(evtItem.id)) continue;
-      if (doesNotificationMatchUnit(evtItem, sessionScope.role, sessionScope.unit)) {
+      if (isNotificationExclusiveToSession(evtItem, sessionScope)) {
         itemMap.set(evtItem.id, {
           ...evtItem,
           isRead: evtItem.isRead || readIds.includes(evtItem.id)
@@ -668,7 +764,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       }
     }
 
-    // 2. Real PostgreSQL /api/alerts
+    // 2. Role/Unit-exclusive /api/alerts feed
     if (alertsRes.status === 'fulfilled' && Array.isArray(alertsRes.value)) {
       alertsRes.value.forEach((alertItem, idx) => {
         const normalized = mapAlertToNotification(
@@ -678,16 +774,13 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           sessionScope.role,
           sessionScope.unit
         );
-        if (
-          !clearedIdsRef.current.has(normalized.id) &&
-          doesNotificationMatchUnit(normalized, sessionScope.role, sessionScope.unit)
-        ) {
+        if (isNotificationExclusiveToSession(normalized, sessionScope)) {
           itemMap.set(normalized.id, normalized);
         }
       });
     }
 
-    // 3. Real PostgreSQL /api/reports
+    // 3. Role-exclusive report status feed (Civilians: own reports only; Admin/Responders: exclusive scope)
     if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value)) {
       reportsRes.value.slice(0, 25).forEach((reportItem, idx) => {
         const normalized = mapReportToNotification(
@@ -695,20 +788,17 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           idx,
           readIds,
           sessionScope.role,
-          sessionScope.unit
+          sessionScope.unit,
+          isCivilian
         );
-        if (
-          !itemMap.has(normalized.id) &&
-          !clearedIdsRef.current.has(normalized.id) &&
-          doesNotificationMatchUnit(normalized, sessionScope.role, sessionScope.unit)
-        ) {
+        if (!itemMap.has(normalized.id) && isNotificationExclusiveToSession(normalized, sessionScope)) {
           itemMap.set(normalized.id, normalized);
         }
       });
     }
 
-    // 4. Real PostgreSQL /api/dispatch-requests
-    if (dispatchesRes.status === 'fulfilled' && Array.isArray(dispatchesRes.value)) {
+    // 4. Dispatch requests (Admin & Responders only — never fetched or exposed to Civilians)
+    if (!isCivilian && dispatchesRes.status === 'fulfilled' && Array.isArray(dispatchesRes.value)) {
       dispatchesRes.value.slice(0, 25).forEach((dispatchItem, idx) => {
         const normalized = mapDispatchToNotification(
           dispatchItem,
@@ -717,17 +807,14 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           sessionScope.role,
           sessionScope.unit
         );
-        if (
-          !clearedIdsRef.current.has(normalized.id) &&
-          doesNotificationMatchUnit(normalized, sessionScope.role, sessionScope.unit)
-        ) {
+        if (isNotificationExclusiveToSession(normalized, sessionScope)) {
           itemMap.set(normalized.id, normalized);
         }
       });
     }
 
     setNotifications(Array.from(itemMap.values()));
-  }, [getLocallyReadIds, sessionScope.role, sessionScope.unit]);
+  }, [getLocallyReadIds, sessionScope]);
 
   useEffect(() => {
     void synchronizeAllNotifications();
@@ -748,7 +835,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           sessionScope.role,
           sessionScope.unit
         );
-        if (doesNotificationMatchUnit(incoming, sessionScope.role, sessionScope.unit)) {
+        if (isNotificationExclusiveToSession(incoming, sessionScope)) {
           liveEventsRef.current = [
             incoming,
             ...liveEventsRef.current.filter((item) => item.id !== incoming.id)
@@ -769,14 +856,14 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
             ...detail,
             incidentCategory: detail.incidentCategory || detail.category,
             notificationType: detail.notificationType || 'INCIDENT HAPPENS ON',
-            title: detail.title || 'New Emergency Incident Reported on Sector Radar'
+            title: detail.title || 'New Emergency Incident Alert'
           },
           Date.now() % 1000,
           readIds,
           sessionScope.role,
           sessionScope.unit
         );
-        if (doesNotificationMatchUnit(incoming, sessionScope.role, sessionScope.unit)) {
+        if (isNotificationExclusiveToSession(incoming, sessionScope)) {
           liveEventsRef.current = [
             incoming,
             ...liveEventsRef.current.filter((item) => item.id !== incoming.id)
@@ -804,8 +891,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     };
   }, [
     getLocallyReadIds,
-    sessionScope.role,
-    sessionScope.unit,
+    sessionScope,
     synchronizeAllNotifications
   ]);
 
@@ -826,43 +912,18 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
   const unitScopedNotifications = useMemo(
     () =>
-      notifications.filter((item) =>
-        doesNotificationMatchUnit(item, sessionScope.role, sessionScope.unit)
-      ),
-    [notifications, sessionScope.role, sessionScope.unit]
+      notifications
+        .filter((item) => isNotificationExclusiveToSession(item, sessionScope))
+        .sort((a, b) => {
+          const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
+          const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
+          return tsB - tsA;
+        }),
+    [notifications, sessionScope]
   );
 
   const unreadCount = useMemo(
     () => unitScopedNotifications.filter((item) => !item.isRead).length,
-    [unitScopedNotifications]
-  );
-
-  const filteredNotifications = useMemo(() => {
-    const filtered = unitScopedNotifications.filter((item) => {
-      if (activeFilter === 'ALL') return true;
-      if (activeFilter === 'UNREAD') return !item.isRead;
-      return item.category === activeFilter;
-    });
-
-    return [...filtered].sort((a, b) => {
-      const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
-      const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
-      if (sortOrder === 'oldest') {
-        return tsA - tsB;
-      }
-      if (sortOrder === 'unread') {
-        if (a.isRead !== b.isRead) return a.isRead ? 1 : -1;
-        const sevA = SEVERITY_PRIORITY_RANK[(a.severity || '').toUpperCase()] ?? 1;
-        const sevB = SEVERITY_PRIORITY_RANK[(b.severity || '').toUpperCase()] ?? 1;
-        if (sevA !== sevB) return sevB - sevA;
-      }
-      return tsB - tsA;
-    });
-  }, [unitScopedNotifications, activeFilter, sortOrder]);
-
-  const countByCategory = useCallback(
-    (cat: ResponderNotificationCategory): number =>
-      unitScopedNotifications.filter((n) => n.category === cat).length,
     [unitScopedNotifications]
   );
 
@@ -895,7 +956,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   const handleNotificationClick = (item: ResponderNotificationItem) => {
     void handleMarkSingleRead(item);
     setIsAlertsOpen(false);
-    navigate(item.targetRoute || '/responder/dashboard');
+    navigate(item.targetRoute || '/');
   };
 
   const handleMarkAllRead = async () => {
@@ -916,13 +977,6 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     } catch {
       // Non-blocking backend mark-all-read
     }
-  };
-
-  const handleClearReadNotifications = () => {
-    const readItems = unitScopedNotifications.filter((n) => n.isRead);
-    readItems.forEach((n) => clearedIdsRef.current.add(n.id));
-    liveEventsRef.current = liveEventsRef.current.filter((n) => !n.isRead);
-    setNotifications((prev) => prev.filter((n) => !n.isRead));
   };
 
   const getCategoryVisuals = (category: ResponderNotificationCategory, statusLabel?: string) => {
@@ -948,7 +1002,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           icon: AlertTriangle,
           badgeClass: 'bg-[#FAF5EE] text-[#670626] border-[#A83B4D]/45',
           iconWrapClass: 'bg-[#E9D9D0] border-[#670626]/30 text-[#670626]',
-          displayLabel: statusLabel || 'Incident Reported',
+          displayLabel: statusLabel || 'Incident Alert',
           routeLabel: sessionScope.unit === 'PNP' ? 'Incident Logs' : 'Incident Feed'
         };
       case 'SUBMITTED INCIDENT LOGS':
@@ -983,7 +1037,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     const trimmed = searchQuery.trim();
     const querySuffix = trimmed ? `?q=${encodeURIComponent(trimmed)}` : '';
 
-    if (sessionScope.role === 'ldrrmo_admin' || sessionScope.role === 'admin') {
+    if (sessionScope.role === 'admin') {
       navigate(`/admin/incidents${querySuffix}`);
     } else if (sessionScope.role === 'civilian') {
       navigate(`/civilian/my-reports${querySuffix}`);
@@ -1041,17 +1095,6 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
   const handleToggleAlerts = () => {
     setIsAlertsOpen((prev) => !prev);
-  };
-
-  const handleRadarClick = () => {
-    setIsAlertsOpen(false);
-    if (sessionScope.role === 'ldrrmo_admin' || sessionScope.role === 'admin') {
-      navigate('/admin/strategic-map');
-    } else if (sessionScope.role === 'civilian') {
-      navigate('/civilian/live-map');
-    } else {
-      navigate('/responder/dashboard');
-    }
   };
 
   return (
@@ -1153,11 +1196,9 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
                         <h2 className="text-sm font-black tracking-wide text-[#F7F1EA] truncate">
                           Notifications
                         </h2>
-                        {sessionScope.role === 'responder' && sessionScope.unit && sessionScope.unit !== 'NONE' && (
-                          <span className="px-2 py-0.5 text-xs font-mono font-bold bg-[#400014] text-[#FFD9DD] border border-[#FFD9DD]/25 rounded-md flex-shrink-0">
-                            {sessionScope.unit}
-                          </span>
-                        )}
+                        <span className="px-2 py-0.5 text-xs font-mono font-bold bg-[#400014] text-[#FFD9DD] border border-[#FFD9DD]/25 rounded-md flex-shrink-0">
+                          {scopeMeta.badge}
+                        </span>
                         {unreadCount > 0 ? (
                           <span className="px-2 py-0.5 text-xs font-mono font-bold bg-[#F7F1EA] text-[#670626] rounded-md flex-shrink-0">
                             {unreadCount} New
@@ -1169,7 +1210,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
                         )}
                       </div>
                       <p className="text-xs text-[#FFD9DD] font-medium leading-snug">
-                        Official dispatch &amp; hazard advisories
+                        {scopeMeta.subtitle}
                       </p>
                     </div>
 
@@ -1183,13 +1224,13 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
                     </button>
                   </div>
 
-                  {/* Row 1: Action Controls + Right-Aligned Sorters */}
+                  {/* Single Action Strip: Sound State & Mark Read */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#FFD9DD]/15">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => setSirenMuted((prev) => !prev)}
-                        className={`relative z-10 pointer-events-auto cursor-pointer px-2 py-1 rounded-lg text-[11px] font-mono font-bold border inline-flex items-center gap-1 transition-all ${
+                        className={`relative z-10 pointer-events-auto cursor-pointer px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border inline-flex items-center gap-1 transition-all ${
                           sirenMuted
                             ? 'bg-[#400014] text-[#FFD9DD] border-[#FFD9DD]/20'
                             : 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA]'
@@ -1201,117 +1242,30 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
                       <button
                         type="button"
-                        onClick={handleRadarClick}
-                        className="relative z-10 pointer-events-auto cursor-pointer px-2 py-1 rounded-lg text-[11px] font-mono font-bold bg-[#400014] text-[#F7F1EA] border border-[#FFD9DD]/25 hover:bg-[#4A041A] transition-colors"
-                      >
-                        Radar
-                      </button>
-
-                      <button
-                        type="button"
                         onClick={() => {
                           void handleMarkAllRead();
                         }}
-                        className="relative z-10 pointer-events-auto cursor-pointer flex items-center gap-1 text-[11px] font-mono font-bold text-[#F7F1EA] hover:bg-[#4A041A] px-2 py-1 rounded-lg bg-[#400014] border border-[#FFD9DD]/25 transition-colors"
+                        className="relative z-10 pointer-events-auto cursor-pointer flex items-center gap-1 text-[11px] font-mono font-bold text-[#F7F1EA] hover:bg-[#4A041A] px-2.5 py-1 rounded-lg bg-[#400014] border border-[#FFD9DD]/25 transition-colors"
                         title="Mark all notifications as read"
                       >
                         <CheckCheck className="w-3 h-3" />
                         <span>Mark Read</span>
                       </button>
-
-                      <button
-                        type="button"
-                        onClick={handleClearReadNotifications}
-                        className="relative z-10 pointer-events-auto cursor-pointer flex items-center gap-1 text-[11px] font-mono font-bold text-[#FFD9DD] hover:text-[#F7F1EA] px-2 py-1 rounded-lg bg-[#400014] border border-[#FFD9DD]/20 hover:border-[#FFD9DD]/45 transition-colors"
-                        title="Clear read notifications"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Clear Read</span>
-                      </button>
                     </div>
-
-                    <div className="flex items-center gap-1 ml-auto" role="group" aria-label="Sort notifications">
-                      {(
-                        [
-                          { value: 'newest', label: 'Newest' },
-                          { value: 'oldest', label: 'Oldest' },
-                          { value: 'unread', label: 'Priority' }
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => setSortOrder(opt.value)}
-                          className={`relative z-10 pointer-events-auto cursor-pointer px-2 py-1 rounded-lg text-[11px] font-mono font-bold border transition-all ${
-                            sortOrder === opt.value
-                              ? 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA] shadow-sm'
-                              : 'bg-[#400014] text-[#FFD9DD] border-[#FFD9DD]/20 hover:border-[#FFD9DD]/45'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Row 2: Compact Filter Pills */}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => setActiveFilter('ALL')}
-                      className={`relative z-10 pointer-events-auto cursor-pointer px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition-all ${
-                        activeFilter === 'ALL'
-                          ? 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA]'
-                          : 'bg-[#400014] text-[#FFD9DD] border-[#FFD9DD]/20 hover:border-[#FFD9DD]/45'
-                      }`}
-                    >
-                      All ({unitScopedNotifications.length})
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveFilter('UNREAD')}
-                      className={`relative z-10 pointer-events-auto cursor-pointer px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition-all ${
-                        activeFilter === 'UNREAD'
-                          ? 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA]'
-                          : 'bg-[#400014] text-[#FFD9DD] border-[#FFD9DD]/20 hover:border-[#FFD9DD]/45'
-                      }`}
-                    >
-                      Unread ({unreadCount})
-                    </button>
-
-                    {COMPACT_FILTER_CATEGORIES.map(({ category, label }) => {
-                      const count = countByCategory(category);
-                      const isSelected = activeFilter === category;
-                      return (
-                        <button
-                          key={category}
-                          type="button"
-                          onClick={() => setActiveFilter(category)}
-                          className={`relative z-10 pointer-events-auto cursor-pointer px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition-all ${
-                            isSelected
-                              ? 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA] shadow-sm'
-                              : 'bg-[#400014] text-[#FFD9DD] border-[#FFD9DD]/20 hover:border-[#FFD9DD]/45'
-                          }`}
-                        >
-                          {label} ({count})
-                        </button>
-                      );
-                    })}
                   </div>
                 </header>
 
                 {/* Notification Items Feed (Warm Ivory) */}
                 <ul className="divide-y divide-[#A83B4D]/15 max-h-[420px] overflow-y-auto bg-[#F7F1EA]" id="alerts-list">
-                  {filteredNotifications.length === 0 ? (
+                  {unitScopedNotifications.length === 0 ? (
                     <li className="p-8 text-center text-[#670626] flex flex-col items-center justify-center gap-2">
                       <Bell className="w-7 h-7 text-[#A83B4D]" />
                       <p className="text-sm font-mono font-bold text-[#2B010E]">
-                        No notifications for this filter
+                        No notifications in this channel
                       </p>
                     </li>
                   ) : (
-                    filteredNotifications.map((item) => {
+                    unitScopedNotifications.map((item) => {
                       const visuals = getCategoryVisuals(item.category, item.statusLabel);
                       const CategoryIcon = visuals.icon;
 
