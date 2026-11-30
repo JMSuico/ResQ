@@ -31,6 +31,8 @@ import {
 } from 'lucide-react';
 import {
   RADAR_POINTER_CATEGORIES,
+  MEDIC_ALLOWED_POINTER_CATEGORIES,
+  NON_MEDIC_POINTER_CATEGORIES,
   RadarPointerCategoryMeta,
   resolvePointerCategory,
   resolveIncidentBeaconVisual,
@@ -92,6 +94,7 @@ export interface IncidentPinData {
   description?: string;
   allocatedUnitId?: string | null;
   allocatedUnitCode?: string | null;
+  displayPrefix?: string;
   isFixture?: boolean;
   rawReportedAt?: string | number | null;
 }
@@ -101,6 +104,7 @@ export interface MapMarker {
   lat: number;
   lng: number;
   title: string;
+  displayPrefix?: string;
   locationLabel?: string;
   severity?: 'critical' | 'moderate' | 'low' | string;
   type?: 'gps' | 'fixture' | 'incident' | string;
@@ -635,6 +639,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             description: m.description,
             allocatedUnitId: m.allocatedUnitId,
             allocatedUnitCode: m.allocatedUnitCode,
+            displayPrefix: m.displayPrefix,
             isFixture: m.type === 'fixture'
           });
         }
@@ -642,13 +647,20 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
       return combined.map((inc, index) => {
         const explicitMatch =
-          inc.pointerCategory || inc.category || inc.type
+          inc.pointerCategory ||
+          inc.category ||
+          inc.type ||
+          inc.pointerIconType ||
+          inc.description ||
+          inc.title
             ? resolvePointerCategory({
                 pointerCategory: inc.pointerCategory,
                 category: inc.category,
                 type: inc.type,
                 title: inc.title || inc.place,
+                description: inc.description,
                 severity: inc.severity,
+                pointerIconType: inc.pointerIconType,
                 id: inc.id
               })
             : RADAR_POINTER_CATEGORIES[index % RADAR_POINTER_CATEGORIES.length];
@@ -1123,6 +1135,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         pointerBgColor,
         beacon.ringColor,
         beacon.ariaLabel,
+        beacon.svgMarkup,
         isDone ? 'done' : isWorkingProgress ? 'wp' : 'active',
         isPaleNonMedic ? 'pale' : 'full',
         shouldPulse ? 'pulse' : 'still',
@@ -1623,7 +1636,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         category: resolvedActivePointer.category,
         type: resolvedActivePointer.type,
         title: resolvedActivePointer.title || resolvedActivePointer.place,
+        description: resolvedActivePointer.description,
         severity: resolvedActivePointer.severity,
+        pointerIconType: resolvedActivePointer.pointerIconType,
         id: resolvedActivePointer.id
       })
     : null;
@@ -1840,7 +1855,11 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
               }`}
             >
               <Filter className="w-3 h-3" />
-              <span>{sortMode === 'FOR_MEDICS' ? 'MEDICS ONLY (7)' : 'ALL (16)'}</span>
+              <span>
+                {sortMode === 'FOR_MEDICS'
+                  ? `MEDICS ONLY (${MEDIC_ALLOWED_POINTER_CATEGORIES.length})`
+                  : `ALL (${RADAR_POINTER_CATEGORIES.length})`}
+              </span>
             </button>
 
             <button
@@ -1878,7 +1897,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         <div className="clay-surface absolute top-16 right-3 z-[460] w-80 max-h-[75%] overflow-y-auto bg-[#F7F1EA]/95 border border-[#E9D9D0] rounded-2xl p-3.5 shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] backdrop-blur-md space-y-3 text-[#3B1722]">
           <div className="flex items-center justify-between border-b border-[#E9D9D0] pb-2">
             <span className="text-sm font-extrabold uppercase tracking-wider text-[#670626]">
-              16 Radar Pointer Categories
+              {RADAR_POINTER_CATEGORIES.length} Radar Pointer Categories
             </span>
             <button
               type="button"
@@ -1919,7 +1938,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
           <div className="space-y-1.5 pt-2 border-t border-[#E9D9D0]">
             <div className="text-xs font-mono uppercase tracking-wider text-amber-800 font-bold">
-              9 View-Only Non-Medic Categories (Pale)
+              {NON_MEDIC_POINTER_CATEGORIES.length} View-Only Non-Medic Categories (Pale)
             </div>
             {RADAR_POINTER_CATEGORIES.filter((c) => !c.isMedicAllowed).map((c) => {
               const IconComp = c.icon;
@@ -2046,7 +2065,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-xs font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#D4B8AA] text-[#670626] font-bold">
-                        {resolvedActivePointer.id}
+                        {resolvedActivePointer.displayPrefix
+                          ? `${resolvedActivePointer.displayPrefix} · ${resolvedActivePointer.id}`
+                          : resolvedActivePointer.id}
                       </span>
                       {activeIsDone ? (
                         <span className="text-[11px] font-mono font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white border border-emerald-500">

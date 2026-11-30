@@ -35,6 +35,7 @@ import {
   ReportItem
 } from '@/Endpoints/reportsApi';
 import { CameraCaptureModal, CameraCaptureMetadata } from '@/Shared/CameraCaptureModal';
+import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
@@ -114,6 +115,9 @@ const resolveValidCategoryKey = (candidate?: string | null): string | null => {
       return key;
     }
   }
+  if (lower.includes('road rage') || lower.includes('altercation') || lower.includes('confrontation')) {
+    return 'CrimeOrSecurity';
+  }
   if (lower.includes('vehicular') || lower.includes('accident') || lower.includes('collision') || lower.includes('crash')) {
     return 'VehicularAccident';
   }
@@ -136,22 +140,12 @@ const resolveValidSeverity = (candidate?: string | null): string | null => {
   return matched || null;
 };
 
-const derivePointerIconFromCategory = (catKey: string): IncidentPointerIconType => {
-  switch (catKey) {
-    case 'StructuralFire':
-      return 'fire';
-    case 'MedicalEmergency':
-      return 'medical';
-    case 'CrimeOrSecurity':
-      return 'crime';
-    case 'VehicularAccident':
-    default:
-      return 'car-crash';
-  }
-};
+const derivePointerIconFromCategory = (catKey: string): IncidentPointerIconType =>
+  resolveAccuratePointerIconKey({ category: catKey });
 
 const renderPointerTypeIcon = (pointerType?: string | null): React.ReactNode => {
-  switch (pointerType) {
+  const resolved = resolveAccuratePointerIconKey({ pointerIconType: pointerType });
+  switch (resolved) {
     case 'car-crash':
       return <Car className="w-4 h-4 text-[#670626]" />;
     case 'fire':
@@ -159,7 +153,6 @@ const renderPointerTypeIcon = (pointerType?: string | null): React.ReactNode => 
     case 'medical':
       return <HeartPulse className="w-4 h-4 text-[#670626]" />;
     case 'crime':
-    default:
       return <ShieldAlert className="w-4 h-4 text-[#670626]" />;
   }
 };
@@ -414,10 +407,21 @@ export const ReportAccidentPage: React.FC = () => {
         Boolean(captureMetadata?.isBlurry) ||
         (aiAnalysis ? !isAutoApproveEligible : Boolean(captureMetadata?.requiresManualVerification));
 
+      const resolvedIconKey = resolveAccuratePointerIconKey({
+        category,
+        title: title.trim(),
+        description: note.trim(),
+        pointerIconType: aiAnalysis?.pointerIconType
+      });
+      const effectiveCategory =
+        resolvedIconKey === 'crime' && category === 'VehicularAccident'
+          ? 'CrimeOrSecurity'
+          : category;
+
       const payload: CivilianCreateReportPayload = {
         title: title.trim(),
         note: note.trim(),
-        category,
+        category: effectiveCategory,
         severity,
         latitude: coords.latitude,
         longitude: coords.longitude,
@@ -438,7 +442,7 @@ export const ReportAccidentPage: React.FC = () => {
         claudeSituationSummary: aiAnalysis?.situationDescription ?? null,
         claudeVisibleHazards: aiAnalysis?.visibleHazards ?? null,
         claudeUncertaintyNotes: aiAnalysis?.uncertaintyNotes ?? null,
-        pointerIconType: aiAnalysis?.pointerIconType ?? derivePointerIconFromCategory(category)
+        pointerIconType: resolvedIconKey ?? derivePointerIconFromCategory(effectiveCategory)
       };
 
       const res = await createReport(payload);
@@ -543,7 +547,17 @@ export const ReportAccidentPage: React.FC = () => {
     }
   };
 
-  const routingInfo = getCategoryRoutingTag(category);
+  const resolvedRoutingIcon = resolveAccuratePointerIconKey({
+    category,
+    title: title.trim(),
+    description: note.trim(),
+    pointerIconType: aiAnalysis?.pointerIconType
+  });
+  const effectiveRoutingCategory =
+    resolvedRoutingIcon === 'crime' && category === 'VehicularAccident'
+      ? 'CrimeOrSecurity'
+      : category;
+  const routingInfo = getCategoryRoutingTag(effectiveRoutingCategory);
 
   if (submittedReport) {
     const isReceiptVerified =
@@ -1134,10 +1148,20 @@ export const ReportAccidentPage: React.FC = () => {
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#A83B4D]">Map Icon:</span>
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
-                      {renderPointerTypeIcon(aiAnalysis.pointerIconType)}
-                      <span>{aiAnalysis.pointerIconType}</span>
-                    </span>
+                    {(() => {
+                      const aiIconKey = resolveAccuratePointerIconKey({
+                        category: aiAnalysis.detectedCategory,
+                        title: title.trim(),
+                        description: aiAnalysis.situationDescription,
+                        pointerIconType: aiAnalysis.pointerIconType
+                      });
+                      return (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
+                          {renderPointerTypeIcon(aiIconKey)}
+                          <span>{aiIconKey}</span>
+                        </span>
+                      );
+                    })()}
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#A83B4D]">Unit:</span>

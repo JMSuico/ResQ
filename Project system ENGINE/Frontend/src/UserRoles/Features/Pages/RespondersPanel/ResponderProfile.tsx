@@ -6,6 +6,7 @@
 import React, { useState, useEffect } from 'react';
 import { Camera, Radar, Eye, Palette, Check, Shield, Radio } from 'lucide-react';
 import { useSession } from '@/Hooks/useSession';
+import { useAuthenticatedImageUrl } from '@/Hooks/useAuthenticatedImageUrl';
 import { Button, RadioButton } from '@/Shared';
 import {
   getOwnProfile,
@@ -59,8 +60,16 @@ export const ResponderProfile: React.FC = () => {
   const [radioFreq, setRadioFreq] = useState<string>('');
   const [apparatusPlate, setApparatusPlate] = useState<string>('');
   const [emergencyPhone, setEmergencyPhone] = useState<string>('');
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarSourceUrl, setAvatarSourceUrl] = useState<string | null>(null);
+  const [avatarVersion, setAvatarVersion] = useState<number>(0);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState<boolean>(false);
   const [isLoadingProfile, setIsLoadingProfile] = useState<boolean>(true);
+
+  const resolvedAvatarUrl = useAuthenticatedImageUrl(avatarSourceUrl, avatarVersion);
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [resolvedAvatarUrl]);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [isSaved, setIsSaved] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -111,7 +120,14 @@ export const ResponderProfile: React.FC = () => {
         setProfileData(data);
         setEmergencyPhone(data.phoneNumber || '');
         setApparatusPlate(data.departmentOrBarangay || '');
-        setAvatarUrl(data.avatarDataUrl || null);
+        const nextAvatar = data.avatarUrl || data.avatarDataUrl || null;
+        setAvatarLoadFailed(false);
+        setAvatarSourceUrl(nextAvatar);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: nextAvatar } })
+          );
+        }
       } catch (err: unknown) {
         console.warn('[ResponderProfile] Failed to load profile from GET /api/profile:', err);
       } finally {
@@ -158,30 +174,57 @@ export const ResponderProfile: React.FC = () => {
     reader.onload = async () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       if (!dataUrl) return;
-      setAvatarUrl(dataUrl);
+      const previousAvatarUrl = avatarSourceUrl;
+      setAvatarLoadFailed(false);
+      setAvatarSourceUrl(dataUrl);
       try {
-        await updateOwnProfile({ avatarDataUrl: dataUrl });
-        window.dispatchEvent(
-          new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: dataUrl } })
-        );
+        const res = await updateOwnProfile({ avatarDataUrl: dataUrl });
+        const nextVersion = Date.now();
+        setAvatarVersion(nextVersion);
+        if (res.user) {
+          setProfileData(res.user);
+        }
+        const nextAvatar = res.user?.avatarUrl || res.user?.avatarDataUrl || dataUrl;
+        setAvatarSourceUrl(nextAvatar);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('resqtrack:avatar-updated', {
+              detail: { avatar: nextAvatar, version: nextVersion }
+            })
+          );
+        }
         showToast('Officer identity photo saved to profile.');
       } catch (err: unknown) {
+        setAvatarSourceUrl(previousAvatarUrl);
         console.warn('[ResponderProfile] Failed to persist avatar to backend:', err);
         showToast('Failed to save avatar to server.');
       }
     };
     reader.readAsDataURL(file);
+    e.target.value = '';
   };
 
   const handleResetAvatar = async () => {
-    setAvatarUrl(null);
+    const previousAvatarUrl = avatarSourceUrl;
+    const nextVersion = Date.now();
+    setAvatarVersion(nextVersion);
+    setAvatarLoadFailed(false);
+    setAvatarSourceUrl(null);
     try {
-      await updateOwnProfile({ avatarDataUrl: null, clearAvatar: true });
-      window.dispatchEvent(
-        new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: null } })
-      );
+      const res = await updateOwnProfile({ avatarDataUrl: null, clearAvatar: true });
+      if (res.user) {
+        setProfileData(res.user);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:avatar-updated', {
+            detail: { avatar: null, version: nextVersion }
+          })
+        );
+      }
       showToast('Cleared profile avatar.');
     } catch (err: unknown) {
+      setAvatarSourceUrl(previousAvatarUrl);
       console.warn('[ResponderProfile] Failed to clear avatar on backend:', err);
       showToast('Failed to clear avatar on server.');
     }
@@ -194,10 +237,22 @@ export const ResponderProfile: React.FC = () => {
       const profilePayload: UpdateOwnProfilePayload = {
         phoneNumber: emergencyPhone.trim() || undefined,
         departmentOrBarangay: apparatusPlate.trim() || undefined,
-        avatarDataUrl: avatarUrl
+        ...(avatarSourceUrl && avatarSourceUrl.startsWith('data:image/')
+          ? { avatarDataUrl: avatarSourceUrl }
+          : {})
       };
 
-      await updateOwnProfile(profilePayload);
+      const res = await updateOwnProfile(profilePayload);
+      if (res.user) {
+        setProfileData(res.user);
+        const nextAvatar = res.user.avatarUrl || res.user.avatarDataUrl || null;
+        setAvatarSourceUrl(nextAvatar);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: nextAvatar } })
+          );
+        }
+      }
 
       if (apparatusPlate.trim()) {
         await updateDutyStatus('OnDuty', undefined, apparatusPlate.trim()).catch(() => undefined);
@@ -245,10 +300,11 @@ export const ResponderProfile: React.FC = () => {
       <div className="clay-surface p-6 flex flex-col gap-6 bg-[#F7F1EA] text-[#2B010E] border border-[#670626]/15 rounded-2xl shadow-[0_16px_38px_rgba(74,4,26,0.24)]">
         <div className="flex items-center gap-4 pb-6 border-b border-[#670626]/15">
           <div className="relative group w-20 h-20 rounded-2xl overflow-hidden border-2 border-[#670626]/25 shadow-sm bg-[#E9D9D0] flex items-center justify-center flex-shrink-0">
-            {avatarUrl ? (
+            {resolvedAvatarUrl && !avatarLoadFailed ? (
               <img
-                src={avatarUrl}
+                src={resolvedAvatarUrl}
                 alt={displayName}
+                onError={() => setAvatarLoadFailed(true)}
                 className="w-full h-full object-cover"
               />
             ) : (
@@ -306,7 +362,7 @@ export const ResponderProfile: React.FC = () => {
                   className="hidden"
                 />
               </label>
-              {avatarUrl && (
+              {avatarSourceUrl && (
                 <button
                   type="button"
                   onClick={() => void handleResetAvatar()}

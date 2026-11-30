@@ -187,8 +187,8 @@ public class ReportsController(
 
     [HttpPost("{id:guid}/ai-auto-approve")]
     public async Task<IActionResult> AiAutoApproveReportAsync(Guid id, CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin()
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may trigger AI auto-approval." })
+        !IsAuthorizedAdmin()
+            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may trigger AI auto-approval." })
             : await reportService.AutoApprovePendingReportWithAiAsync(id, CurrentUserId, ct) switch
             {
                 { NotFound: true } => NotFound(new { message = "Report not found." }),
@@ -241,8 +241,8 @@ public class ReportsController(
         if (HttpContext?.Items["UserRole"] is not UserRole role)
             return Unauthorized(new { message = "Authentication session required." });
 
-        if (role != UserRole.Responder && role != UserRole.LDRRMO_Admin)
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Responders and LDRRMO Administrators may approve incident closure." });
+        if (role != UserRole.LDRRMO_Admin)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may approve incident closure." });
 
         var (_, actorName) = await ResolveCallerIdentityAsync(ct);
         return await reportService.ApproveClosureAsync(
@@ -308,6 +308,9 @@ public class ReportsController(
         HttpContext?.Items["UserRole"] is UserRole role
         && (role == UserRole.LDRRMO_Admin
             || (role == UserRole.Responder && HttpContext.Items["UserUnit"] is ResponderUnitType unit && unit == agency && agency != ResponderUnitType.None));
+
+    private bool IsAuthorizedAdmin() =>
+        HttpContext?.Items["UserRole"] is UserRole role && role == UserRole.LDRRMO_Admin;
 
     private bool IsAuthorizedResponderOrAdmin() =>
         HttpContext?.Items["UserRole"] is UserRole role

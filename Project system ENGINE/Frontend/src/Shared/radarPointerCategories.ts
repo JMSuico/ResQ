@@ -11,6 +11,7 @@ import {
   Flame,
   KeyRound,
   ShieldCheck,
+  ShieldAlert,
   AlertOctagon,
   Crosshair,
   Biohazard,
@@ -24,11 +25,14 @@ import {
   LucideIcon
 } from 'lucide-react';
 
+export type RadarPointerIconKey = 'car-crash' | 'fire' | 'medical' | 'crime';
+
 export type RadarPointerCategoryCode =
   | 'VEHICLE_4W_PLUS'
   | 'MOTOR_ACCIDENT'
   | 'MULTI_VEHICLE_ACCIDENT'
   | 'ROAD_RAGE'
+  | 'STRUCTURAL_FIRE'
   | 'CARNAPPING_MOTORNAPPING'
   | 'ROAD_CHECKPOINTS'
   | 'SUICIDE'
@@ -165,14 +169,14 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     label: 'Road Rage',
     shortLabel: 'Road Rage',
     isMedicAllowed: false,
-    icon: Flame,
-    iconName: 'Flame',
-    color: '#EA580C',
+    icon: ShieldAlert,
+    iconName: 'ShieldAlert',
+    color: '#991B1B',
     respondedColor: RESPONDED_GREEN_COLOR,
     severityLevel: 'High',
     agency: 'PNP Patrol',
     description: 'Hostile altercation between motorists requiring police intervention.',
-    svgPathMarkup: SVG_BURNING_HOUSE
+    svgPathMarkup: SVG_WEAPON_DANGER
   },
   {
     index: 5,
@@ -357,6 +361,21 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     agency: 'RHU MEDIC',
     description: 'Patient stabilized and cleared in safe recovery condition.',
     svgPathMarkup: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M9 12h6"/><path d="M12 9v6"/>'
+  },
+  {
+    index: 17,
+    code: 'STRUCTURAL_FIRE',
+    label: 'Structural Fire / Blaze',
+    shortLabel: 'Structural Fire',
+    isMedicAllowed: false,
+    icon: Flame,
+    iconName: 'Flame',
+    color: '#EA580C',
+    respondedColor: RESPONDED_GREEN_COLOR,
+    severityLevel: 'Critical',
+    agency: 'BFP Fire',
+    description: 'Active structural blaze, residential fire, or hazardous combustion incident.',
+    svgPathMarkup: SVG_BURNING_HOUSE
   }
 ];
 
@@ -368,11 +387,92 @@ export const MEDIC_ALLOWED_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = RADA
   (c) => c.isMedicAllowed
 );
 
+const findPointerCategory = (code: RadarPointerCategoryCode): RadarPointerCategoryMeta =>
+  RADAR_POINTER_CATEGORIES.find((c) => c.code === code) || RADAR_POINTER_CATEGORIES[12];
+
+const hasRoadRageKeyword = (lowerText: string): boolean =>
+  lowerText.includes('road rage') ||
+  lowerText.includes('road_rage') ||
+  lowerText.includes('altercation') ||
+  lowerText.includes('confrontation');
+
+const hasFireKeyword = (lowerText: string): boolean =>
+  /\bfire\b/.test(lowerText) ||
+  /\bburn(?:ing|t|s)?\b/.test(lowerText) ||
+  /\bflame(?:s)?\b/.test(lowerText) ||
+  /\barson\b/.test(lowerText) ||
+  /\bsmoke\b/.test(lowerText) ||
+  /\bexplosion\b/.test(lowerText) ||
+  lowerText.includes('structuralfire') ||
+  lowerText.includes('structural fire');
+
+const hasCrimeKeyword = (lowerText: string): boolean =>
+  hasRoadRageKeyword(lowerText) ||
+  lowerText.includes('homicide') ||
+  lowerText.includes('genocide') ||
+  lowerText.includes('murder') ||
+  lowerText.includes('armed') ||
+  lowerText.includes('knife') ||
+  lowerText.includes('pistol') ||
+  /\bgun\b/.test(lowerText) ||
+  lowerText.includes('weapon') ||
+  lowerText.includes('violence') ||
+  lowerText.includes('assault') ||
+  lowerText.includes('shooting') ||
+  lowerText.includes('firearm') ||
+  /\bcrime\b/.test(lowerText) ||
+  lowerText.includes('crimeorsecurity') ||
+  lowerText.includes('security') ||
+  lowerText.includes('carnap') ||
+  lowerText.includes('motornap') ||
+  lowerText.includes('checkpoint') ||
+  lowerText.includes('suicide') ||
+  lowerText.includes('robbery') ||
+  lowerText.includes('theft') ||
+  lowerText.includes('blotter') ||
+  lowerText.includes('disturbance') ||
+  /\bpolice\b/.test(lowerText) ||
+  /\bpnp\b/.test(lowerText);
+
+const hasVehicularKeyword = (lowerText: string): boolean =>
+  lowerText.includes('vehicle') ||
+  lowerText.includes('vehicular') ||
+  /\bcar\b/.test(lowerText) ||
+  /\bcars\b/.test(lowerText) ||
+  /\bcrash(?:es|ed|ing)?\b/.test(lowerText) ||
+  lowerText.includes('collision') ||
+  lowerText.includes('pileup') ||
+  /\btraffic\b/.test(lowerText) ||
+  /\bmotor(?:cycle|bike)?\b/.test(lowerText) ||
+  /\b4w\b/.test(lowerText) ||
+  lowerText.includes('4 wheel') ||
+  /\btruck\b/.test(lowerText) ||
+  /\bbus\b/.test(lowerText) ||
+  /\baccident\b/.test(lowerText);
+
+const isCrimePointerMeta = (meta: RadarPointerCategoryMeta): boolean =>
+  meta.code === 'ROAD_RAGE' ||
+  meta.code === 'CARNAPPING_MOTORNAPPING' ||
+  meta.code === 'ROAD_CHECKPOINTS' ||
+  meta.code === 'SUICIDE' ||
+  meta.code === 'HOMICIDE' ||
+  meta.code === 'GENOCIDE';
+
+const isVehicularPointerMeta = (meta: RadarPointerCategoryMeta): boolean =>
+  meta.code === 'VEHICLE_4W_PLUS' ||
+  meta.code === 'MOTOR_ACCIDENT' ||
+  meta.code === 'MULTI_VEHICLE_ACCIDENT';
+
 export const getPointerCategoryByCode = (code?: string | null): RadarPointerCategoryMeta | undefined => {
   if (!code) return undefined;
   const normalized = code.trim().toUpperCase();
+  const compact = normalized.replace(/[\s_-]+/g, '');
   return RADAR_POINTER_CATEGORIES.find(
-    (c) => c.code === normalized || c.label.toUpperCase() === normalized || c.shortLabel.toUpperCase() === normalized
+    (c) =>
+      c.code === normalized ||
+      c.label.toUpperCase() === normalized ||
+      c.shortLabel.toUpperCase() === normalized ||
+      c.code.replace(/_/g, '') === compact
   );
 };
 
@@ -383,14 +483,16 @@ export const resolvePointerCategory = (
         pointerCategory?: string;
         type?: string;
         title?: string;
+        description?: string;
         severity?: string;
+        pointerIconType?: string | null;
         id?: string;
       }
     | string
     | null
 ): RadarPointerCategoryMeta => {
   if (!input) {
-    return RADAR_POINTER_CATEGORIES[12]; // CRITICAL_CONDITIONS default
+    return findPointerCategory('CRITICAL_CONDITIONS');
   }
 
   if (typeof input === 'string') {
@@ -399,65 +501,93 @@ export const resolvePointerCategory = (
     return matchCategoryText(input);
   }
 
+  const iconHint = (input.pointerIconType || '').trim().toLowerCase();
+  const combinedText = `${input.pointerCategory || ''} ${input.category || ''} ${input.type || ''} ${
+    input.title || ''
+  } ${input.description || ''} ${input.severity || ''}`.trim();
+  const lowerCombined = combinedText.toLowerCase();
+
+  // Explicit road rage / altercation always resolves to ROAD_RAGE (ShieldAlert / PNP Patrol) and NEVER Flame
+  if (hasRoadRageKeyword(lowerCombined)) {
+    return findPointerCategory('ROAD_RAGE');
+  }
+
+  if (iconHint === 'fire') {
+    return findPointerCategory('STRUCTURAL_FIRE');
+  }
+
   const directCode =
     getPointerCategoryByCode(input.pointerCategory) ||
     getPointerCategoryByCode(input.category) ||
     getPointerCategoryByCode(input.type) ||
     getPointerCategoryByCode(input.title);
 
-  if (directCode) return directCode;
+  if (iconHint === 'crime') {
+    if (directCode && isCrimePointerMeta(directCode)) {
+      return directCode;
+    }
+    const matched = combinedText ? matchCategoryText(combinedText, input.id) : undefined;
+    if (matched && isCrimePointerMeta(matched)) {
+      return matched;
+    }
+    return findPointerCategory('ROAD_RAGE');
+  }
 
-  const combinedText = `${input.pointerCategory || ''} ${input.category || ''} ${input.type || ''} ${
-    input.title || ''
-  } ${input.severity || ''}`.trim();
+  if (iconHint === 'car-crash') {
+    if (directCode && isVehicularPointerMeta(directCode)) {
+      return directCode;
+    }
+    const matched = combinedText ? matchCategoryText(combinedText, input.id) : undefined;
+    if (matched && isVehicularPointerMeta(matched)) {
+      return matched;
+    }
+    const isMulti =
+      (input.severity || '').toLowerCase() === 'critical' || /\bmulti\b/.test(lowerCombined);
+    return isMulti
+      ? findPointerCategory('MULTI_VEHICLE_ACCIDENT')
+      : findPointerCategory('VEHICLE_4W_PLUS');
+  }
+
+  if (iconHint === 'medical') {
+    if (directCode && directCode.isMedicAllowed) {
+      return directCode;
+    }
+    const matched = combinedText ? matchCategoryText(combinedText, input.id) : undefined;
+    if (matched && matched.isMedicAllowed) {
+      return matched;
+    }
+    return findPointerCategory('CRITICAL_CONDITIONS');
+  }
+
+  if (directCode) return directCode;
 
   if (combinedText) {
     return matchCategoryText(combinedText, input.id);
   }
 
-  return RADAR_POINTER_CATEGORIES[12];
+  return findPointerCategory('CRITICAL_CONDITIONS');
 };
 
 const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCategoryMeta => {
   const text = rawText.toLowerCase();
 
-  if (text.includes('many vehicle') || text.includes('multi') || text.includes('pileup')) {
-    return RADAR_POINTER_CATEGORIES[2]; // MULTI_VEHICLE_ACCIDENT
+  if (hasRoadRageKeyword(text)) {
+    return findPointerCategory('ROAD_RAGE');
   }
-  if (
-    text.includes('4 wheel') ||
-    text.includes('truck') ||
-    text.includes('4w') ||
-    text.includes('bus') ||
-    text.includes('vehicular') ||
-    text.includes('car accident') ||
-    text.includes('collision') ||
-    text.includes('road accident')
-  ) {
-    return RADAR_POINTER_CATEGORIES[0]; // VEHICLE_4W_PLUS
-  }
-  if (text.includes('motor accident') || text.includes('motorcycle') || text.includes('bike')) {
-    return RADAR_POINTER_CATEGORIES[1]; // MOTOR_ACCIDENT
-  }
-  if (
-    text.includes('fire') ||
-    text.includes('burn') ||
-    text.includes('flame') ||
-    text.includes('arson') ||
-    text.includes('smoke') ||
-    text.includes('road rage') ||
-    text.includes('altercation')
-  ) {
-    return RADAR_POINTER_CATEGORIES[3]; // ROAD_RAGE / Fire Alert fallback
+  if (hasFireKeyword(text)) {
+    return findPointerCategory('STRUCTURAL_FIRE');
   }
   if (text.includes('carnap') || text.includes('motornap') || text.includes('stolen')) {
-    return RADAR_POINTER_CATEGORIES[4]; // CARNAPPING_MOTORNAPPING
+    return findPointerCategory('CARNAPPING_MOTORNAPPING');
   }
   if (text.includes('checkpoint') || text.includes('blockade')) {
-    return RADAR_POINTER_CATEGORIES[5]; // ROAD_CHECKPOINTS
+    return findPointerCategory('ROAD_CHECKPOINTS');
   }
   if (text.includes('suicide') || text.includes('self-harm')) {
-    return RADAR_POINTER_CATEGORIES[6]; // SUICIDE
+    return findPointerCategory('SUICIDE');
+  }
+  if (text.includes('genocide') || text.includes('massacre')) {
+    return findPointerCategory('GENOCIDE');
   }
   if (
     text.includes('homicide') ||
@@ -466,41 +596,94 @@ const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCatego
     text.includes('armed') ||
     text.includes('knife') ||
     text.includes('pistol') ||
-    text.includes('gun') ||
+    /\bgun\b/.test(text) ||
     text.includes('weapon') ||
     text.includes('violence') ||
-    text.includes('assault')
+    text.includes('assault') ||
+    text.includes('firearm')
   ) {
-    return RADAR_POINTER_CATEGORIES[7]; // HOMICIDE / Armed threat
+    return findPointerCategory('HOMICIDE');
   }
-  if (text.includes('genocide') || text.includes('massacre')) {
-    return RADAR_POINTER_CATEGORIES[8]; // GENOCIDE
+  if (text.includes('many vehicle') || /\bmulti\b/.test(text) || text.includes('pileup')) {
+    return findPointerCategory('MULTI_VEHICLE_ACCIDENT');
+  }
+  if (
+    text.includes('4 wheel') ||
+    /\btruck\b/.test(text) ||
+    /\b4w\b/.test(text) ||
+    /\bbus\b/.test(text) ||
+    text.includes('vehicular') ||
+    text.includes('car accident') ||
+    text.includes('car crash') ||
+    text.includes('collision') ||
+    text.includes('road accident') ||
+    /\bcar\b/.test(text)
+  ) {
+    return findPointerCategory('VEHICLE_4W_PLUS');
+  }
+  if (
+    text.includes('motor accident') ||
+    text.includes('motorcycle') ||
+    /\bbike\b/.test(text) ||
+    /\bmotor\b/.test(text)
+  ) {
+    return findPointerCategory('MOTOR_ACCIDENT');
+  }
+  if (
+    /\bcrime\b/.test(text) ||
+    text.includes('crimeorsecurity') ||
+    text.includes('security') ||
+    text.includes('robbery') ||
+    text.includes('theft') ||
+    /\bpolice\b/.test(text) ||
+    text.includes('blotter') ||
+    text.includes('disturbance') ||
+    /\bpnp\b/.test(text)
+  ) {
+    return findPointerCategory('ROAD_RAGE');
   }
   if (text.includes('minor injur') || text.includes('abrasion') || text.includes('sprain')) {
-    return RADAR_POINTER_CATEGORIES[9]; // MINOR_INJURIES
+    return findPointerCategory('MINOR_INJURIES');
   }
   if (text.includes('first aid') || text.includes('bandag') || text.includes('splint')) {
-    return RADAR_POINTER_CATEGORIES[10]; // FIRST_AIDING
+    return findPointerCategory('FIRST_AIDING');
   }
   if (text.includes('hospital emergency') || text.includes('ambulance') || text.includes('transport')) {
-    return RADAR_POINTER_CATEGORIES[11]; // HOSPITAL_EMERGENCY
+    return findPointerCategory('HOSPITAL_EMERGENCY');
+  }
+  if (
+    text.includes('under medical care') ||
+    text.includes('under_medical_care') ||
+    text.includes('monitoring') ||
+    text.includes('triage')
+  ) {
+    return findPointerCategory('UNDER_MEDICAL_CARE');
+  }
+  if (
+    text.includes('dead body') ||
+    text.includes('dead_body') ||
+    text.includes('deceased') ||
+    text.includes('fatality') ||
+    text.includes('cadaver')
+  ) {
+    return findPointerCategory('DEAD_BODY');
+  }
+  if (
+    text.includes('safe healing') ||
+    text.includes('on_safe_healing') ||
+    text.includes('recovered') ||
+    text.includes('cleared')
+  ) {
+    return findPointerCategory('ON_SAFE_HEALING');
   }
   if (
     text.includes('critical condition') ||
+    text.includes('critical_conditions') ||
     text.includes('cardiac') ||
     text.includes('trauma') ||
     text.includes('medical')
   ) {
-    return RADAR_POINTER_CATEGORIES[12]; // CRITICAL_CONDITIONS
-  }
-  if (text.includes('under medical care') || text.includes('monitoring') || text.includes('triage')) {
-    return RADAR_POINTER_CATEGORIES[13]; // UNDER_MEDICAL_CARE
-  }
-  if (text.includes('dead body') || text.includes('deceased') || text.includes('fatality') || text.includes('cadaver')) {
-    return RADAR_POINTER_CATEGORIES[14]; // DEAD_BODY
-  }
-  if (text.includes('safe healing') || text.includes('recovered') || text.includes('cleared')) {
-    return RADAR_POINTER_CATEGORIES[15]; // ON_SAFE_HEALING
+    return findPointerCategory('CRITICAL_CONDITIONS');
   }
 
   if (seedId) {
@@ -511,7 +694,64 @@ const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCatego
     return RADAR_POINTER_CATEGORIES[Math.abs(hash) % RADAR_POINTER_CATEGORIES.length];
   }
 
-  return RADAR_POINTER_CATEGORIES[12];
+  return findPointerCategory('CRITICAL_CONDITIONS');
+};
+
+export const resolveAccuratePointerIconKey = (input?: {
+  category?: string | null;
+  pointerCategory?: string | null;
+  type?: string | null;
+  title?: string | null;
+  description?: string | null;
+  pointerIconType?: string | null;
+} | null): RadarPointerIconKey => {
+  const iconHint = (input?.pointerIconType || '').trim().toLowerCase();
+  if (
+    iconHint === 'car-crash' ||
+    iconHint === 'fire' ||
+    iconHint === 'medical' ||
+    iconHint === 'crime'
+  ) {
+    return iconHint;
+  }
+
+  const norm = `${input?.category || ''} ${input?.pointerCategory || ''} ${input?.type || ''} ${
+    input?.title || ''
+  } ${input?.description || ''}`.toLowerCase();
+
+  // 1. Road rage / altercation -> always Crime (PNP), never Fire or Vehicular
+  if (hasRoadRageKeyword(norm)) {
+    return 'crime';
+  }
+
+  // 2. Structural Fire
+  if (hasFireKeyword(norm) || /\bbfp\b/.test(norm)) {
+    return 'fire';
+  }
+
+  // 3. Crime / Security
+  if (hasCrimeKeyword(norm)) {
+    return 'crime';
+  }
+
+  // 4. Explicit Medical Category before generic vehicular text check
+  const catLower = (input?.category || '').trim().toLowerCase();
+  const explicitCatMeta = getPointerCategoryByCode(input?.category);
+  if (
+    catLower === 'medicalemergency' ||
+    catLower === 'medical emergency' ||
+    (explicitCatMeta && explicitCatMeta.isMedicAllowed)
+  ) {
+    return 'medical';
+  }
+
+  // 5. Vehicular / Car Crash (word-boundary safe so 'cardiac'/'under_medical_care' never match)
+  if (hasVehicularKeyword(norm)) {
+    return 'car-crash';
+  }
+
+  // 6. Medical / Trauma keywords or safe deterministic default
+  return 'medical';
 };
 
 // Resolves crisp vector icon, semantic color, and accessible aria-label strictly aligned with car-crash | fire | medical | crime
@@ -560,7 +800,8 @@ export const resolveIncidentBeaconVisual = (
       };
     }
     if (iconHint === 'car-crash') {
-      const isCritical = (input.severity || '').toLowerCase() === 'critical' || norm.includes('multi');
+      const isCritical =
+        (input.severity || '').toLowerCase() === 'critical' || /\bmulti\b/.test(norm);
       return {
         bgColor: isCritical ? '#DC2626' : '#D97706',
         ringColor: isCritical ? '#FCA5A5' : '#FCD34D',
@@ -571,23 +812,16 @@ export const resolveIncidentBeaconVisual = (
     }
     if (iconHint === 'medical') {
       return {
-        bgColor: meta.color || '#DC2626',
+        bgColor: meta.isMedicAllowed ? meta.color || '#DC2626' : '#DC2626',
         ringColor: '#FCA5A5',
-        svgMarkup: SVG_MEDICAL_TRAUMA,
+        svgMarkup: meta.isMedicAllowed ? meta.svgPathMarkup || SVG_MEDICAL_TRAUMA : SVG_MEDICAL_TRAUMA,
         ariaLabel: `Medical Emergency Beacon: ${meta.label}`,
         kindLabel: meta.shortLabel || 'Medical Emergency'
       };
     }
 
-    // 1. Structural Fire
-    if (
-      norm.includes('fire') ||
-      norm.includes('burn') ||
-      norm.includes('arson') ||
-      norm.includes('flame') ||
-      norm.includes('bfp') ||
-      norm.includes('explosion')
-    ) {
+    // 1. Structural Fire (skip if road rage altercation)
+    if (!hasRoadRageKeyword(norm) && (hasFireKeyword(norm) || /\bbfp\b/.test(norm))) {
       return {
         bgColor: '#EA580C',
         ringColor: '#FDBA74',
@@ -597,25 +831,8 @@ export const resolveIncidentBeaconVisual = (
       };
     }
 
-    // 2. Crime / Security / Armed Threat
-    if (
-      norm.includes('homicide') ||
-      norm.includes('genocide') ||
-      norm.includes('armed') ||
-      norm.includes('knife') ||
-      norm.includes('pistol') ||
-      norm.includes('gun') ||
-      norm.includes('weapon') ||
-      norm.includes('violence') ||
-      norm.includes('assault') ||
-      norm.includes('shooting') ||
-      norm.includes('crime') ||
-      norm.includes('security') ||
-      norm.includes('carnap') ||
-      norm.includes('motornap') ||
-      norm.includes('checkpoint') ||
-      norm.includes('suicide')
-    ) {
+    // 2. Crime / Security / Armed Threat (includes Road Rage)
+    if (hasCrimeKeyword(norm)) {
       return {
         bgColor: '#991B1B',
         ringColor: '#FCA5A5',
@@ -625,19 +842,10 @@ export const resolveIncidentBeaconVisual = (
       };
     }
 
-    // 3. Vehicular / Car Crash
-    if (
-      norm.includes('vehicle') ||
-      norm.includes('vehicular') ||
-      norm.includes('car') ||
-      norm.includes('crash') ||
-      norm.includes('collision') ||
-      norm.includes('pileup') ||
-      norm.includes('traffic') ||
-      norm.includes('motor') ||
-      norm.includes('road rage')
-    ) {
-      const isCritical = (input.severity || '').toLowerCase() === 'critical' || norm.includes('multi');
+    // 3. Vehicular / Car Crash (word-boundary safe: 'cardiac' and 'under_medical_care' do not match)
+    if (hasVehicularKeyword(norm)) {
+      const isCritical =
+        (input.severity || '').toLowerCase() === 'critical' || /\bmulti\b/.test(norm);
       return {
         bgColor: isCritical ? '#DC2626' : '#D97706',
         ringColor: isCritical ? '#FCA5A5' : '#FCD34D',
@@ -647,11 +855,11 @@ export const resolveIncidentBeaconVisual = (
       };
     }
 
-    // 4. Medical / Trauma (default tactical medical silhouette)
+    // 4. Medical / Trauma (default tactical medical silhouette, honoring medic sub-icons)
     return {
-      bgColor: meta.color || '#DC2626',
+      bgColor: meta.isMedicAllowed ? meta.color || '#DC2626' : '#DC2626',
       ringColor: '#FCA5A5',
-      svgMarkup: SVG_MEDICAL_TRAUMA,
+      svgMarkup: meta.isMedicAllowed ? meta.svgPathMarkup || SVG_MEDICAL_TRAUMA : SVG_MEDICAL_TRAUMA,
       ariaLabel: `Medical Emergency Beacon: ${meta.label}`,
       kindLabel: meta.shortLabel || 'Medical Emergency'
     };
@@ -735,7 +943,9 @@ export const isMedicAllowedCategory = (
         pointerCategory?: string;
         type?: string;
         title?: string;
+        description?: string;
         severity?: string;
+        pointerIconType?: string | null;
         id?: string;
       }
     | string

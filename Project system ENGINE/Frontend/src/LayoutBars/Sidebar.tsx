@@ -112,7 +112,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
     menuItems = [
       { to: '/responder/dashboard', label: 'Dashboard', icon: Flame },
-      { to: '/responder/incidents', label: 'Unit Feed', icon: AlertTriangle },
+      { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
       { to: '/responder/my-reports', label: 'Reports', icon: FileText },
@@ -126,6 +126,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
     menuItems = [
       { to: '/responder/dashboard', label: 'Dashboard', icon: Shield },
+      { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
       { to: '/responder/my-reports', label: 'Reports', icon: FileText },
@@ -139,7 +140,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
     menuItems = [
       { to: '/responder/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-      { to: '/responder/incidents', label: 'Unit Feed', icon: AlertTriangle },
+      { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
       { to: '/responder/my-reports', label: 'Reports', icon: FileText },

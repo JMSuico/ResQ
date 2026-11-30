@@ -27,6 +27,14 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Backend.Tests" />
     <Content Include="Scripts\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Update="appsettings.Local.json" Condition="Exists('appsettings.Local.json')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Update="LocalConfig\appsettings.Local.json" Condition="Exists('LocalConfig\appsettings.Local.json')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
 </Project>

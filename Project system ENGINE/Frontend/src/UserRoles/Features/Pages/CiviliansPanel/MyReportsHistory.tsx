@@ -21,7 +21,11 @@ import {
   ShieldAlert,
   AlertTriangle,
   BarChart3,
-  CheckCircle2
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  Clock,
+  Wrench
 } from 'lucide-react';
 import { getMyReports, ReportItem } from '@/Endpoints/reportsApi';
 import {
@@ -34,12 +38,18 @@ import { ImageLightboxModal } from '@/Shared/ImageLightboxModal';
 import { SearchBar } from '@/Shared/SearchBar';
 import { TableCardToggle, useTableCardView } from '@/Shared/TableCardToggle';
 import { BarGraphChart, BarGraphItem, HeatmapChart } from '@/Shared';
+import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useSession } from '@/Hooks/useSession';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
+import {
+  getReportStatusProgression,
+  NormalizedReportStatus,
+  REPORT_STAGE_LABELS
+} from '@/Utils/reportStatusProgression';
 import { CivilianButton } from './Shared/CivilianButton';
 import { CivilianModalCard } from './Shared/CivilianModalCard';
 
@@ -48,22 +58,7 @@ type ExtendedReportItem = ReportItem & {
   aiVerificationStatus?: string | null;
 };
 
-type StatusFilter =
-  | 'all'
-  | 'Submitted'
-  | 'Verified'
-  | 'Dispatched'
-  | 'Working Progress'
-  | 'Done'
-  | 'Rejected';
-
-type NormalizedStatus =
-  | 'Submitted'
-  | 'Verified'
-  | 'Dispatched'
-  | 'Working Progress'
-  | 'Done'
-  | 'Rejected';
+type StatusFilter = 'all' | NormalizedReportStatus;
 
 const SEVERITY_PILL_MAP: Record<string, string> = {
   Critical: 'bg-[#670626] text-[#F7F1EA] border-[#670626]',
@@ -72,8 +67,14 @@ const SEVERITY_PILL_MAP: Record<string, string> = {
   Low: 'bg-[#F7F1EA] text-[#670626] border-[#670626]/25'
 };
 
-const renderPointerIconBadge = (pointerIconType?: string | null): React.ReactNode => {
-  switch (pointerIconType) {
+const renderPointerIconBadge = (input: {
+  category?: string | null;
+  title?: string | null;
+  description?: string | null;
+  pointerIconType?: string | null;
+}): React.ReactNode => {
+  const resolved = resolveAccuratePointerIconKey(input);
+  switch (resolved) {
     case 'car-crash':
       return <Car className="w-3.5 h-3.5 text-[#670626]" />;
     case 'fire':
@@ -81,7 +82,6 @@ const renderPointerIconBadge = (pointerIconType?: string | null): React.ReactNod
     case 'medical':
       return <HeartPulse className="w-3.5 h-3.5 text-[#670626]" />;
     case 'crime':
-    default:
       return <ShieldAlert className="w-3.5 h-3.5 text-[#670626]" />;
   }
 };
@@ -109,78 +109,6 @@ const enrichReportWithAiCache = (r: ExtendedReportItem): ExtendedReportItem => {
   } catch {
     return r;
   }
-};
-
-const getDeterministicStatus = (
-  r: ExtendedReportItem
-): {
-  normalizedStatus: NormalizedStatus;
-  pillLabel: string;
-  currentStage: number;
-  badgeClass: string;
-} => {
-  const raw = (r.status || 'Reported').trim().toUpperCase();
-
-  if (raw === 'REJECTED') {
-    return {
-      normalizedStatus: 'Rejected',
-      pillLabel: 'Rejected',
-      currentStage: -1,
-      badgeClass: 'bg-[#670626] text-[#F7F1EA] border-[#670626]'
-    };
-  }
-
-  if (raw === 'RESOLVED' || raw === 'CLOSED' || Boolean(r.resolvedAt) || Boolean(r.closedAt)) {
-    return {
-      normalizedStatus: 'Done',
-      pillLabel: 'Mark as Done',
-      currentStage: 3,
-      badgeClass: 'bg-[#E9D9D0] text-[#670626] border-[#670626]/40'
-    };
-  }
-
-  if (raw === 'INPROGRESS' || raw === 'IN_PROGRESS' || raw === 'WORKINGPROGRESS' || raw === 'WORKING PROGRESS') {
-    return {
-      normalizedStatus: 'Working Progress',
-      pillLabel: 'Working Progress',
-      currentStage: 2,
-      badgeClass: 'bg-[#A83B4D] text-[#F7F1EA] border-[#A83B4D]'
-    };
-  }
-
-  if (
-    raw === 'ALLOCATED' ||
-    raw === 'ENROUTE' ||
-    raw === 'ONSCENE' ||
-    raw === 'DISPATCHED' ||
-    Boolean(r.allocatedUnitCode)
-  ) {
-    return {
-      normalizedStatus: 'Dispatched',
-      pillLabel: 'Dispatched',
-      currentStage: 2,
-      badgeClass: 'bg-[#A83B4D] text-[#F7F1EA] border-[#A83B4D]'
-    };
-  }
-
-  if (raw === 'VERIFIED' || Boolean(r.verifiedAt) || Boolean(r.aiAutoApproved)) {
-    const isAiApproved =
-      Boolean(r.aiAutoApproved) || r.aiVerificationStatus === 'AI_AUTO_APPROVED';
-    return {
-      normalizedStatus: 'Verified',
-      pillLabel: isAiApproved ? 'AI Auto-Approved' : 'Manual Approved',
-      currentStage: 1,
-      badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300'
-    };
-  }
-
-  const hasAiSignals = Boolean(r.roboflowPrediction || r.claudeModelUsed);
-  return {
-    normalizedStatus: 'Submitted',
-    pillLabel: hasAiSignals ? 'AI Reviewing' : 'Awaiting Triage',
-    currentStage: 0,
-    badgeClass: 'bg-[#E9D9D0] text-[#670626] border-[#A83B4D]/45'
-  };
 };
 
 const getClosureApprovalBadge = (r: ExtendedReportItem): { label: string; badgeClass: string } => {
@@ -228,6 +156,8 @@ const computeHeatmapFallbackFromReports = (list: ExtendedReportItem[]): number[]
 export const MyReportsHistory: React.FC = () => {
   const { session } = useSession();
   const [reports, setReports] = useState<ExtendedReportItem[]>([]);
+  const [isLoadingReports, setIsLoadingReports] = useState<boolean>(true);
+  const [isRefreshingReports, setIsRefreshingReports] = useState<boolean>(false);
   const [roleAnalytics, setRoleAnalytics] = useState<RoleAnalyticsDashboardDto | null>(null);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -260,47 +190,55 @@ export const MyReportsHistory: React.FC = () => {
     intervalMs: 60000
   });
 
-  const loadReports = useCallback(async () => {
-    try {
-      const [data, analyticsData] = await Promise.all([
-        getMyReports(),
-        getRoleAnalyticsDashboard('30d').catch(() => null)
-      ]);
+  const loadReports = useCallback(
+    async (isManualRefresh: boolean = false) => {
+      if (isManualRefresh) {
+        setIsRefreshingReports(true);
+      }
+      try {
+        const [data, analyticsData] = await Promise.all([
+          getMyReports(),
+          getRoleAnalyticsDashboard('30d').catch(() => null)
+        ]);
 
-      const safeList = Array.isArray(data) ? (data as ExtendedReportItem[]) : [];
-      const ownReports = safeList
-        .filter((r) => {
-          if (!r || !r.id) return false;
-          if (session?.userId && r.reporterId) {
-            return r.reporterId === session.userId;
-          }
-          return true;
-        })
-        .map((r) => enrichReportWithAiCache(r));
-      ownReports.sort((a, b) => {
-        const timeA = new Date(a.createdAt || a.submittedAt || 0).getTime();
-        const timeB = new Date(b.createdAt || b.submittedAt || 0).getTime();
-        return timeB - timeA;
-      });
-      setReports(ownReports);
-      setRoleAnalytics(analyticsData);
-    } catch (err) {
-      console.error('Failed to load citizen reports history:', err);
-      setReports([]);
-    }
-  }, [session?.userId]);
+        const safeList = Array.isArray(data) ? (data as ExtendedReportItem[]) : [];
+        const ownReports = safeList
+          .filter((r) => {
+            if (!r || !r.id) return false;
+            if (session?.userId && r.reporterId) {
+              return r.reporterId === session.userId;
+            }
+            return true;
+          })
+          .map((r) => enrichReportWithAiCache(r));
+        ownReports.sort((a, b) => {
+          const timeA = new Date(a.createdAt || a.submittedAt || 0).getTime();
+          const timeB = new Date(b.createdAt || b.submittedAt || 0).getTime();
+          return timeB - timeA;
+        });
+        setReports(ownReports);
+        setRoleAnalytics(analyticsData);
+      } catch (err) {
+        console.error('Failed to load citizen reports history:', err);
+      } finally {
+        setIsLoadingReports(false);
+        setIsRefreshingReports(false);
+      }
+    },
+    [session?.userId]
+  );
 
-  useValueRefreshAuto(loadReports, {
+  useValueRefreshAuto(() => loadReports(false), {
     intervalMs: 8000,
     enabled: true
   });
 
   useEffect(() => {
-    loadReports();
+    void loadReports(false);
   }, [loadReports]);
 
   useReportEventBus(() => {
-    loadReports();
+    void loadReports(false);
   });
 
   const severityChartData: BarGraphItem[] = useMemo(() => {
@@ -347,26 +285,32 @@ export const MyReportsHistory: React.FC = () => {
   const stageSummaryCounts = useMemo(() => {
     let submitted = 0;
     let approved = 0;
-    let activeProgress = 0;
+    let dispatched = 0;
+    let workingProgress = 0;
     let done = 0;
 
     reports.forEach((r) => {
-      const { normalizedStatus } = getDeterministicStatus(r);
+      const { normalizedStatus } = getReportStatusProgression(r);
       if (normalizedStatus === 'Submitted') submitted += 1;
       else if (normalizedStatus === 'Verified') approved += 1;
-      else if (normalizedStatus === 'Dispatched' || normalizedStatus === 'Working Progress') {
-        activeProgress += 1;
-      } else if (normalizedStatus === 'Done') {
-        done += 1;
-      }
+      else if (normalizedStatus === 'Dispatched') dispatched += 1;
+      else if (normalizedStatus === 'Working Progress') workingProgress += 1;
+      else if (normalizedStatus === 'Done') done += 1;
     });
 
-    return { submitted, approved, activeProgress, done };
+    return {
+      submitted,
+      approved,
+      dispatched,
+      workingProgress,
+      activeProgress: dispatched + workingProgress,
+      done
+    };
   }, [reports]);
 
   const filteredReports = useMemo(() => {
     return reports.filter((r) => {
-      const { normalizedStatus, pillLabel } = getDeterministicStatus(r);
+      const { normalizedStatus, pillLabel } = getReportStatusProgression(r);
       if (statusFilter !== 'all' && normalizedStatus !== statusFilter) return false;
 
       if (searchQuery.trim()) {
@@ -443,6 +387,17 @@ export const MyReportsHistory: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-3">
+          <CivilianButton
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void loadReports(true)}
+            disabled={isRefreshingReports}
+            icon={<RefreshCw className={`w-4 h-4 ${isRefreshingReports ? 'animate-spin' : ''}`} />}
+            className="min-h-[40px] text-sm"
+          >
+            {isRefreshingReports ? 'Refreshing...' : 'Refresh'}
+          </CivilianButton>
           <Link to="/civilian/report">
             <CivilianButton variant="danger" size="sm" className="min-h-[40px] text-sm">
               + Reports Incident
@@ -485,41 +440,125 @@ export const MyReportsHistory: React.FC = () => {
 
         {/* 4-Stage Horizontal Progression Tracker */}
         <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3">
-          <span className="text-xs font-mono font-bold uppercase tracking-wider text-[#670626]">
-            4-Stage Incident Progression Summary
-          </span>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-            <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/15 flex flex-col gap-1">
-              <span className="text-[11px] font-mono font-bold uppercase text-[#A83B4D]">
-                1. Submitted
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-mono font-bold uppercase tracking-wider text-[#670626]">
+              4-Stage Incident Progression Summary
+            </span>
+            {isRefreshingReports && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-bold text-[#670626]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A83B4D]" />
+                <span>Syncing ledger...</span>
               </span>
-              <span className="text-xl font-black font-mono text-[#670626]">
-                {stageSummaryCounts.submitted}
-              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {/* Stage 1: Submitted (Amber / Gold Active Process) */}
+            <div className="p-3.5 rounded-xl bg-[#F7F1EA] border border-amber-400/80 shadow-sm flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-bold uppercase text-amber-900 flex items-center gap-1.5">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full bg-[#D97706] ${
+                      stageSummaryCounts.submitted > 0 ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  <span>1. {REPORT_STAGE_LABELS[0]}</span>
+                </span>
+                <Clock className="w-4 h-4 text-[#D97706] shrink-0" />
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-2xl font-black font-mono text-amber-950">
+                  {stageSummaryCounts.submitted}
+                </span>
+                <span className="text-[10px] font-mono font-semibold text-amber-800">
+                  Awaiting triage
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-amber-100 overflow-hidden">
+                <div
+                  className={`h-full w-full rounded-full bg-gradient-to-r from-[#D97706] to-amber-400 ${
+                    stageSummaryCounts.submitted > 0 ? 'animate-pulse' : 'opacity-50'
+                  }`}
+                />
+              </div>
             </div>
-            <div className="p-3 rounded-xl bg-[#F7F1EA] border border-emerald-300 flex flex-col gap-1">
-              <span className="text-[11px] font-mono font-bold uppercase text-emerald-800">
-                2. Approved (AI / Manual)
-              </span>
-              <span className="text-xl font-black font-mono text-emerald-900">
-                {stageSummaryCounts.approved}
-              </span>
+
+            {/* Stage 2: Approved (AI / Manual) (Teal / Emerald Verified) */}
+            <div className="p-3.5 rounded-xl bg-[#F7F1EA] border border-emerald-400/85 shadow-sm flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-bold uppercase text-emerald-900 flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#059669]" />
+                  <span>2. {REPORT_STAGE_LABELS[1]}</span>
+                </span>
+                <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-2xl font-black font-mono text-emerald-950">
+                  {stageSummaryCounts.approved}
+                </span>
+                <span className="text-[10px] font-mono font-semibold text-emerald-800">
+                  Verified ready
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-emerald-100 overflow-hidden">
+                <div className="h-full w-full rounded-full bg-gradient-to-r from-teal-500 to-[#059669]" />
+              </div>
             </div>
-            <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#A83B4D]/40 flex flex-col gap-1">
-              <span className="text-[11px] font-mono font-bold uppercase text-[#A83B4D]">
-                3. Dispatched / Working Progress
-              </span>
-              <span className="text-xl font-black font-mono text-[#670626]">
-                {stageSummaryCounts.activeProgress}
-              </span>
+
+            {/* Stage 3: Dispatched / Working Progress (Sky vs Indigo) */}
+            <div className="p-3.5 rounded-xl bg-[#F7F1EA] border border-sky-400/85 shadow-sm flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-bold uppercase text-sky-950 flex items-center gap-1.5">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full bg-[#0284C7] ${
+                      stageSummaryCounts.activeProgress > 0 ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  <span>3. {REPORT_STAGE_LABELS[2]}</span>
+                </span>
+                <Ambulance className="w-4 h-4 text-[#0284C7] shrink-0" />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-2xl font-black font-mono text-slate-900">
+                  {stageSummaryCounts.activeProgress}
+                </span>
+                <div className="flex flex-wrap items-center justify-end gap-1 text-[10px] font-mono font-bold">
+                  <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 border border-sky-300">
+                    Dispatched: {stageSummaryCounts.dispatched}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-300">
+                    Working: {stageSummaryCounts.workingProgress}
+                  </span>
+                </div>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-sky-100 overflow-hidden">
+                <div
+                  className={`h-full w-full rounded-full bg-gradient-to-r from-[#0284C7] via-sky-500 to-[#4F46E5] ${
+                    stageSummaryCounts.activeProgress > 0 ? 'animate-pulse' : 'opacity-60'
+                  }`}
+                />
+              </div>
             </div>
-            <div className="p-3 rounded-xl bg-[#670626] text-[#F7F1EA] border border-[#670626] flex flex-col gap-1">
-              <span className="text-[11px] font-mono font-bold uppercase text-[#E9D9D0]">
-                4. Mark as Done
-              </span>
-              <span className="text-xl font-black font-mono text-[#F7F1EA]">
-                {stageSummaryCounts.done}
-              </span>
+
+            {/* Stage 4: Mark as Done (Completed Green / Cherry Verified) */}
+            <div className="p-3.5 rounded-xl bg-gradient-to-br from-[#16A34A] via-emerald-700 to-[#670626] text-[#F7F1EA] border border-[#16A34A] shadow-sm flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-bold uppercase text-white flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-white" />
+                  <span>4. {REPORT_STAGE_LABELS[3]}</span>
+                </span>
+                <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-2xl font-black font-mono text-white">
+                  {stageSummaryCounts.done}
+                </span>
+                <span className="text-[10px] font-mono font-semibold text-white/90">
+                  100% Completed
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-white/25 overflow-hidden">
+                <div className="h-full w-full rounded-full bg-white" />
+              </div>
             </div>
           </div>
         </div>
@@ -544,7 +583,7 @@ export const MyReportsHistory: React.FC = () => {
             const count =
               tab === 'all'
                 ? reports.length
-                : reports.filter((r) => getDeterministicStatus(r).normalizedStatus === tab).length;
+                : reports.filter((r) => getReportStatusProgression(r).normalizedStatus === tab).length;
             const isSelected = statusFilter === tab;
             return (
               <button
@@ -574,8 +613,41 @@ export const MyReportsHistory: React.FC = () => {
         </div>
       </div>
 
-      {/* 5. Empty State */}
-      {filteredReports.length === 0 ? (
+      {/* 5. Loading Skeleton or Empty State */}
+      {isLoadingReports && reports.length === 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="clay-surface p-8 sm:p-10 rounded-2xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 shadow-[0_14px_32px_rgba(74,4,26,0.22)] flex flex-col gap-5"
+        >
+          <div className="flex flex-col items-center justify-center text-center gap-2.5">
+            <div className="w-12 h-12 rounded-2xl bg-[#E9D9D0] border border-[#670626]/20 flex items-center justify-center">
+              <Loader2 className="w-6 h-6 animate-spin text-[#670626]" />
+            </div>
+            <h3 className="text-lg font-black text-[#670626]">
+              Loading your emergency reports...
+            </h3>
+            <p className="text-xs font-mono text-[#A83B4D]">
+              Syncing live incident status progression and responder telemetry
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-3">
+            {[0, 1, 2].map((skeletonIdx) => (
+              <div
+                key={skeletonIdx}
+                className="p-4 rounded-xl bg-[#E9D9D0]/80 border border-[#670626]/10 animate-pulse flex flex-col gap-3"
+              >
+                <div className="flex items-center justify-between gap-4">
+                  <div className="h-4 w-28 rounded bg-[#670626]/15" />
+                  <div className="h-5 w-32 rounded-full bg-[#670626]/15" />
+                </div>
+                <div className="h-4 w-2/3 rounded bg-[#670626]/15" />
+                <div className="h-2.5 w-full rounded-full bg-[#F7F1EA]" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : filteredReports.length === 0 ? (
         <div className="clay-surface p-12 text-center flex flex-col items-center justify-center gap-3 rounded-2xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 shadow-[0_14px_32px_rgba(74,4,26,0.22)]">
           <div className="w-14 h-14 rounded-2xl bg-[#E9D9D0] border border-[#670626]/20 flex items-center justify-center text-[#670626]">
             <FileText className="w-6 h-6" />
@@ -594,8 +666,19 @@ export const MyReportsHistory: React.FC = () => {
         /* 6. CARD VIEW */
         <div className="flex flex-col gap-5">
           {filteredReports.map((r) => {
-            const { normalizedStatus, pillLabel, currentStage, badgeClass } =
-              getDeterministicStatus(r);
+            const {
+              normalizedStatus,
+              pillLabel,
+              currentStage,
+              stageSubtext,
+              badgeClass,
+              dotClass,
+              progressBarClass,
+              progressWidthClass,
+              progressPercent,
+              isDispatched,
+              isWorkingProgress
+            } = getReportStatusProgression(r);
             const sevClass = SEVERITY_PILL_MAP[r.severity] || SEVERITY_PILL_MAP.Low;
             const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
             const closureBadge = normalizedStatus === 'Done' ? getClosureApprovalBadge(r) : null;
@@ -638,7 +721,7 @@ export const MyReportsHistory: React.FC = () => {
                     <span
                       className={`px-3.5 py-1 rounded-full text-xs font-mono font-bold uppercase border inline-flex items-center gap-1.5 ${badgeClass}`}
                     >
-                      <span className="w-2 h-2 rounded-full bg-current" />
+                      <span className={`w-2 h-2 rounded-full ${dotClass}`} />
                       <span>{pillLabel}</span>
                     </span>
                     <span className="text-xs font-mono text-[#A83B4D]">
@@ -647,10 +730,20 @@ export const MyReportsHistory: React.FC = () => {
 
                     {(normalizedStatus === 'Dispatched' || normalizedStatus === 'Working Progress') &&
                       r.allocatedUnitCode && (
-                        <span className="mt-1 px-3 py-1 rounded-lg bg-[#E9D9D0] text-[#670626] border border-[#670626]/25 font-mono text-xs font-bold flex items-center gap-1.5">
-                          <Ambulance className="w-4 h-4 text-[#670626]" />
-                          <span>En Route:</span>
-                          <strong className="text-[#4A041A]">{r.allocatedUnitCode}</strong>
+                        <span
+                          className={`mt-1 px-3 py-1 rounded-lg border font-mono text-xs font-bold flex items-center gap-1.5 ${
+                            isWorkingProgress
+                              ? 'bg-indigo-100 text-indigo-950 border-indigo-300'
+                              : 'bg-sky-100 text-sky-950 border-sky-300'
+                          }`}
+                        >
+                          {isWorkingProgress ? (
+                            <Wrench className="w-4 h-4 text-[#4F46E5]" />
+                          ) : (
+                            <Ambulance className="w-4 h-4 text-[#0284C7]" />
+                          )}
+                          <span>{isWorkingProgress ? 'On Scene:' : 'En Route:'}</span>
+                          <strong>{r.allocatedUnitCode}</strong>
                         </span>
                       )}
 
@@ -673,33 +766,98 @@ export const MyReportsHistory: React.FC = () => {
                     Rejected during verification.
                   </div>
                 ) : (
-                  <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2.5">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono font-bold">
-                      <span className={currentStage >= 0 ? 'text-[#670626]' : 'text-[#A83B4D]/60'}>
-                        Submitted
+                  <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="font-bold text-[#670626] inline-flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full ${dotClass}`} />
+                        <span>{stageSubtext}</span>
                       </span>
-                      <span className={currentStage >= 1 ? 'text-[#670626]' : 'text-[#A83B4D]/60'}>
-                        Approved (AI / Manual)
-                      </span>
-                      <span className={currentStage >= 2 ? 'text-[#670626]' : 'text-[#A83B4D]/60'}>
-                        Dispatched / Working Progress
-                      </span>
-                      <span className={`sm:text-right ${currentStage >= 3 ? 'text-[#670626]' : 'text-[#A83B4D]/60'}`}>
-                        Mark as Done
+                      <span className={`px-2 py-0.5 rounded-md border font-black ${badgeClass}`}>
+                        {progressPercent}%
                       </span>
                     </div>
 
-                    <div className="relative w-full h-2.5 rounded-full bg-[#F7F1EA] border border-[#670626]/15 overflow-hidden">
-                      <div
-                        className={`h-full transition-all duration-700 rounded-full ${
-                          currentStage === 3
-                            ? 'w-full bg-[#670626]'
-                            : currentStage === 2
-                            ? 'w-3/4 bg-[#A83B4D]'
-                            : currentStage === 1
-                            ? 'w-1/2 bg-[#A83B4D]'
-                            : 'w-1/4 bg-[#A83B4D]/75'
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono font-bold">
+                      <span
+                        className={`inline-flex items-center gap-1.5 ${
+                          currentStage === 0
+                            ? 'text-amber-900'
+                            : currentStage > 0
+                            ? 'text-[#670626]'
+                            : 'text-[#A83B4D]/60'
                         }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            currentStage === 0
+                              ? 'bg-[#D97706] animate-pulse'
+                              : currentStage > 0
+                              ? 'bg-[#D97706]'
+                              : 'bg-[#670626]/25'
+                          }`}
+                        />
+                        <span>{REPORT_STAGE_LABELS[0]}</span>
+                      </span>
+
+                      <span
+                        className={`inline-flex items-center gap-1.5 ${
+                          currentStage === 1
+                            ? 'text-emerald-900'
+                            : currentStage > 1
+                            ? 'text-[#670626]'
+                            : 'text-[#A83B4D]/60'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            currentStage >= 1 ? 'bg-[#059669]' : 'bg-[#670626]/25'
+                          }`}
+                        />
+                        <span>{REPORT_STAGE_LABELS[1]}</span>
+                      </span>
+
+                      <span
+                        className={`inline-flex items-center gap-1.5 ${
+                          isWorkingProgress
+                            ? 'text-indigo-900'
+                            : isDispatched
+                            ? 'text-sky-900'
+                            : currentStage >= 3
+                            ? 'text-[#670626]'
+                            : 'text-[#A83B4D]/60'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            isWorkingProgress
+                              ? 'bg-[#4F46E5] animate-pulse'
+                              : isDispatched
+                              ? 'bg-[#0284C7] animate-pulse'
+                              : currentStage >= 3
+                              ? 'bg-[#0284C7]'
+                              : 'bg-[#670626]/25'
+                          }`}
+                        />
+                        <span>{REPORT_STAGE_LABELS[2]}</span>
+                      </span>
+
+                      <span
+                        className={`inline-flex items-center sm:justify-end gap-1.5 ${
+                          currentStage >= 3 ? 'text-green-900' : 'text-[#A83B4D]/60'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            currentStage >= 3 ? 'bg-[#16A34A]' : 'bg-[#670626]/25'
+                          }`}
+                        />
+                        <span>{REPORT_STAGE_LABELS[3]}</span>
+                      </span>
+                    </div>
+
+                    <div className="relative w-full h-3 rounded-full bg-[#F7F1EA] border border-[#670626]/15 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-700 rounded-full ${progressWidthClass} ${progressBarClass}`}
                       />
                     </div>
                   </div>
@@ -747,12 +905,25 @@ export const MyReportsHistory: React.FC = () => {
                       </span>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        {r.pointerIconType && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
-                            {renderPointerIconBadge(r.pointerIconType)}
-                            <span>{r.pointerIconType}</span>
-                          </span>
-                        )}
+                        {(r.pointerIconType || r.claudeIncidentCategory) && (() => {
+                          const resolvedIconKey = resolveAccuratePointerIconKey({
+                            category: r.category || r.claudeIncidentCategory,
+                            title: r.title,
+                            description: r.note,
+                            pointerIconType: r.pointerIconType
+                          });
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
+                              {renderPointerIconBadge({
+                                category: r.category || r.claudeIncidentCategory,
+                                title: r.title,
+                                description: r.note,
+                                pointerIconType: r.pointerIconType
+                              })}
+                              <span>{resolvedIconKey}</span>
+                            </span>
+                          );
+                        })()}
                         <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#A83B4D]/40 text-[#A83B4D] font-bold">
                           {r.claudeModelUsed || 'AI Reviewing'}
                         </span>
@@ -831,7 +1002,8 @@ export const MyReportsHistory: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-[#670626]/10 bg-[#F7F1EA]">
                 {filteredReports.map((r) => {
-                  const { normalizedStatus, pillLabel, badgeClass } = getDeterministicStatus(r);
+                  const { normalizedStatus, pillLabel, badgeClass, dotClass } =
+                    getReportStatusProgression(r);
                   const sevClass = SEVERITY_PILL_MAP[r.severity] || SEVERITY_PILL_MAP.Low;
                   const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
 
@@ -860,9 +1032,10 @@ export const MyReportsHistory: React.FC = () => {
                       </td>
                       <td className="p-4 whitespace-nowrap">
                         <span
-                          className={`px-2.5 py-1 rounded-full text-xs font-bold border ${badgeClass}`}
+                          className={`px-2.5 py-1 rounded-full text-xs font-bold border inline-flex items-center gap-1.5 ${badgeClass}`}
                         >
-                          {pillLabel}
+                          <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
+                          <span>{pillLabel}</span>
                         </span>
                       </td>
                       <td className="p-4 text-[#670626] whitespace-nowrap">

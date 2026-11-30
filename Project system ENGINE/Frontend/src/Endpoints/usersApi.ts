@@ -18,6 +18,7 @@ export interface OwnProfileDto extends UserSession {
   emergencyContactRelationship?: string;
   secondaryContactName?: string;
   secondaryContactPhone?: string;
+  avatarUrl?: string | null;
   avatarDataUrl?: string | null;
   avatarCapturePath?: string | null;
   province?: string;
@@ -94,6 +95,14 @@ export const updateOwnProfile = async (
         ? (JSON.parse(existingRaw) as Record<string, unknown>)
         : {};
 
+      const isAvatarCleared = payload.clearAvatar === true || payload.avatarDataUrl === null;
+      const serverAvatarUrl = response.user?.avatarUrl;
+      const resolvedAvatarUrl = isAvatarCleared
+        ? null
+        : serverAvatarUrl !== undefined
+          ? serverAvatarUrl
+          : (existing.avatarUrl as string | null | undefined) ?? null;
+
       const updatedSession: Record<string, unknown> = {
         ...existing,
         ...(payload.fullName !== undefined ? { fullName: payload.fullName } : {}),
@@ -124,14 +133,27 @@ export const updateOwnProfile = async (
         ...(payload.secondaryContactPhone !== undefined
           ? { secondaryContactPhone: payload.secondaryContactPhone }
           : {}),
-        ...(payload.avatarDataUrl !== undefined ? { avatarDataUrl: payload.avatarDataUrl } : {}),
-        ...(response.user ? (response.user as unknown as Record<string, unknown>) : {})
+        ...(payload.avatarDataUrl !== undefined && !serverAvatarUrl
+          ? { avatarDataUrl: payload.avatarDataUrl }
+          : {}),
+        ...(response.user ? (response.user as unknown as Record<string, unknown>) : {}),
+        avatarUrl: resolvedAvatarUrl
       };
+
+      if (isAvatarCleared || serverAvatarUrl) {
+        delete updatedSession.avatarDataUrl;
+      }
 
       const serialized = JSON.stringify(updatedSession);
 
       sessionStorage.setItem('resqtrack_session', serialized);
       sessionStorage.setItem('resqtrack_user', serialized);
+
+      const tabUnit = (sessionStorage.getItem('resqtrack_unit') || '').toLowerCase().trim();
+      if (tabUnit && tabUnit !== 'none') {
+        localStorage.setItem(`resqtrack_session_${tabUnit}`, serialized);
+        localStorage.setItem(`resqtrack_user_${tabUnit}`, serialized);
+      }
 
       const port = window.location.port;
       if (port) {

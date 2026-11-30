@@ -896,15 +896,16 @@
 }
 
 .id-upload-locked-notice {
-  border-color: rgba(255, 92, 116, 0.34);
+  border-color: rgba(255, 255, 255, 0.25);
   background: linear-gradient(155deg, rgba(28, 7, 15, 0.9) 0%, rgba(20, 4, 10, 0.94) 100%);
   box-shadow: 0 8px 24px rgba(10, 2, 6, 0.42);
+  color: #ffffff;
 }
 
 .id-upload-locked-notice__icon {
-  border-color: rgba(255, 92, 116, 0.4);
-  background: rgba(84, 18, 38, 0.55);
-  color: #ff5c74;
+  border-color: rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
 }
 
 @media (max-width: 640px) {

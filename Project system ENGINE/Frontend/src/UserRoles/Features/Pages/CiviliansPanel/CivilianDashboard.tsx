@@ -23,6 +23,7 @@ import {
 import { ApiError } from '@/Endpoints/apiClient';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
+import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
 import { CameraCaptureModal, CameraCaptureMetadata } from '@/Shared/CameraCaptureModal';
 import { createReport, getMyReports, CreateReportPayload, ReportItem } from '@/Endpoints/reportsApi';
 import { useSession } from '@/Hooks/useSession';
@@ -31,6 +32,7 @@ import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import { getReportStatusProgression } from '@/Utils/reportStatusProgression';
 import { CivilianButton } from './Shared/CivilianButton';
 
 const REFRESH_INTERVAL_MS = 8000;
@@ -76,50 +78,19 @@ const resolveActiveCategory = (candidate?: string | null): string => {
     return candidate;
   }
   const lower = (candidate || '').toLowerCase();
+  if (
+    lower.includes('road rage') ||
+    lower.includes('altercation') ||
+    lower.includes('confrontation') ||
+    lower.includes('crime') ||
+    lower.includes('security') ||
+    lower.includes('police')
+  ) {
+    return 'CrimeOrSecurity';
+  }
   if (lower.includes('fire') || lower.includes('flame')) return 'StructuralFire';
   if (lower.includes('medical') || lower.includes('injury') || lower.includes('trauma')) return 'MedicalEmergency';
-  if (lower.includes('crime') || lower.includes('security') || lower.includes('police')) return 'CrimeOrSecurity';
   return 'VehicularAccident';
-};
-
-const formatDashboardStatus = (report: ExtendedReportItem): { label: string; pillClass: string } => {
-  const raw = (report.status || 'Reported').trim().toUpperCase();
-  if (raw === 'REJECTED') {
-    return {
-      label: 'Rejected',
-      pillClass: 'bg-[#670626] text-[#F7F1EA] border-[#670626]'
-    };
-  }
-  if (raw === 'RESOLVED' || raw === 'CLOSED' || Boolean(report.resolvedAt) || Boolean(report.closedAt)) {
-    return {
-      label: 'Mark as Done',
-      pillClass: 'bg-[#E9D9D0] text-[#670626] border-[#670626]/35'
-    };
-  }
-  if (raw === 'INPROGRESS' || raw === 'IN_PROGRESS' || raw === 'WORKINGPROGRESS') {
-    return {
-      label: 'Working Progress',
-      pillClass: 'bg-[#A83B4D] text-[#F7F1EA] border-[#A83B4D]'
-    };
-  }
-  if (raw === 'ALLOCATED' || raw === 'ENROUTE' || raw === 'ONSCENE' || raw === 'DISPATCHED' || report.allocatedUnitCode) {
-    return {
-      label: 'Dispatched',
-      pillClass: 'bg-[#A83B4D] text-[#F7F1EA] border-[#A83B4D]'
-    };
-  }
-  if (raw === 'VERIFIED' || report.verifiedAt || report.aiAutoApproved) {
-    const isAiApproved =
-      Boolean(report.aiAutoApproved) || report.aiVerificationStatus === 'AI_AUTO_APPROVED';
-    return {
-      label: isAiApproved ? 'AI Auto-Approved' : 'Manual Approved',
-      pillClass: 'bg-emerald-100 text-emerald-900 border-emerald-300'
-    };
-  }
-  return {
-    label: 'AI Verification & Approval',
-    pillClass: 'bg-[#E9D9D0] text-[#670626] border-[#A83B4D]/45'
-  };
 };
 
 export const CivilianDashboard: React.FC = () => {
@@ -249,10 +220,14 @@ export const CivilianDashboard: React.FC = () => {
       const aiPreview = meta?.aiPreview;
       const isGenuine = aiPreview?.isGenuineIncident === true && aiPreview?.detectedCategory !== 'NonIncident';
       const isFallbackGps = !isHardwareGeolocated || coords.isFallback;
+      const resolvedCategory = resolveActiveCategory(
+        isGenuine ? aiPreview?.detectedCategory : 'VehicularAccident'
+      );
+      const resolvedNote = `One-Tap Incident Camera. ${currentStreetAddress}. GPS ±${Math.round(coords.accuracy)}m.`;
       const payload: CivilianCreateReportPayload = {
         title: 'Incident Reported via One-Tap Incident',
-        note: `One-Tap Incident Camera. ${currentStreetAddress}. GPS ±${Math.round(coords.accuracy)}m.`,
-        category: resolveActiveCategory(isGenuine ? aiPreview?.detectedCategory : 'VehicularAccident'),
+        note: resolvedNote,
+        category: resolvedCategory,
         severity: isGenuine ? resolveValidSeverity(aiPreview?.recommendedSeverity) : 'Critical',
         latitude: coords.latitude,
         longitude: coords.longitude,
@@ -273,7 +248,12 @@ export const CivilianDashboard: React.FC = () => {
         claudeSituationSummary: aiPreview?.situationDescription ?? null,
         claudeVisibleHazards: aiPreview?.visibleHazards ?? null,
         claudeUncertaintyNotes: aiPreview?.uncertaintyNotes ?? null,
-        pointerIconType: aiPreview?.pointerIconType ?? null
+        pointerIconType: resolveAccuratePointerIconKey({
+          category: resolvedCategory,
+          title: 'Incident Reported via One-Tap Incident',
+          description: aiPreview?.situationDescription || resolvedNote,
+          pointerIconType: aiPreview?.pointerIconType
+        })
       };
 
       const res = await createReport(payload);
@@ -350,6 +330,7 @@ export const CivilianDashboard: React.FC = () => {
           status: r.status || 'Reported',
           type: 'incident' as const,
           category: r.category,
+          pointerIconType: r.pointerIconType ?? undefined,
           severity: r.severity,
           agency: r.recommendedAgencyUnit || undefined,
           locationLabel: resolvedStreet,
@@ -372,7 +353,7 @@ export const CivilianDashboard: React.FC = () => {
   );
 
   const latestReport = myReports[0] || null;
-  const latestStatus = latestReport ? formatDashboardStatus(latestReport) : null;
+  const latestStatus = latestReport ? getReportStatusProgression(latestReport) : null;
 
   return (
     <div className="flex flex-col gap-6 w-full pb-12">
@@ -644,9 +625,10 @@ export const CivilianDashboard: React.FC = () => {
                     #{latestReport.referenceCode}
                   </span>
                   <span
-                    className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-bold border ${latestStatus.pillClass}`}
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-bold border inline-flex items-center gap-1.5 ${latestStatus.badgeClass}`}
                   >
-                    {latestStatus.label}
+                    <span className={`w-2 h-2 rounded-full ${latestStatus.dotClass}`} />
+                    <span>{latestStatus.pillLabel}</span>
                   </span>
                 </div>
                 <span className="text-sm font-bold text-[#670626] truncate">

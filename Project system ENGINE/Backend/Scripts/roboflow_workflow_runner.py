@@ -4,7 +4,7 @@ ResQTrack Roboflow Serverless & Dataset Inference Runner (inference-sdk >= 1.5.0
 Executes header-authenticated Roboflow Workflows (--workspace + --workflow) with
 15-minute workflow caching OR direct Roboflow dataset model inference (--model-id)
 for incident accident detection (accident-and-non-accident-label-image-dataset/14),
-face detection (classes: "face"), and Philippine IDs (yolov8-ctdd4/philippine-ids).
+face detection (person-faces/5, classes: "face"), and Philippine IDs (yolov8-ctdd4/philippine-ids).
 Zero emojis, pure ASCII JSON output on stdout.
 """
 
@@ -57,12 +57,15 @@ def main() -> int:
             api_key=api_key,
         )
         cfg_params = inspect.signature(InferenceConfiguration).parameters
-        if "api_key_transport" in cfg_params:
-            client = client.configure(
-                InferenceConfiguration(
-                    api_key_transport="header"  # header-based auth (inference v1.5.0+)
-                )
+        if "api_key_transport" not in cfg_params:
+            print(json.dumps({"error": "INFERENCE_SDK_HEADER_AUTH_UNSUPPORTED: inference-sdk >= 1.5.0 is required for api_key_transport='header'."}))
+            return 4
+
+        client = client.configure(
+            InferenceConfiguration(
+                api_key_transport="header"  # header-based auth (inference v1.5.0+)
             )
+        )
 
         if has_workflow:
             workflow_params = {"classes": args.classes} if str(args.classes or "").strip() else {}

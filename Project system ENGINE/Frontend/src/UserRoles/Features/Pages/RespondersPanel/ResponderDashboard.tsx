@@ -1,6 +1,6 @@
 // [Layer: UserRoles/Features/Pages/RespondersPanel]
 // Responsibility: Tactical field operations console for RHU, BFP Fire, and PNP units with live dispatches,
-// authorized Verify / Reject / Dispatch verification actions for Submitted/Pending incidents, and satellite GPS radar
+// closure evidence submission, and satellite GPS radar
 // strictly backed by PostgreSQL /api/reports, /api/incidents/fixtures, and /api/responder-ops/roster.
 // Stitch Official Cherry (#670626) / Warm Ivory (#F7F1EA) / Soft Beige (#E9D9D0) / Muted Cherry (#A83B4D) Clay Design System.
 // Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis, ZERO external Unsplash URLs.
@@ -11,8 +11,6 @@ import { useSession } from '@/Hooks/useSession';
 import {
   getAllReports,
   getAgencyReports,
-  verifyReport,
-  assignUnitToReport,
   ReportItem,
   TaggedColleagueItem,
   ClosureEvidenceSubmissionResult
@@ -82,8 +80,6 @@ import {
   Users,
   ChevronLeft,
   ChevronRight,
-  Check,
-  X,
   Image as ImageIcon
 } from 'lucide-react';
 
@@ -94,6 +90,7 @@ export interface TacticalRadarPointer {
   referenceCode: string;
   title: string;
   category: string;
+  pointerIconType?: string | null;
   isMedicAllowed: boolean;
   severity: 'Critical' | 'High' | 'Medium' | 'Low';
   status: string;
@@ -215,11 +212,6 @@ const isSubmittedStatus = (status?: string | null): boolean => {
   );
 };
 
-const isVerifiedStatus = (status?: string | null): boolean => {
-  const normalized = (status || '').trim().toLowerCase();
-  return normalized === 'verified' || normalized === 'responded';
-};
-
 const computeTwoMinFadeSecondsLeft = (
   resolvedAt?: string | null,
   closedAt?: string | null,
@@ -321,7 +313,6 @@ export const ResponderDashboard: React.FC = () => {
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [selectedIncident, setSelectedIncident] = useState<ReportItem | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [isPcrModalOpen, setIsPcrModalOpen] = useState<boolean>(false);
   const [isBlotterModalOpen, setIsBlotterModalOpen] = useState<boolean>(false);
   const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
@@ -404,6 +395,7 @@ export const ResponderDashboard: React.FC = () => {
           referenceCode: refCode,
           title: d.title,
           category: String(d.category ?? '').trim() || 'Incident',
+          pointerIconType: d.pointerIconType ?? null,
           isMedicAllowed: isMedic,
           severity:
             d.severity === 'Critical' ||
@@ -575,74 +567,6 @@ export const ResponderDashboard: React.FC = () => {
       showStatusFeedback('Failed to update unit duty status on server.');
     } finally {
       setIsUpdatingStatus(false);
-    }
-  };
-
-  const handleVerifyOrReject = async (
-    item: ReportItem,
-    targetStatus: 'Verified' | 'Rejected'
-  ): Promise<void> => {
-    setActionBusyId(item.id);
-    const responderActor = session?.fullName || `${activeUnit} Responder`;
-    const note =
-      targetStatus === 'Verified'
-        ? `Verified by ${responderActor} (${activeUnit}) at ${new Date().toLocaleTimeString()}`
-        : `Rejected by ${responderActor} (${activeUnit}) at ${new Date().toLocaleTimeString()}`;
-
-    try {
-      await verifyReport(item.id, targetStatus, note);
-      showStatusFeedback(`Incident ${item.referenceCode} updated to ${targetStatus}.`);
-      dispatchReportEvent({
-        type: 'REPORT_VERIFIED',
-        id: item.id,
-        reportId: item.id,
-        referenceCode: item.referenceCode,
-        title: item.title,
-        category: item.category,
-        targetUnit: item.recommendedAgencyUnit || activeUnit,
-        status: targetStatus
-      });
-      await loadData();
-      if (selectedIncident?.id === item.id) {
-        setSelectedIncident({
-          ...item,
-          status: targetStatus,
-          verifiedAt: targetStatus === 'Verified' ? item.verifiedAt || new Date().toISOString() : item.verifiedAt
-        });
-      }
-    } catch {
-      showStatusFeedback(`Failed to mark ${item.referenceCode} as ${targetStatus} on server.`);
-    } finally {
-      setActionBusyId(null);
-    }
-  };
-
-  const handleQuickDispatch = async (item: ReportItem): Promise<void> => {
-    const myUnit = roster.find((u) => (u.agency || '').toUpperCase() === activeUnit);
-    if (!myUnit) {
-      showStatusFeedback(`No active ${activeUnit} duty unit registered to dispatch.`);
-      return;
-    }
-    setActionBusyId(item.id);
-    try {
-      await assignUnitToReport(item.id, myUnit.id);
-      showStatusFeedback(`Dispatched ${myUnit.unitCode} to ${item.referenceCode}.`);
-      dispatchReportEvent({
-        type: 'UNIT_DISPATCHED',
-        id: item.id,
-        reportId: item.id,
-        referenceCode: item.referenceCode,
-        title: item.title,
-        category: item.category,
-        targetUnit: myUnit.agency || activeUnit,
-        unitCode: myUnit.unitCode,
-        status: 'Allocated'
-      });
-      await loadData();
-    } catch {
-      showStatusFeedback(`Failed to dispatch ${myUnit.unitCode} on server.`);
-    } finally {
-      setActionBusyId(null);
     }
   };
 
@@ -890,12 +814,12 @@ export const ResponderDashboard: React.FC = () => {
         id: ptr.id,
         lat: ptr.latitude,
         lng: ptr.longitude,
-        title: `${inScope ? activeUnit : 'View-Only'} · ${ptr.title}`,
+        title: ptr.title,
         type: 'incident',
-        category:
-          ptr.ipAddress && ptr.ipAddress !== 'Unavailable'
-            ? `${ptr.category} • IP: ${ptr.ipAddress}`
-            : ptr.category,
+        category: ptr.category,
+        pointerIconType: ptr.pointerIconType ?? undefined,
+        ipAddress:
+          ptr.ipAddress && ptr.ipAddress !== 'Unavailable' ? ptr.ipAddress : undefined,
         agency: ptr.agency,
         status: ptr.status,
         evidenceUrl: ptr.imageUrl || undefined,
@@ -1570,19 +1494,14 @@ export const ResponderDashboard: React.FC = () => {
                 normSt === 'rejected' ||
                 normSt === 'declined' ||
                 Boolean(item.resolvedAt || item.closedAt);
-              const canVerifyOrReject =
+              const isAwaitingVerification =
                 isSubmittedStatus(item.status) &&
                 !item.verifiedAt &&
                 !item.allocatedUnitCode &&
                 !isTerminalDone;
-              const canDispatch =
-                (canVerifyOrReject || isVerifiedStatus(item.status)) &&
-                !item.allocatedUnitCode &&
-                !isTerminalDone;
-              const canSubmitClosure = !isTerminalDone && !canVerifyOrReject;
+              const canSubmitClosure = !isTerminalDone && !isAwaitingVerification;
               const resolvedStreet =
                 item.locationLabel || resolveStreetAddressSync(item.latitude, item.longitude);
-              const isBusy = actionBusyId === item.id;
 
               return (
                 <div
@@ -1694,39 +1613,6 @@ export const ResponderDashboard: React.FC = () => {
                         {formatRelativeTime(item.createdAt)}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {canVerifyOrReject && (
-                          <>
-                            <ResponderButton
-                              variant="action-green"
-                              size="xs"
-                              isLoading={isBusy}
-                              onClick={() => void handleVerifyOrReject(item, 'Verified')}
-                              icon={<Check className="w-3.5 h-3.5" />}
-                            >
-                              Verify
-                            </ResponderButton>
-                            <ResponderButton
-                              variant="danger"
-                              size="xs"
-                              isLoading={isBusy}
-                              onClick={() => void handleVerifyOrReject(item, 'Rejected')}
-                              icon={<X className="w-3.5 h-3.5" />}
-                            >
-                              Reject
-                            </ResponderButton>
-                          </>
-                        )}
-                        {canDispatch && (
-                          <ResponderButton
-                            variant="primary"
-                            size="xs"
-                            isLoading={isBusy}
-                            onClick={() => void handleQuickDispatch(item)}
-                            icon={<Send className="w-3.5 h-3.5" />}
-                          >
-                            Dispatch
-                          </ResponderButton>
-                        )}
                         {canSubmitClosure && (
                           <ResponderButton
                             variant="action-green"
@@ -1787,19 +1673,14 @@ export const ResponderDashboard: React.FC = () => {
                     normSt === 'rejected' ||
                     normSt === 'declined' ||
                     Boolean(item.resolvedAt || item.closedAt);
-                  const canVerifyOrReject =
+                  const isAwaitingVerification =
                     isSubmittedStatus(item.status) &&
                     !item.verifiedAt &&
                     !item.allocatedUnitCode &&
                     !isTerminalDone;
-                  const canDispatch =
-                    (canVerifyOrReject || isVerifiedStatus(item.status)) &&
-                    !item.allocatedUnitCode &&
-                    !isTerminalDone;
-                  const canSubmitClosure = !isTerminalDone && !canVerifyOrReject;
+                  const canSubmitClosure = !isTerminalDone && !isAwaitingVerification;
                   const resolvedStreet =
                     item.locationLabel || resolveStreetAddressSync(item.latitude, item.longitude);
-                  const isBusy = actionBusyId === item.id;
 
                   return (
                     <tr
@@ -1842,36 +1723,6 @@ export const ResponderDashboard: React.FC = () => {
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div className="inline-flex items-center gap-1.5">
-                          {canVerifyOrReject && (
-                            <>
-                              <ResponderButton
-                                variant="action-green"
-                                size="xs"
-                                isLoading={isBusy}
-                                onClick={() => void handleVerifyOrReject(item, 'Verified')}
-                              >
-                                Verify
-                              </ResponderButton>
-                              <ResponderButton
-                                variant="danger"
-                                size="xs"
-                                isLoading={isBusy}
-                                onClick={() => void handleVerifyOrReject(item, 'Rejected')}
-                              >
-                                Reject
-                              </ResponderButton>
-                            </>
-                          )}
-                          {canDispatch && (
-                            <ResponderButton
-                              variant="primary"
-                              size="xs"
-                              isLoading={isBusy}
-                              onClick={() => void handleQuickDispatch(item)}
-                            >
-                              Dispatch
-                            </ResponderButton>
-                          )}
                           {canSubmitClosure && (
                             <ResponderButton
                               variant="action-green"
@@ -1993,7 +1844,7 @@ export const ResponderDashboard: React.FC = () => {
         </ResponderModalCard>
       )}
 
-      {/* INCIDENT DISPATCH QUEUE DETAILS & VERIFICATION MODAL */}
+      {/* INCIDENT DISPATCH QUEUE DETAILS MODAL */}
       {selectedIncident && (() => {
         const selectedStatusBadge = formatQueueStatusBadge(
           selectedIncident.status,
@@ -2012,13 +1863,9 @@ export const ResponderDashboard: React.FC = () => {
           normSelectedSt === 'rejected' ||
           normSelectedSt === 'declined' ||
           Boolean(selectedIncident.resolvedAt || selectedIncident.closedAt);
-        const canSelectedVerifyOrReject =
+        const isSelectedAwaitingVerification =
           isSubmittedStatus(selectedIncident.status) &&
           !selectedIncident.verifiedAt &&
-          !selectedIncident.allocatedUnitCode &&
-          !isSelectedTerminal;
-        const canSelectedDispatch =
-          (canSelectedVerifyOrReject || isVerifiedStatus(selectedIncident.status)) &&
           !selectedIncident.allocatedUnitCode &&
           !isSelectedTerminal;
         const selectedResolvedStreet =
@@ -2206,42 +2053,7 @@ export const ResponderDashboard: React.FC = () => {
                 Close
               </ResponderButton>
 
-              {canSelectedVerifyOrReject && (
-                <>
-                  <ResponderButton
-                    variant="action-green"
-                    size="sm"
-                    isLoading={actionBusyId === selectedIncident.id}
-                    onClick={() => void handleVerifyOrReject(selectedIncident, 'Verified')}
-                    icon={<Check className="w-4 h-4" />}
-                  >
-                    Verify
-                  </ResponderButton>
-                  <ResponderButton
-                    variant="danger"
-                    size="sm"
-                    isLoading={actionBusyId === selectedIncident.id}
-                    onClick={() => void handleVerifyOrReject(selectedIncident, 'Rejected')}
-                    icon={<X className="w-4 h-4" />}
-                  >
-                    Reject
-                  </ResponderButton>
-                </>
-              )}
-
-              {canSelectedDispatch && (
-                <ResponderButton
-                  variant="secondary"
-                  size="sm"
-                  isLoading={actionBusyId === selectedIncident.id}
-                  onClick={() => void handleQuickDispatch(selectedIncident)}
-                  icon={<Send className="w-4 h-4" />}
-                >
-                  Dispatch
-                </ResponderButton>
-              )}
-
-              {!isSelectedTerminal && !canSelectedVerifyOrReject && (
+              {!isSelectedTerminal && !isSelectedAwaitingVerification && (
                 <ResponderButton
                   variant="action-green"
                   size="sm"
