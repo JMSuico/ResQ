@@ -18,23 +18,23 @@ public static class SessionCookieHelper
     public static string HashSessionToken(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 
-    public static void AppendSessionCookie(HttpResponse response, string rawToken, DateTime expiresAt) =>
+    public static void AppendSessionCookie(HttpResponse response, string rawToken, DateTime expiresAt, bool isHttps = false) =>
         response.Cookies.Append(CookieName, rawToken, new CookieOptions
         {
             HttpOnly = true,
-            Secure = false, // Set to true in strict HTTPS production
+            Secure = isHttps,
             SameSite = SameSiteMode.Lax,
             Expires = expiresAt,
             Path = "/",
             IsEssential = true
         });
 
-    public static void ExpireSessionCookie(HttpResponse response) =>
+    public static void ExpireSessionCookie(HttpResponse response, bool isHttps = false) =>
         response.Cookies.Delete(CookieName, new CookieOptions
         {
             Path = "/",
             HttpOnly = true,
-            Secure = false,
+            Secure = isHttps,
             SameSite = SameSiteMode.Lax,
             IsEssential = true
         });

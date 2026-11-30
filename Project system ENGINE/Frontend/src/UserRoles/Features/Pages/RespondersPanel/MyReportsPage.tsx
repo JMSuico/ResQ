@@ -6,7 +6,6 @@
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
-  getAllReports,
   getMyReports,
   getAgencyReports,
   getReportEvidences,
@@ -21,9 +20,12 @@ import {
 import {
   getPcrRecords,
   submitPcrRecord,
+  getDutyRoster,
   PatientCareRecord,
-  ColleagueResponderItem
+  ColleagueResponderItem,
+  DutyUnit
 } from '@/Endpoints/responderOpsApi';
+import { allocateReportUnit } from '@/Endpoints/adminGovernanceApi';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import { computeTwoMinFadeSecondsLeft } from '@/Endpoints/analyticsApi';
 import {
@@ -256,30 +258,51 @@ const getAgencyHeaderMeta = (unit: string): { eyebrow: string; title: string; ba
   };
 };
 
+const isSyntheticPcrLogId = (id: string): boolean => id.startsWith('pcr-log-');
+
+const isWorkingProgressStatus = (status: string): boolean => {
+  const s = (status || '').trim().toLowerCase();
+  return (
+    s === 'inprogress' ||
+    s === 'in_progress' ||
+    s === 'working progress' ||
+    s === 'workingprogress'
+  );
+};
+
 const normalizeStatusForActiveFormula = (status: string): string => {
-  const s = (status || '').trim();
+  const raw = (status || '').trim();
+  const s = raw.toLowerCase();
+  if (s === 'verified') return 'Verified';
+  if (s === 'rejected' || s === 'declined') return 'Rejected';
+  if (s === 'dispatched' || s === 'allocated') return 'Dispatched';
+  if (s === 'enroute' || s === 'en_route') return 'EnRoute';
+  if (s === 'onscene' || s === 'on_scene') return 'OnScene';
+  if (s === 'responded') return 'Responded';
+  if (isWorkingProgressStatus(raw)) return 'InProgress';
+  if (s === 'resolved') return 'Resolved';
+  if (s === 'closed' || s === 'completed') return 'Closed';
   if (
-    s === 'Submitted' ||
-    s === 'Verified' ||
-    s === 'Rejected' ||
-    s === 'Dispatched' ||
-    s === 'EnRoute' ||
-    s === 'OnScene' ||
-    s === 'Responded' ||
-    s === 'InProgress' ||
-    s === 'Resolved' ||
-    s === 'Closed'
+    s === 'submitted' ||
+    s === 'reported' ||
+    s === 'active' ||
+    s === 'active triage' ||
+    s === 'immediate response'
   ) {
-    return s;
+    return 'Submitted';
   }
-  if (s === 'Reported') return 'Submitted';
-  if (s === 'Allocated' || s === 'Active') return 'Dispatched';
   return 'Submitted';
 };
 
 const isAwaitingVerificationStatus = (status: string): boolean => {
   const s = (status || '').trim().toLowerCase();
-  return s === 'submitted' || s === 'reported';
+  return (
+    s === 'submitted' ||
+    s === 'reported' ||
+    s === 'active' ||
+    s === 'active triage' ||
+    s === 'immediate response'
+  );
 };
 
 const createEmptyDraftCasualty = (): DraftCasualtyInput => ({
@@ -317,6 +340,7 @@ export const MyReportsPage: React.FC = () => {
       : 'MedicalEmergency';
 
   const [logs, setLogs] = useState<IncidentLogEntry[]>([]);
+  const [roster, setRoster] = useState<DutyUnit[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -359,12 +383,16 @@ export const MyReportsPage: React.FC = () => {
 
   const loadAllIncidentLogs = useCallback(async () => {
     try {
-      const [myReportsRes, agencyReportsRes, allReportsRes, pcrRes] = await Promise.allSettled([
+      const [myReportsRes, agencyReportsRes, pcrRes, rosterRes] = await Promise.allSettled([
         getMyReports(),
         getAgencyReports(session?.unit && session.unit !== 'None' ? session.unit : 'RHU'),
-        getAllReports(),
-        getPcrRecords()
+        getPcrRecords(),
+        getDutyRoster(activeAgencyUnit)
       ]);
+
+      if (rosterRes.status === 'fulfilled' && Array.isArray(rosterRes.value)) {
+        setRoster(rosterRes.value);
+      }
 
       const rawReports: ReportItem[] = [];
       if (myReportsRes.status === 'fulfilled' && Array.isArray(myReportsRes.value)) {
@@ -372,9 +400,6 @@ export const MyReportsPage: React.FC = () => {
       }
       if (agencyReportsRes.status === 'fulfilled' && Array.isArray(agencyReportsRes.value)) {
         rawReports.push(...agencyReportsRes.value);
-      }
-      if (allReportsRes.status === 'fulfilled' && Array.isArray(allReportsRes.value)) {
-        rawReports.push(...allReportsRes.value);
       }
 
       const pcrList: PatientCareRecord[] =
@@ -429,13 +454,23 @@ export const MyReportsPage: React.FC = () => {
       const mergedById = new Map<string, IncidentLogEntry>();
 
       uniqueReports.forEach((r) => {
-        const backendVerified = Boolean(
-          r.verifiedAt || r.status === 'Verified' || r.status === 'Resolved'
-        );
+        const rawStatusLower = (r.status || '').trim().toLowerCase();
+        const backendVerified =
+          rawStatusLower === 'verified' ||
+          rawStatusLower === 'responded' ||
+          isWorkingProgressStatus(r.status) ||
+          rawStatusLower === 'allocated' ||
+          rawStatusLower === 'dispatched' ||
+          rawStatusLower === 'enroute' ||
+          rawStatusLower === 'onscene' ||
+          rawStatusLower === 'resolved' ||
+          rawStatusLower === 'closed' ||
+          rawStatusLower === 'completed';
         const verifiedAt = r.verifiedAt || null;
         const backendClosed = Boolean(
-          r.status === 'Resolved' ||
-            r.status === 'Closed' ||
+          rawStatusLower === 'resolved' ||
+            rawStatusLower === 'closed' ||
+            rawStatusLower === 'completed' ||
             Boolean(r.resolvedAt || r.closedAt)
         );
 
@@ -581,24 +616,83 @@ export const MyReportsPage: React.FC = () => {
       e?: React.MouseEvent
     ) => {
       if (e) e.stopPropagation();
+
+      if (isSyntheticPcrLogId(logItem.id) || !logItem.rawReport) {
+        showToast('Standalone PCR log has no linked incident report to verify or dispatch.');
+        return;
+      }
+
       const nowIso = new Date().toISOString();
       const responderLabel = session?.fullName || `${activeAgencyUnit} Responder`;
-      const backendStatus = actionStatus === 'Dispatched' ? 'Allocated' : actionStatus;
-      const noteText =
-        actionStatus === 'Rejected'
-          ? `Rejected by ${responderLabel} (${activeAgencyUnit}) at ${formatEvidenceTimestampExact(nowIso)}.`
-          : actionStatus === 'Dispatched'
-          ? `Dispatched by ${responderLabel} (${activeAgencyUnit}) at ${formatEvidenceTimestampExact(nowIso)}.`
-          : `Manually approved by ${responderLabel} (${activeAgencyUnit}) at ${formatEvidenceTimestampExact(nowIso)}.`;
 
       try {
-        await verifyReport(logItem.id, backendStatus, noteText);
+        if (actionStatus === 'Dispatched') {
+          const activeRoster =
+            roster.length > 0
+              ? roster
+              : await getDutyRoster(activeAgencyUnit).catch(() => [] as DutyUnit[]);
+          const sameAgency = activeRoster.filter(
+            (u) => (u.agency || '').trim().toUpperCase() === activeAgencyUnit
+          );
+          const candidates = sameAgency.length > 0 ? sameAgency : activeRoster;
+          const targetUnit =
+            candidates.find((u) => u.status === 'OnDuty') ||
+            candidates.find((u) => u.status === 'Standby') ||
+            candidates[0];
+
+          if (!targetUnit) {
+            showToast(
+              `No active ${activeAgencyUnit} duty unit found in roster to allocate.`
+            );
+            return;
+          }
+
+          await allocateReportUnit(logItem.id, targetUnit.id);
+          await loadAllIncidentLogs();
+
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('resqtrack:report', {
+                detail: {
+                  type: 'UNIT_DISPATCHED',
+                  id: logItem.id,
+                  reportId: logItem.id,
+                  referenceCode: logItem.referenceCode,
+                  title: logItem.title,
+                  category: logItem.category,
+                  targetUnit: targetUnit.agency || activeAgencyUnit,
+                  unitCode: targetUnit.unitCode,
+                  status: 'Allocated'
+                }
+              })
+            );
+          }
+
+          showToast(`${logItem.referenceCode} dispatched to ${targetUnit.unitCode}`);
+          return;
+        }
+
+        const noteText =
+          actionStatus === 'Rejected'
+            ? `Rejected by ${responderLabel} (${activeAgencyUnit}) at ${formatEvidenceTimestampExact(nowIso)}.`
+            : `Manually approved by ${responderLabel} (${activeAgencyUnit}) at ${formatEvidenceTimestampExact(nowIso)}.`;
+
+        await verifyReport(logItem.id, actionStatus, noteText);
         await loadAllIncidentLogs();
 
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('resqtrack:report', {
-              detail: { reportId: logItem.id, status: backendStatus }
+              detail: {
+                type: 'REPORT_VERIFIED',
+                id: logItem.id,
+                reportId: logItem.id,
+                referenceCode: logItem.referenceCode,
+                title: logItem.title,
+                category: logItem.category,
+                targetUnit: logItem.rawReport?.recommendedAgencyUnit || activeAgencyUnit,
+                status: actionStatus
+              }
             })
           );
         }
@@ -608,7 +702,7 @@ export const MyReportsPage: React.FC = () => {
         showToast(`Failed to update ${logItem.referenceCode} on server.`);
       }
     },
-    [activeAgencyUnit, session?.fullName, loadAllIncidentLogs, showToast]
+    [activeAgencyUnit, session?.fullName, roster, loadAllIncidentLogs, showToast]
   );
 
   const { totalLogged, activeInAction, verifiedActioned, resolvedMissions, workingProgressCount } = useMemo(() => {
@@ -628,7 +722,7 @@ export const MyReportsPage: React.FC = () => {
         l.isClosed || lowerStatus === 'resolved' || lowerStatus === 'closed' || Boolean(l.resolvedAt || l.closedAt)
       );
 
-      if (activeStatuses.has(l.status) && !effectivelyClosed) {
+      if ((activeStatuses.has(l.status) || isWorkingProgressStatus(l.status)) && !effectivelyClosed) {
         activeCount += 1;
       }
       if (l.isVerified === true) {
@@ -637,7 +731,7 @@ export const MyReportsPage: React.FC = () => {
       if (effectivelyClosed) {
         resolvedCount += 1;
       }
-      if (lowerStatus === 'inprogress' && !effectivelyClosed) {
+      if (isWorkingProgressStatus(l.status) && !effectivelyClosed) {
         inProgressCount += 1;
       }
     });
@@ -662,9 +756,11 @@ export const MyReportsPage: React.FC = () => {
       );
 
       if (activeTab === 'ACTIVE_IN_ACTION') {
-        if (!activeStatuses.has(l.status) || effectivelyClosed) return false;
+        if ((!activeStatuses.has(l.status) && !isWorkingProgressStatus(l.status)) || effectivelyClosed) {
+          return false;
+        }
       } else if (activeTab === 'WORKING_PROGRESS') {
-        if (lowerStatus !== 'inprogress' || effectivelyClosed) return false;
+        if (!isWorkingProgressStatus(l.status) || effectivelyClosed) return false;
       } else if (activeTab === 'CLOSED_SOLVED') {
         if (!effectivelyClosed) return false;
       }
@@ -750,6 +846,10 @@ export const MyReportsPage: React.FC = () => {
       if (cameraTargetLogId) {
         const targetId = cameraTargetLogId;
         setCameraTargetLogId(null);
+        if (isSyntheticPcrLogId(targetId)) {
+          showToast('Standalone PCR logs cannot attach report photo evidence without a linked incident.');
+          return;
+        }
         try {
           await uploadReportEvidence(targetId, dataUrl, newPhoto.caption);
           await loadAllIncidentLogs();
@@ -913,12 +1013,23 @@ export const MyReportsPage: React.FC = () => {
             type="button"
             onClick={() => {
               setCameraTargetLogId(null);
-              setIsCameraOpen(true);
+              setIsCreateModalOpen(true);
             }}
             className="clay-button-ivory px-4 py-2.5 rounded-xl bg-[#F7F1EA] hover:bg-[#E9D9D0] text-[#670626] border border-[#670626]/25 font-mono text-sm font-black tracking-wide flex items-center gap-2 shadow-lg cursor-pointer"
           >
-            <Camera className="w-4 h-4" />
+            <FileText className="w-4 h-4" />
             <span>+ New Report</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCameraTargetLogId(null);
+              setIsCameraOpen(true);
+            }}
+            className="px-3.5 py-2.5 rounded-xl bg-[#400014]/60 hover:bg-[#400014] text-[#F7F1EA] border border-[#FFD9DD]/30 font-mono text-xs font-bold tracking-wide flex items-center gap-2 shadow-lg cursor-pointer"
+          >
+            <Camera className="w-4 h-4" />
+            <span>Photo Capture</span>
           </button>
         </div>
       </div>
@@ -1095,7 +1206,9 @@ export const MyReportsPage: React.FC = () => {
           {paginatedItems.map((log) => {
             const sevClass = getClaySeverityBadge(log.severity);
             const fadeSecLeft = computeTwoMinFadeSecondsLeft(log.resolvedAt, log.closedAt, log.status, nowMs);
+            const isPcrOnly = isSyntheticPcrLogId(log.id) || !log.rawReport;
             const isRejected = log.status === 'Rejected';
+            const isWorkingProgress = isWorkingProgressStatus(log.status);
             const effectivelyClosed = Boolean(!isRejected && (log.isClosed || fadeSecLeft !== null));
             const progressPct =
               fadeSecLeft !== null
@@ -1103,7 +1216,12 @@ export const MyReportsPage: React.FC = () => {
                 : effectivelyClosed
                 ? 100
                 : 0;
-            const awaitingVerification = isAwaitingVerificationStatus(log.status) && !log.isVerified && !isRejected;
+            const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
+            const isDispatchedOrActive =
+              log.status === 'Dispatched' ||
+              log.status === 'EnRoute' ||
+              log.status === 'OnScene' ||
+              Boolean(log.rawReport?.allocatedUnitCode);
 
             return (
               <div
@@ -1147,10 +1265,15 @@ export const MyReportsPage: React.FC = () => {
                             : 'Mark as Done'}
                         </span>
                       </span>
+                    ) : isWorkingProgress ? (
+                      <span className="px-3 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-mono font-bold flex items-center gap-1.5">
+                        <Timer className="w-3.5 h-3.5" />
+                        <span>Working Progress</span>
+                      </span>
                     ) : log.isVerified ? (
                       <span className="px-3 py-1 rounded-lg bg-[#670626]/12 border border-[#670626]/30 text-[#670626] text-xs font-mono font-bold flex items-center gap-1.5">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>{log.status === 'Working Progress' ? 'Working Progress' : 'Approved'}</span>
+                        <span>{log.status === 'Verified' ? 'Verified' : log.status || 'Approved'}</span>
                       </span>
                     ) : (
                       <span className="px-3 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-mono font-bold flex items-center gap-1.5">
@@ -1211,26 +1334,45 @@ export const MyReportsPage: React.FC = () => {
                           </div>
                         )}
                       </div>
+                    ) : isPcrOnly ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#5C313E] font-bold">
+                        <span>Standalone PCR Log — Patient Care Record Only</span>
+                        <span className="px-2.5 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626]">
+                          PCR Only
+                        </span>
+                      </div>
                     ) : log.isVerified ? (
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#670626] font-bold">
                         <span>
-                          {log.status === 'Working Progress'
+                          {isWorkingProgress
                             ? 'Working Progress — Awaiting Final Clearance'
                             : 'Approved — Ready for Field Closure Evidence'}
                         </span>
-                        {log.rawReport && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setClosureTargetReport(log.rawReport ?? null);
-                            }}
-                            className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-mono text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Submit Evidence / Close</span>
-                          </button>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {!isDispatchedOrActive && (
+                            <button
+                              type="button"
+                              onClick={(e) => void handleVerifyOrRejectLog(log, 'Dispatched', e)}
+                              className="px-3 py-1 rounded-lg bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] font-mono text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Send className="w-3 h-3" />
+                              <span>Dispatch</span>
+                            </button>
+                          )}
+                          {log.rawReport && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setClosureTargetReport(log.rawReport ?? null);
+                              }}
+                              className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-mono text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Submit Evidence / Close</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ) : (
                       <div className="space-y-2.5">
@@ -1329,7 +1471,15 @@ export const MyReportsPage: React.FC = () => {
             <tbody className="divide-y divide-[#670626]/12 bg-[#F7F1EA]">
               {paginatedItems.map((log) => {
                 const fadeSecLeft = computeTwoMinFadeSecondsLeft(log.resolvedAt, log.closedAt, log.status, nowMs);
+                const isPcrOnly = isSyntheticPcrLogId(log.id) || !log.rawReport;
                 const isRejected = log.status === 'Rejected';
+                const isWorkingProgress = isWorkingProgressStatus(log.status);
+                const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
+                const isDispatchedOrActive =
+                  log.status === 'Dispatched' ||
+                  log.status === 'EnRoute' ||
+                  log.status === 'OnScene' ||
+                  Boolean(log.rawReport?.allocatedUnitCode);
                 const effectivelyClosed = Boolean(!isRejected && (log.isClosed || fadeSecLeft !== null));
                 const progressPct =
                   fadeSecLeft !== null
@@ -1392,10 +1542,15 @@ export const MyReportsPage: React.FC = () => {
                             </div>
                           )}
                         </div>
+                      ) : isWorkingProgress ? (
+                        <span className="px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-bold inline-flex items-center gap-1">
+                          <Timer className="w-3.5 h-3.5" />
+                          <span>Working Progress</span>
+                        </span>
                       ) : log.isVerified ? (
                         <span className="px-2.5 py-1 rounded-lg bg-[#670626]/12 border border-[#670626]/30 text-[#670626] text-xs font-bold inline-flex items-center gap-1">
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>{log.status === 'Working Progress' ? 'Working Progress' : 'Approved'}</span>
+                          <span>{log.status === 'Verified' ? 'Verified' : log.status || 'Approved'}</span>
                         </span>
                       ) : (
                         <span className="px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-bold">
@@ -1404,7 +1559,13 @@ export const MyReportsPage: React.FC = () => {
                       )}
                     </td>
                     <td className="p-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                      {!effectivelyClosed && !isRejected && !log.isVerified ? (
+                      {isPcrOnly ? (
+                        <span className="text-xs text-[#7A4E59] font-bold">PCR Record Only</span>
+                      ) : isRejected ? (
+                        <span className="text-xs text-[#991B1B] font-bold">Rejected</span>
+                      ) : effectivelyClosed ? (
+                        <span className="text-xs text-emerald-800 font-bold">Closed</span>
+                      ) : awaitingVerification ? (
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
@@ -1428,9 +1589,9 @@ export const MyReportsPage: React.FC = () => {
                             Reject
                           </button>
                         </div>
-                      ) : !effectivelyClosed && !isRejected && log.isVerified ? (
+                      ) : (
                         <div className="inline-flex items-center gap-1.5">
-                          {log.status !== 'Dispatched' && (
+                          {!isDispatchedOrActive && (
                             <button
                               type="button"
                               onClick={(e) => void handleVerifyOrRejectLog(log, 'Dispatched', e)}
@@ -1439,11 +1600,19 @@ export const MyReportsPage: React.FC = () => {
                               Dispatch
                             </button>
                           )}
+                          {log.rawReport && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setClosureTargetReport(log.rawReport ?? null);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer"
+                            >
+                              Close / Evidence
+                            </button>
+                          )}
                         </div>
-                      ) : isRejected ? (
-                        <span className="text-xs text-[#991B1B] font-bold">Rejected</span>
-                      ) : (
-                        <span className="text-xs text-emerald-800 font-bold">Closed</span>
                       )}
                     </td>
                   </tr>
@@ -1510,6 +1679,15 @@ export const MyReportsPage: React.FC = () => {
           nowMs
         );
         const modalRejected = selectedLog.status === 'Rejected';
+        const modalIsPcrOnly = isSyntheticPcrLogId(selectedLog.id) || !selectedLog.rawReport;
+        const modalIsWorkingProgress = isWorkingProgressStatus(selectedLog.status);
+        const modalAwaitingVerification =
+          isAwaitingVerificationStatus(selectedLog.status) && !modalRejected && !modalIsPcrOnly;
+        const modalDispatchedOrActive =
+          selectedLog.status === 'Dispatched' ||
+          selectedLog.status === 'EnRoute' ||
+          selectedLog.status === 'OnScene' ||
+          Boolean(selectedLog.rawReport?.allocatedUnitCode);
         const modalClosed = Boolean(!modalRejected && (selectedLog.isClosed || modalFadeSecLeft !== null));
         const modalProgressPct =
           modalFadeSecLeft !== null
@@ -1555,10 +1733,15 @@ export const MyReportsPage: React.FC = () => {
                         : 'Mark as Done'}
                     </span>
                   </span>
+                ) : modalIsWorkingProgress ? (
+                  <span className="px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 border border-amber-700/30 font-bold inline-flex items-center gap-1.5">
+                    <Timer className="w-4 h-4" />
+                    <span>Working Progress</span>
+                  </span>
                 ) : selectedLog.isVerified ? (
                   <span className="px-3.5 py-2 rounded-xl bg-[#E9D9D0] text-[#670626] border border-[#670626]/30 font-bold inline-flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>{selectedLog.status === 'Working Progress' ? 'Working Progress' : 'Approved'}</span>
+                    <span>{selectedLog.status === 'Verified' ? 'Verified' : selectedLog.status || 'Approved'}</span>
                   </span>
                 ) : (
                   <span className="px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 border border-amber-700/30 font-bold inline-flex items-center gap-1.5">
@@ -1568,7 +1751,20 @@ export const MyReportsPage: React.FC = () => {
                 )}
               </div>
 
-              {!modalClosed && !modalRejected && (
+              {!modalClosed && !modalRejected && modalIsPcrOnly && (
+                <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <span className="text-xs font-bold uppercase tracking-wider text-[#A83B4D] block">
+                      Standalone PCR Log
+                    </span>
+                    <span className="text-sm font-bold text-[#670626]">
+                      Patient care vitals record only — no linked incident report to verify or dispatch.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {!modalClosed && !modalRejected && !modalIsPcrOnly && (
                 <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <span className="text-xs font-bold uppercase tracking-wider text-[#A83B4D] block">
@@ -1579,7 +1775,7 @@ export const MyReportsPage: React.FC = () => {
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {!selectedLog.isVerified && (
+                    {modalAwaitingVerification && (
                       <Button
                         type="button"
                         variant="action-green"
@@ -1590,7 +1786,7 @@ export const MyReportsPage: React.FC = () => {
                         Verify
                       </Button>
                     )}
-                    {selectedLog.status !== 'Dispatched' && (
+                    {!modalDispatchedOrActive && (
                       <Button
                         type="button"
                         variant="primary"
@@ -1601,15 +1797,17 @@ export const MyReportsPage: React.FC = () => {
                         Dispatch
                       </Button>
                     )}
-                    <Button
-                      type="button"
-                      variant="danger"
-                      size="sm"
-                      onClick={(e) => void handleVerifyOrRejectLog(selectedLog, 'Rejected', e)}
-                      icon={<XCircle className="w-4 h-4" />}
-                    >
-                      Reject
-                    </Button>
+                    {modalAwaitingVerification && (
+                      <Button
+                        type="button"
+                        variant="danger"
+                        size="sm"
+                        onClick={(e) => void handleVerifyOrRejectLog(selectedLog, 'Rejected', e)}
+                        icon={<XCircle className="w-4 h-4" />}
+                      >
+                        Reject
+                      </Button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1652,7 +1850,7 @@ export const MyReportsPage: React.FC = () => {
                   </div>
                 ) : selectedLog.isVerified ? (
                   <p className="text-[#670626] text-sm font-semibold">
-                    {selectedLog.status === 'Working Progress'
+                    {modalIsWorkingProgress
                       ? 'Working Progress — Submit final scene/treatment photo evidence to mark as Done.'
                       : 'Approved — Ready for responder closure photo evidence submission.'}
                   </p>
@@ -1806,7 +2004,7 @@ export const MyReportsPage: React.FC = () => {
                     </span>
                   </span>
 
-                  {selectedLog.evidencePhotos.length < MAX_EVIDENCE_PHOTOS && (
+                  {!modalIsPcrOnly && selectedLog.evidencePhotos.length < MAX_EVIDENCE_PHOTOS && (
                     <button
                       type="button"
                       onClick={() => {
@@ -2148,11 +2346,28 @@ export const MyReportsPage: React.FC = () => {
         onClose={() => setClosureTargetReport(null)}
         incident={closureTargetReport}
         responderUnit={activeAgencyUnit}
-        onSubmitted={(result) => {
+        onSubmitted={(result: ClosureEvidenceSubmissionResult) => {
+          const targetReport = result.report || closureTargetReport;
           showToast(
             result.message ||
-              `Updated ${result.report?.referenceCode || 'incident'} (${result.reportStatus})`
+              `Updated ${targetReport?.referenceCode || 'incident'} (${result.reportStatus})`
           );
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('resqtrack:report', {
+                detail: {
+                  type: 'CLOSURE_EVIDENCE_SUBMITTED',
+                  id: targetReport?.id,
+                  reportId: targetReport?.id,
+                  referenceCode: targetReport?.referenceCode,
+                  title: targetReport?.title,
+                  category: targetReport?.category,
+                  targetUnit: activeAgencyUnit,
+                  status: result.reportStatus
+                }
+              })
+            );
+          }
           setClosureTargetReport(null);
           void loadAllIncidentLogs();
         }}

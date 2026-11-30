@@ -11,9 +11,83 @@ namespace Backend.Features.Helpers.Infrastructure;
 public static class CaptureStorageHelper
 {
     private static readonly byte[] EncryptedFileMarker = [0x52, 0x51, 0x54, 0x43]; // "RQTC" header
+    private static readonly byte[] EncryptedTemplateMarker = [0x52, 0x51, 0x54, 0x45]; // "RQTE" header
     private const int NonceSize = 12;
     private const int TagSize = 16;
     private const int MaxUploadSizeBytes = 5 * 1024 * 1024; // 5.0 MB maximum
+
+    public static byte[] EncryptBiometricTemplateBytes(byte[] plainTemplateBytes)
+    {
+        if (plainTemplateBytes is null || plainTemplateBytes.Length == 0)
+            return [];
+
+        if (plainTemplateBytes.Length >= EncryptedTemplateMarker.Length + NonceSize + TagSize &&
+            plainTemplateBytes[0] == EncryptedTemplateMarker[0] &&
+            plainTemplateBytes[1] == EncryptedTemplateMarker[1] &&
+            plainTemplateBytes[2] == EncryptedTemplateMarker[2] &&
+            plainTemplateBytes[3] == EncryptedTemplateMarker[3])
+        {
+            return plainTemplateBytes;
+        }
+
+        byte[] key = GetMasterEncryptionKey();
+        byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
+        byte[] tag = new byte[TagSize];
+        byte[] ciphertext = new byte[plainTemplateBytes.Length];
+
+        using (var aesGcm = new AesGcm(key, TagSize))
+        {
+            aesGcm.Encrypt(nonce, plainTemplateBytes, ciphertext, tag);
+        }
+
+        byte[] buffer = new byte[EncryptedTemplateMarker.Length + NonceSize + TagSize + ciphertext.Length];
+        Buffer.BlockCopy(EncryptedTemplateMarker, 0, buffer, 0, EncryptedTemplateMarker.Length);
+        Buffer.BlockCopy(nonce, 0, buffer, EncryptedTemplateMarker.Length, NonceSize);
+        Buffer.BlockCopy(tag, 0, buffer, EncryptedTemplateMarker.Length + NonceSize, TagSize);
+        Buffer.BlockCopy(ciphertext, 0, buffer, EncryptedTemplateMarker.Length + NonceSize + TagSize, ciphertext.Length);
+        return buffer;
+    }
+
+    public static byte[] TryDecryptBiometricTemplateBytes(byte[]? storedBytes)
+    {
+        if (storedBytes is null || storedBytes.Length == 0)
+            return [];
+
+        bool isEncrypted = storedBytes.Length >= EncryptedTemplateMarker.Length + NonceSize + TagSize &&
+                           storedBytes[0] == EncryptedTemplateMarker[0] &&
+                           storedBytes[1] == EncryptedTemplateMarker[1] &&
+                           storedBytes[2] == EncryptedTemplateMarker[2] &&
+                           storedBytes[3] == EncryptedTemplateMarker[3];
+
+        if (!isEncrypted)
+            return storedBytes;
+
+        try
+        {
+            byte[] key = GetMasterEncryptionKey();
+            byte[] nonce = new byte[NonceSize];
+            byte[] tag = new byte[TagSize];
+            int offset = EncryptedTemplateMarker.Length + NonceSize + TagSize;
+            int cipherLen = storedBytes.Length - offset;
+            byte[] ciphertext = new byte[cipherLen];
+            byte[] plaintext = new byte[cipherLen];
+
+            Buffer.BlockCopy(storedBytes, EncryptedTemplateMarker.Length, nonce, 0, NonceSize);
+            Buffer.BlockCopy(storedBytes, EncryptedTemplateMarker.Length + NonceSize, tag, 0, TagSize);
+            Buffer.BlockCopy(storedBytes, offset, ciphertext, 0, cipherLen);
+
+            using (var aesGcm = new AesGcm(key, TagSize))
+            {
+                aesGcm.Decrypt(nonce, ciphertext, tag, plaintext);
+            }
+
+            return plaintext;
+        }
+        catch
+        {
+            return [];
+        }
+    }
 
     private static byte[] GetMasterEncryptionKey()
     {
@@ -127,6 +201,15 @@ public static class CaptureStorageHelper
         candidateRoots.Add(Path.Combine(AppContext.BaseDirectory, "server-data", "uploads"));
         candidateRoots.Add(Path.GetTempPath());
 
+        var workspaceBases = new List<string>();
+        AddAncestors(Directory.GetCurrentDirectory(), 5, workspaceBases);
+        AddAncestors(AppContext.BaseDirectory, 6, workspaceBases);
+
+        foreach (string baseDir in workspaceBases)
+        {
+            candidateRoots.Add(Path.Combine(baseDir, "server-data", "uploads"));
+        }
+
         foreach (string rawRoot in candidateRoots)
         {
             try
@@ -146,7 +229,55 @@ public static class CaptureStorageHelper
             }
         }
 
+        string uploadsSegment = $"{Path.DirectorySeparatorChar}server-data{Path.DirectorySeparatorChar}uploads{Path.DirectorySeparatorChar}";
+        if (fullTarget.Contains(uploadsSegment, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string baseDir in workspaceBases)
+            {
+                try
+                {
+                    string canonicalBase = Path.GetFullPath(baseDir)
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar;
+
+                    if (fullTarget.StartsWith(canonicalBase, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // Ignore invalid base directory
+                }
+            }
+        }
+
         return false;
+    }
+
+    private static void AddAncestors(string startPath, int maxDepth, List<string> target)
+    {
+        if (string.IsNullOrWhiteSpace(startPath))
+        {
+            return;
+        }
+
+        try
+        {
+            DirectoryInfo? dir = new(Path.GetFullPath(startPath));
+            for (int depth = 0; dir is not null && dir.Parent is not null && depth < maxDepth; depth++)
+            {
+                if (!target.Any(existing => string.Equals(existing, dir.FullName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    target.Add(dir.FullName);
+                }
+                dir = dir.Parent;
+            }
+        }
+        catch
+        {
+            // Ignore invalid starting path
+        }
     }
 
     public static async Task<(byte[] Bytes, string ContentType)> ReadCaptureFileAsync(string? filePath, CancellationToken ct = default)

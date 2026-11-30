@@ -22,7 +22,8 @@ public class ReportService(
     IIncidentSceneAiAnalysisStrategy? incidentVisionStrategy = null,
     IIncidentAutoApprovalStrategy? incidentAutoApprovalStrategy = null,
     AppDbContext? db = null,
-    IIncidentClosureAiStrategy? closureAiStrategy = null) : IReportService
+    IIncidentClosureAiStrategy? closureAiStrategy = null,
+    IAlertRepository? alertRepo = null) : IReportService
 {
     private readonly IIncidentSceneAiAnalysisStrategy _incidentVisionStrategy =
         incidentVisionStrategy ?? new DualStageIncidentSceneAiStrategy();
@@ -34,6 +35,15 @@ public class ReportService(
 
     public async Task<ReportResponse> CreateReportAsync(Guid reporterId, CreateReportRequest request, string reportsRootPath, CancellationToken ct = default, string? submittedIpAddress = null)
     {
+        string sanitizedTitle = Truncate(InputSanitizer.Sanitize(request.Title), 200);
+        if (string.IsNullOrWhiteSpace(sanitizedTitle))
+        {
+            throw new ArgumentException("Incident title cannot be empty.");
+        }
+
+        string sanitizedNote = Truncate(InputSanitizer.Sanitize(request.Note), 2000);
+        string sanitizedLocationLabel = Truncate(InputSanitizer.Sanitize(request.LocationLabel), 255);
+
         var reporter = await userRepo.GetByIdAsync(reporterId, ct);
 
         List<TaggedColleagueDto> taggedColleagues = [];
@@ -51,32 +61,48 @@ public class ReportService(
             taggedColleagues = resolved;
         }
 
-        string? imagePath = await CaptureStorageHelper.SavePngDataUrlAsync(request.ImageDataUrl, reportsRootPath, "REPORT", ct);
+        string? imagePath = null;
+        if (!string.IsNullOrWhiteSpace(request.ImageDataUrl))
+        {
+            imagePath = await CaptureStorageHelper.SavePngDataUrlAsync(request.ImageDataUrl, reportsRootPath, "REPORT", ct);
+            if (string.IsNullOrWhiteSpace(imagePath))
+            {
+                throw new ArgumentException("Uploaded image could not be stored (must be valid PNG/JPEG/WebP under 5 MB).");
+            }
+        }
 
         IncidentCategory safeCategory = Enum.IsDefined(request.Category) ? request.Category : IncidentCategory.VehicularAccident;
         IncidentSeverity safeSeverity = Enum.IsDefined(request.Severity) ? request.Severity : IncidentSeverity.Medium;
 
         IncidentImageAiAnalysisResponseDto? aiAnalysis = null;
-        bool hasPreAnalyzedFields =
+        bool hasCompletePreAnalyzedFields =
+            !string.IsNullOrWhiteSpace(request.RoboflowPrediction) &&
+            !string.IsNullOrWhiteSpace(request.ClaudeSituationSummary) &&
+            !string.IsNullOrWhiteSpace(request.PointerIconType);
+        bool hasAnyPreAnalyzedField =
             !string.IsNullOrWhiteSpace(request.RoboflowPrediction) ||
             !string.IsNullOrWhiteSpace(request.ClaudeSituationSummary) ||
             !string.IsNullOrWhiteSpace(request.PointerIconType);
 
         if (!string.IsNullOrWhiteSpace(request.ImageDataUrl) &&
-            (!hasPreAnalyzedFields || incidentAutoApprovalStrategy is not null))
+            (!hasCompletePreAnalyzedFields || incidentAutoApprovalStrategy is not null))
         {
             aiAnalysis = await _incidentVisionStrategy.AnalyzeAsync(
                 new AnalyzeIncidentImageRequest(
                     ImageDataUrl: request.ImageDataUrl,
-                    TitleHint: request.Title,
-                    NoteHint: request.Note,
+                    TitleHint: sanitizedTitle,
+                    NoteHint: sanitizedNote,
                     CategoryHint: safeCategory.ToString()),
                 ct);
         }
 
         bool preferServerAnalysis = incidentAutoApprovalStrategy is not null && aiAnalysis is not null;
 
-        string roboflowModelId = aiAnalysis?.RoboflowModelId ?? RoboflowServerlessAccidentDetectionStrategy.DefaultModelId;
+        string roboflowModelId = SanitizeOptionalField(
+            preferServerAnalysis
+                ? aiAnalysis!.RoboflowModelId
+                : (request.RoboflowModelId ?? aiAnalysis?.RoboflowModelId ?? RoboflowServerlessAccidentDetectionStrategy.DefaultModelId),
+            120) ?? RoboflowServerlessAccidentDetectionStrategy.DefaultModelId;
         string? roboflowPrediction = SanitizeOptionalField(
             preferServerAnalysis
                 ? aiAnalysis!.RoboflowPrediction
@@ -140,7 +166,7 @@ public class ReportService(
         bool aiAutoApproved = autoDecision?.AutoApproved ?? false;
         string aiVerificationStatus = autoDecision?.AiVerificationStatus ?? "AWAITING_MANUAL_REVIEW";
 
-        string? aiAnalysisJson = (aiAnalysis is not null || hasPreAnalyzedFields || autoDecision is not null)
+        string? aiAnalysisJson = (aiAnalysis is not null || hasAnyPreAnalyzedField || autoDecision is not null)
             ? SerializeAiAnalysisJson(
                 roboflowModelId,
                 roboflowPrediction,
@@ -156,8 +182,8 @@ public class ReportService(
                 aiAutoApproved)
             : null;
 
-        string refCode = $"RESQ-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..18].ToUpperInvariant();
-        string recommendedAgency = DetermineRecommendedAgency(safeCategory, safeSeverity, request.Title, request.Note);
+        string refCode = $"RESQ-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..22].ToUpperInvariant();
+        string recommendedAgency = Truncate(DetermineRecommendedAgency(safeCategory, safeSeverity, sanitizedTitle, sanitizedNote), 50);
 
         string? sanitizedIp = SanitizeOptionalField(submittedIpAddress, 64);
         string? sanitizedContact = SanitizeOptionalField(request.ReporterContactNumber, 40);
@@ -167,12 +193,12 @@ public class ReportService(
         {
             ReferenceCode = refCode,
             ReporterId = reporterId,
-            ReporterName = reporter?.FullName ?? "Anonymous Resident",
+            ReporterName = Truncate(reporter?.FullName ?? "Anonymous Resident", 150),
             ReporterRole = reporter?.Role ?? UserRole.Civilian,
             SubmittedIpAddress = sanitizedIp,
             ReporterContactNumber = sanitizedContact,
-            Title = InputSanitizer.Sanitize(request.Title),
-            Note = InputSanitizer.Sanitize(request.Note),
+            Title = sanitizedTitle,
+            Note = sanitizedNote,
             Category = safeCategory,
             Severity = safeSeverity,
             Status = aiAutoApproved ? ReportStatus.Verified : ReportStatus.Reported,
@@ -183,7 +209,7 @@ public class ReportService(
             IsBlurry = request.IsBlurry ?? false,
             RequiresManualVerification = !aiAutoApproved,
             RecommendedAgencyUnit = recommendedAgency,
-            LocationLabel = InputSanitizer.Sanitize(request.LocationLabel),
+            LocationLabel = sanitizedLocationLabel,
             ImageCapturePath = imagePath,
             CreatedAt = createdUtc,
             VerifiedAt = aiAutoApproved ? createdUtc : null,
@@ -201,21 +227,50 @@ public class ReportService(
             TaggedColleaguesJson = taggedColleagues.Count > 0 ? JsonSerializer.Serialize(taggedColleagues) : null
         };
 
-        await reportRepo.AddAsync(report, ct);
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? tx =
+            db is not null && db.Database.IsRelational()
+                ? await db.Database.BeginTransactionAsync(ct)
+                : null;
 
-        await AppendAuditLogAsync(
-            reporterId,
-            "REPORT_CREATED",
-            $"Report: {refCode}, Cat: {report.Category}, Sev: {report.Severity}, Loc: {report.Latitude:F4},{report.Longitude:F4}, Blurry: {report.IsBlurry}, RecAgency: {recommendedAgency}, IP: {sanitizedIp ?? "unknown"}",
-            ct);
-
-        if (aiAutoApproved)
+        try
         {
+            await reportRepo.AddAsync(report, ct);
+
             await AppendAuditLogAsync(
                 reporterId,
-                "REPORT_AI_AUTO_APPROVED",
-                $"Report: {refCode}, Status: Verified, Category: {claudeIncidentCategory}, Reason: {autoDecision!.Reason}",
+                "REPORT_CREATED",
+                $"Report: {refCode}, Cat: {report.Category}, Sev: {report.Severity}, Loc: {report.Latitude:F4},{report.Longitude:F4}, Blurry: {report.IsBlurry}, RecAgency: {recommendedAgency}, IP: {sanitizedIp ?? "unknown"}",
                 ct);
+
+            if (aiAutoApproved)
+            {
+                await AppendAuditLogAsync(
+                    reporterId,
+                    "REPORT_AI_AUTO_APPROVED",
+                    $"Report: {refCode}, Status: Verified, Category: {claudeIncidentCategory}, Reason: {autoDecision!.Reason}",
+                    ct);
+            }
+
+            if (tx is not null)
+            {
+                await tx.CommitAsync(ct);
+            }
+        }
+        catch
+        {
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(CancellationToken.None);
+            }
+            TryDeleteFileQuietly(imagePath);
+            throw;
+        }
+        finally
+        {
+            if (tx is not null)
+            {
+                await tx.DisposeAsync();
+            }
         }
 
         return MapToResponse(report);
@@ -334,6 +389,10 @@ public class ReportService(
             decision.AutoApproved);
 
         await reportRepo.UpdateAsync(report, ct);
+        if (decision.AutoApproved && alertRepo is not null)
+        {
+            await alertRepo.ResetReadStatesForReportAsync(report.Id, ct);
+        }
 
         await AppendAuditLogAsync(
             actorUserId,
@@ -553,7 +612,19 @@ public class ReportService(
                 : "Operational Responder");
 
         DateTime now = DateTime.UtcNow;
+        bool requestedInProgress = string.Equals(request.RequestedOutcome?.Trim(), "InProgress", StringComparison.OrdinalIgnoreCase);
+        bool allowFallbackInProgress = requestedInProgress &&
+            (!request.TriggerAiAutoApprove ||
+             closureAiStrategy is null ||
+             (!eval.RanOnline && !string.Equals(eval.Verdict, "Rejected", StringComparison.OrdinalIgnoreCase)));
+
         bool promotedToResolved = await ApplyClosureEvaluationToReportAsync(report, eval, actorUserId, request.Notes, taggedColleagues, now, ct);
+        if (!promotedToResolved && allowFallbackInProgress && report.Status != ReportStatus.InProgress)
+        {
+            report.Status = ReportStatus.InProgress;
+            report.ResolvedAt = null;
+            report.ClosureApprovalMode = "RESPONDER_WORKING_PROGRESS";
+        }
 
         string colleagueIdsJson = JsonSerializer.Serialize(taggedColleagues.Select(c => c.UserId).ToList());
         string colleagueNamesJson = JsonSerializer.Serialize(taggedColleagues.Select(c => c.FullName).ToList());
@@ -580,6 +651,10 @@ public class ReportService(
 
         await db.ReportEvidences.AddAsync(evidence, ct);
         await reportRepo.UpdateAsync(report, ct);
+        if ((promotedToResolved || report.Status == ReportStatus.InProgress) && alertRepo is not null)
+        {
+            await alertRepo.ResetReadStatesForReportAsync(report.Id, ct);
+        }
 
         await AppendAuditLogAsync(
             actorUserId,
@@ -589,8 +664,8 @@ public class ReportService(
 
         string message = promotedToResolved
             ? "Closure evidence verified by AI; incident resolved."
-            : string.Equals(eval.Verdict, "InProgress", StringComparison.OrdinalIgnoreCase)
-                ? "Progress evidence verified; incident marked InProgress."
+            : report.Status == ReportStatus.InProgress
+                ? "Progress evidence recorded; incident marked InProgress."
                 : "Closure evidence recorded; awaiting manual LDRRMO approval.";
 
         return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
@@ -636,10 +711,18 @@ public class ReportService(
 
         if (request.UseAi)
         {
-            if (latestEvidence is null ||
-                string.IsNullOrWhiteSpace(latestEvidence.FilePath) ||
-                !CaptureStorageHelper.IsPathWithinAllowedRoots(latestEvidence.FilePath) ||
-                !File.Exists(latestEvidence.FilePath))
+            string? imageFilePath = latestEvidence is not null &&
+                                    !string.IsNullOrWhiteSpace(latestEvidence.FilePath) &&
+                                    CaptureStorageHelper.IsPathWithinAllowedRoots(latestEvidence.FilePath) &&
+                                    File.Exists(latestEvidence.FilePath)
+                ? latestEvidence.FilePath
+                : (!string.IsNullOrWhiteSpace(report.ImageCapturePath) &&
+                   CaptureStorageHelper.IsPathWithinAllowedRoots(report.ImageCapturePath) &&
+                   File.Exists(report.ImageCapturePath)
+                    ? report.ImageCapturePath
+                    : null);
+
+            if (string.IsNullOrWhiteSpace(imageFilePath))
             {
                 return (false, false, false, "Photo evidence is required for AI closure verification.", null);
             }
@@ -647,7 +730,7 @@ public class ReportService(
             if (closureAiStrategy is null)
                 return (false, false, false, "AI closure verification strategy is unavailable.", null);
 
-            var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(latestEvidence.FilePath, ct);
+            var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(imageFilePath, ct);
             if (bytes.Length == 0)
                 return (false, false, false, "Photo evidence is required for AI closure verification.", null);
 
@@ -657,8 +740,8 @@ public class ReportService(
             IncidentClosureAiEvaluation eval = await closureAiStrategy.EvaluateClosureEvidenceAsync(
                 new IncidentClosureAiInput(
                     ImageDataUrl: dataUrl,
-                    Notes: request.AdminNote ?? latestEvidence.Caption,
-                    RequestedOutcome: "Done",
+                    Notes: request.AdminNote ?? latestEvidence?.Caption,
+                    RequestedOutcome: request.TargetStatus == ReportStatus.InProgress ? "InProgress" : "Done",
                     IncidentTitle: report.Title,
                     IncidentCategory: report.Category.ToString(),
                     ResponderUnit: unitLabel),
@@ -669,22 +752,46 @@ public class ReportService(
             string safeOutcome = (eval.Verdict ?? "ManualReviewRequired").Length > 40 ? eval.Verdict![..40] : (eval.Verdict ?? "ManualReviewRequired");
             string safeReasoning = (eval.Reasoning ?? string.Empty).Length > 1000 ? eval.Reasoning![..1000] : (eval.Reasoning ?? string.Empty);
 
-            latestEvidence.ClosureOutcome = safeOutcome;
-            latestEvidence.AiVerdict = safeOutcome;
-            latestEvidence.AiReasoning = safeReasoning;
-            if (promoted)
+            if (latestEvidence is not null)
             {
-                latestEvidence.ApprovedByUserId = actorUserId != Guid.Empty ? actorUserId : null;
-                latestEvidence.ApprovedAtUtc = now;
+                latestEvidence.ClosureOutcome = safeOutcome;
+                latestEvidence.AiVerdict = safeOutcome;
+                latestEvidence.AiReasoning = safeReasoning;
+                if (promoted)
+                {
+                    latestEvidence.ApprovedByUserId = actorUserId != Guid.Empty ? actorUserId : null;
+                    latestEvidence.ApprovedAtUtc = now;
+                }
             }
 
             await reportRepo.UpdateAsync(report, ct);
+            if ((promoted || report.Status == ReportStatus.InProgress) && alertRepo is not null)
+            {
+                await alertRepo.ResetReadStatesForReportAsync(report.Id, ct);
+            }
 
             await AppendAuditLogAsync(
                 actorUserId,
                 "REPORT_CLOSURE_AI_VERIFIED",
                 $"Report: {report.ReferenceCode}, Verdict: {eval.Verdict}, AutoApproved: {eval.AutoApproved}, Status: {report.Status}",
                 ct);
+
+            ReportEvidenceResponse aiEvidenceResponse = latestEvidence is not null
+                ? MapToEvidenceResponse(latestEvidence)
+                : new ReportEvidenceResponse(
+                    Guid.Empty,
+                    report.Id,
+                    $"/api/reports/{report.Id}/image",
+                    "image",
+                    report.ClosureSummary ?? string.Empty,
+                    !string.IsNullOrWhiteSpace(actorName) ? InputSanitizer.Sanitize(actorName) : "LDRRMO Command",
+                    now,
+                    safeOutcome,
+                    safeOutcome,
+                    safeReasoning,
+                    DeserializeTaggedColleagues(report.TaggedColleaguesJson),
+                    promoted && actorUserId != Guid.Empty ? actorUserId : null,
+                    promoted ? now : null);
 
             return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
                 Success: true,
@@ -700,23 +807,32 @@ public class ReportService(
                 AiReasoning: eval.Reasoning ?? string.Empty,
                 ModelUsed: eval.ModelUsed ?? "unknown",
                 Report: MapToResponse(report),
-                Evidence: MapToEvidenceResponse(latestEvidence)));
+                Evidence: aiEvidenceResponse));
         }
 
-        ReportStatus targetStatus = request.TargetStatus is ReportStatus.Closed or ReportStatus.Resolved
+        ReportStatus targetStatus = request.TargetStatus is ReportStatus.InProgress or ReportStatus.Closed or ReportStatus.Resolved
             ? request.TargetStatus
             : ReportStatus.Resolved;
 
         report.Status = targetStatus;
-        report.ResolvedAt ??= now;
-        if (targetStatus == ReportStatus.Closed)
-            report.ClosedAt ??= now;
         report.RequiresManualVerification = false;
-        report.ClosureApprovalMode = "ADMIN_MANUAL_APPROVED_CLOSURE";
+        if (targetStatus == ReportStatus.InProgress)
+        {
+            report.ResolvedAt = null;
+            report.ClosedAt = null;
+            report.ClosureApprovalMode = "ADMIN_MANUAL_WORKING_PROGRESS";
+        }
+        else
+        {
+            report.ResolvedAt ??= now;
+            if (targetStatus == ReportStatus.Closed)
+                report.ClosedAt ??= now;
+            report.ClosureApprovalMode = "ADMIN_MANUAL_APPROVED_CLOSURE";
+            await ReleaseAllocatedUnitAsync(report, ct);
+        }
+
         if (!string.IsNullOrWhiteSpace(request.AdminNote))
             report.ClosureSummary = SanitizeOptionalField(request.AdminNote, 1000) ?? report.ClosureSummary;
-
-        await ReleaseAllocatedUnitAsync(report, ct);
 
         if (latestEvidence is not null)
         {
@@ -728,6 +844,10 @@ public class ReportService(
         }
 
         await reportRepo.UpdateAsync(report, ct);
+        if (alertRepo is not null)
+        {
+            await alertRepo.ResetReadStatesForReportAsync(report.Id, ct);
+        }
 
         await AppendAuditLogAsync(
             actorUserId,
@@ -757,7 +877,7 @@ public class ReportService(
             Message: $"Incident manually approved as {targetStatus}.",
             Verdict: "ManualApproved",
             AutoApproved: false,
-            ApprovalMode: "ADMIN_MANUAL_APPROVED_CLOSURE",
+            ApprovalMode: report.ClosureApprovalMode,
             ReportStatus: report.Status,
             AiReasoning: report.ClosureSummary ?? "Manually approved by LDRRMO Administrator.",
             ModelUsed: "manual-admin-approval",
@@ -810,6 +930,22 @@ public class ReportService(
             return "PNP (Police Sector)";
 
         return "LDRRMO Command Triage";
+    }
+
+    private static string Truncate(string value, int maxLength) =>
+        value.Length > maxLength ? value[..maxLength] : value;
+
+    private static void TryDeleteFileQuietly(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+        try
+        {
+            if (File.Exists(filePath)) File.Delete(filePath);
+        }
+        catch
+        {
+            // Ignore cleanup failure when rolling back failed report creation
+        }
     }
 
     private static string? SanitizeOptionalField(string? value, int maxLength) =>

@@ -65,7 +65,8 @@ export const formatIncidentStatusBadge = (
   status?: string | null,
   allocatedUnitCode?: string | null,
   verifiedAt?: string | null,
-  resolvedAt?: string | null
+  resolvedAt?: string | null,
+  closedAt?: string | null
 ): IncidentStatusDisplay => {
   const raw = (status || 'Reported').trim().toUpperCase();
 
@@ -79,9 +80,9 @@ export const formatIncidentStatusBadge = (
     raw === 'RESOLVED' ||
     raw === 'CLOSED' ||
     raw === 'COMPLETED' ||
-    raw === 'RESPONDED' ||
     raw === 'DONE' ||
-    Boolean(resolvedAt)
+    Boolean(resolvedAt) ||
+    Boolean(closedAt)
   ) {
     return {
       label: 'Done',
@@ -106,6 +107,7 @@ export const formatIncidentStatusBadge = (
     raw === 'ONSCENE' ||
     raw === 'ON_SCENE' ||
     raw === 'DISPATCHED' ||
+    raw === 'RESPONDED' ||
     Boolean(allocatedUnitCode)
   ) {
     return {
@@ -125,8 +127,46 @@ export const formatIncidentStatusBadge = (
   };
 };
 
+export interface TriageEligibilitySubject {
+  status?: string | null;
+  verifiedAt?: string | null;
+  resolvedAt?: string | null;
+  closedAt?: string | null;
+  isVerified?: boolean | null;
+  isClosed?: boolean | null;
+  isRejected?: boolean | null;
+  allocatedUnitCode?: string | null;
+}
+
+export const canVerifyOrReject = (report: TriageEligibilitySubject): boolean => {
+  if (report.isVerified || report.isClosed || report.isRejected) {
+    return false;
+  }
+  if (report.verifiedAt || report.resolvedAt || report.closedAt) {
+    return false;
+  }
+  const raw = (report.status || 'Reported').trim().toUpperCase();
+  if (
+    raw === 'VERIFIED' ||
+    raw === 'REJECTED' ||
+    raw === 'DECLINED' ||
+    raw === 'RESOLVED' ||
+    raw === 'CLOSED' ||
+    raw === 'COMPLETED' ||
+    raw === 'DONE' ||
+    raw === 'INPROGRESS' ||
+    raw === 'IN_PROGRESS' ||
+    raw === 'WORKING_PROGRESS' ||
+    raw === 'WORKING PROGRESS'
+  ) {
+    return false;
+  }
+  return true;
+};
+
 export interface StandbyAutoDispatchRequest {
   incidentId?: number;
+  targetReportId?: string;
   incidentLat: number;
   incidentLng: number;
   incidentType?: string;
@@ -137,6 +177,7 @@ export interface StandbyAutoDispatchRequest {
 
 export interface StandbyCandidateScore {
   responderUnitId: number;
+  unitId?: string;
   unitCode: string;
   unitName: string;
   agencyType: string;
@@ -177,7 +218,60 @@ export interface StandbyAutoDispatchOutput {
   selectedUnit: RankedAvailableUnit | null;
 }
 
-const buildLocalHaversineRanking = (
+const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const matchesAgencyRequirement = (unitAgencyRaw: string, requiredAgencyRaw?: string): boolean => {
+  const agencyUpper = (requiredAgencyRaw || '').trim().toUpperCase();
+  const unitAgency = (unitAgencyRaw || '').trim().toUpperCase();
+  if (!agencyUpper || !unitAgency) {
+    return false;
+  }
+  if (agencyUpper.includes('JOINT DISPATCH')) {
+    return true;
+  }
+  if (agencyUpper.includes(unitAgency) || unitAgency.includes(agencyUpper)) {
+    return true;
+  }
+
+  const isFireReq = agencyUpper.includes('FIRE') || agencyUpper.includes('BFP');
+  const isFireUnit = unitAgency.includes('FIRE') || unitAgency.includes('BFP');
+  if (isFireReq && isFireUnit) {
+    return true;
+  }
+
+  const isMedReq =
+    agencyUpper.includes('MEDIC') ||
+    agencyUpper.includes('RHU') ||
+    agencyUpper.includes('EMS') ||
+    agencyUpper.includes('HEALTH');
+  const isMedUnit =
+    unitAgency.includes('MEDIC') ||
+    unitAgency.includes('RHU') ||
+    unitAgency.includes('EMS') ||
+    unitAgency.includes('HEALTH');
+  if (isMedReq && isMedUnit) {
+    return true;
+  }
+
+  const isPoliceReq =
+    agencyUpper.includes('POLICE') ||
+    agencyUpper.includes('PNP') ||
+    agencyUpper.includes('SECURITY') ||
+    agencyUpper.includes('CRIME');
+  const isPoliceUnit =
+    unitAgency.includes('POLICE') ||
+    unitAgency.includes('PNP') ||
+    unitAgency.includes('SECURITY');
+  if (isPoliceReq && isPoliceUnit) {
+    return true;
+  }
+
+  const isLdrrmoReq = agencyUpper.includes('LDRRMO') || agencyUpper.includes('COMMAND');
+  const isLdrrmoUnit = unitAgency.includes('LDRRMO') || unitAgency.includes('COMMAND');
+  return isLdrrmoReq && isLdrrmoUnit;
+};
+
+export const computeStandbyUnitRanking = (
   lat: number,
   lng: number,
   roster: DutyUnit[],
@@ -194,11 +288,10 @@ const buildLocalHaversineRanking = (
   );
   const pool = activePool.length > 0 ? activePool : roster;
 
-  const agencyUpper = (requiredAgencyType || '').toUpperCase();
   const ranked = pool.map((unit) => {
     const distanceKm = calculateHaversineDistanceKm(safeLat, safeLng, unit.baseLatitude, unit.baseLongitude);
     const etaMinutes = calculateDynamicEtaMinutes(distanceKm);
-    const agencyMatch = agencyUpper && (unit.agency || '').toUpperCase().includes(agencyUpper) ? 15 : 0;
+    const agencyMatch = matchesAgencyRequirement(unit.agency || '', requiredAgencyType) ? 15 : 0;
     const statusBoost = unit.status === 'OnDuty' || unit.status === 'Standby' ? 20 : 5;
     const compositeScore = Number((Math.max(0, 100 - distanceKm * 6) + agencyMatch + statusBoost).toFixed(2));
     return {
@@ -211,15 +304,15 @@ const buildLocalHaversineRanking = (
     };
   });
 
-  ranked.sort((a, b) => a.distanceKm - b.distanceKm);
+  ranked.sort((a, b) => b.compositeScore - a.compositeScore || a.distanceKm - b.distanceKm);
   return ranked;
 };
 
-export const getStandbyAutoDispatch = async (
+export const runStandbyAutoDispatch = async (
   req: StandbyAutoDispatchRequest,
   roster: DutyUnit[]
 ): Promise<StandbyAutoDispatchOutput> => {
-  const localRanked = buildLocalHaversineRanking(
+  const localRanked = computeStandbyUnitRanking(
     req.incidentLat,
     req.incidentLng,
     roster,
@@ -233,6 +326,7 @@ export const getStandbyAutoDispatch = async (
         method: 'POST',
         body: JSON.stringify({
           incidentId: req.incidentId ?? 0,
+          targetReportId: req.targetReportId || undefined,
           incidentLat: req.incidentLat,
           incidentLng: req.incidentLng,
           incidentType: req.incidentType,
@@ -244,44 +338,75 @@ export const getStandbyAutoDispatch = async (
     );
 
     if (apiRes && Array.isArray(apiRes.rankedCandidates) && apiRes.rankedCandidates.length > 0) {
-      const merged: RankedAvailableUnit[] = apiRes.rankedCandidates.map((cand) => {
-        const matchedRoster = roster.find(
-          (u) => u.unitCode.toLowerCase() === cand.unitCode.toLowerCase()
+      const merged = apiRes.rankedCandidates
+        .map((cand): RankedAvailableUnit | null => {
+          const candUnitId = (cand.unitId || '').trim().toLowerCase();
+          const candUnitCode = (cand.unitCode || '').trim().toLowerCase();
+          const matchedRoster = roster.find(
+            (u) =>
+              (candUnitId && (u.id || '').trim().toLowerCase() === candUnitId) ||
+              (candUnitCode && (u.unitCode || '').trim().toLowerCase() === candUnitCode)
+          );
+
+          const validUnitId =
+            matchedRoster?.id ||
+            (cand.unitId && GUID_REGEX.test(cand.unitId.trim()) ? cand.unitId.trim() : '');
+          if (!matchedRoster && !validUnitId) {
+            return null;
+          }
+
+          const resolvedUnit: DutyUnit = matchedRoster || {
+            id: validUnitId,
+            unitCode: cand.unitCode,
+            unitName: cand.unitName,
+            agency: cand.agencyType,
+            commanderName: 'Duty Commander',
+            status: 'OnDuty',
+            baseLatitude: req.incidentLat,
+            baseLongitude: req.incidentLng,
+            contactHotline: '',
+            activePersonnelCount: 4,
+            shiftSchedule: '24h Standard',
+            updatedAt: apiRes.evaluatedAtUtc || new Date().toISOString()
+          };
+          const dist = Number(cand.distanceKm.toFixed(2));
+          return {
+            unit: resolvedUnit,
+            distanceKm: dist,
+            etaMinutes: calculateDynamicEtaMinutes(dist),
+            compositeScore: cand.compositeScore,
+            neverChosenBefore: cand.neverChosenBefore,
+            selectionReason: cand.selectionReason
+          };
+        })
+        .filter((item): item is RankedAvailableUnit => item !== null);
+
+      if (merged.length > 0) {
+        merged.sort(
+          (a, b) =>
+            b.compositeScore - a.compositeScore ||
+            Number(b.neverChosenBefore) - Number(a.neverChosenBefore) ||
+            a.distanceKm - b.distanceKm
         );
-        const fallbackUnit: DutyUnit = matchedRoster || {
-          id: String(cand.responderUnitId),
-          unitCode: cand.unitCode,
-          unitName: cand.unitName,
-          agency: cand.agencyType,
-          commanderName: 'Duty Commander',
-          status: 'OnDuty',
-          baseLatitude: req.incidentLat,
-          baseLongitude: req.incidentLng,
-          contactHotline: '',
-          activePersonnelCount: 4,
-          shiftSchedule: '24h Standard',
-          updatedAt: apiRes.evaluatedAtUtc || new Date().toISOString()
-        };
-        const dist = Number(cand.distanceKm.toFixed(2));
+
+        const apiSelId = (apiRes.selectedUnit?.unitId || '').trim().toLowerCase();
+        const apiSelCode = (apiRes.selectedUnit?.unitCode || '').trim().toLowerCase();
+        const matchedSelected =
+          apiSelId || apiSelCode
+            ? merged.find(
+                (m) =>
+                  (apiSelId && m.unit.id.trim().toLowerCase() === apiSelId) ||
+                  (apiSelCode && m.unit.unitCode.trim().toLowerCase() === apiSelCode)
+              )
+            : undefined;
+
         return {
-          unit: fallbackUnit,
-          distanceKm: dist,
-          etaMinutes: calculateDynamicEtaMinutes(dist),
-          compositeScore: cand.compositeScore,
-          neverChosenBefore: cand.neverChosenBefore,
-          selectionReason: cand.selectionReason
+          providerUsed: apiRes.providerUsed || 'ClaudeAutoDispatchResponderStrategy',
+          tacticalAiReasoning: apiRes.tacticalAiReasoning || 'Ranked by AI composite dispatch score.',
+          rankedUnits: merged,
+          selectedUnit: matchedSelected || merged[0] || null
         };
-      });
-
-      // Ensure list is sorted by distance (km) ascending for Nearby Available Units display
-      merged.sort((a, b) => a.distanceKm - b.distanceKm);
-
-      return {
-        providerUsed: apiRes.providerUsed || 'ClaudeAutoDispatchResponderStrategy',
-        tacticalAiReasoning: apiRes.tacticalAiReasoning || 'Ranked by Haversine distance and readiness.',
-        rankedUnits: merged,
-        selectedUnit: merged[0] || null
-      };
+      }
     }
   } catch {
     // Graceful Haversine fallback when offline or wire server does not mount standby-ai
@@ -289,8 +414,10 @@ export const getStandbyAutoDispatch = async (
 
   return {
     providerUsed: 'HaversineProximityRanker',
-    tacticalAiReasoning: 'Ranked active units by great-circle Haversine distance (km) from incident.',
+    tacticalAiReasoning: 'Ranked active units by composite proximity, agency match, and readiness.',
     rankedUnits: localRanked,
     selectedUnit: localRanked[0] || null
   };
 };
+
+export const getStandbyAutoDispatch = runStandbyAutoDispatch;

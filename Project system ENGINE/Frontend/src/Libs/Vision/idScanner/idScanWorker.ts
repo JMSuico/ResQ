@@ -681,14 +681,22 @@ export const executeFullCardScan = (
     (nameParts.lastName && isPlausibleHumanName(nameParts.lastName) && !isPascalCaseLabel(nameParts.lastName)
       ? nameParts.lastName
       : undefined) ||
-    (fsmParsed.lastName && isPlausibleHumanName(fsmParsed.lastName) ? fsmParsed.lastName : undefined);
+    (fsmParsed.lastName && isPlausibleHumanName(fsmParsed.lastName) ? fsmParsed.lastName : undefined) ||
+    (isPlausibleHumanName(extractedMap['lastName'] || extractedMap['surname'] || '') &&
+    !isPascalCaseLabel(extractedMap['lastName'] || extractedMap['surname'] || '')
+      ? (extractedMap['lastName'] || extractedMap['surname'])
+      : undefined);
 
   const resolvedFirstName =
     pascalParsed.firstName ||
     (nameParts.firstName && isPlausibleHumanName(nameParts.firstName) && !isPascalCaseLabel(nameParts.firstName)
       ? nameParts.firstName
       : undefined) ||
-    (fsmParsed.firstName && isPlausibleHumanName(fsmParsed.firstName) ? fsmParsed.firstName : undefined);
+    (fsmParsed.firstName && isPlausibleHumanName(fsmParsed.firstName) ? fsmParsed.firstName : undefined) ||
+    (isPlausibleHumanName(extractedMap['firstName'] || extractedMap['givenNames'] || '') &&
+    !isPascalCaseLabel(extractedMap['firstName'] || extractedMap['givenNames'] || '')
+      ? (extractedMap['firstName'] || extractedMap['givenNames'])
+      : undefined);
 
   const resolvedMiddleName =
     pascalParsed.middleName ||
@@ -725,7 +733,12 @@ export const executeFullCardScan = (
     }
   }
 
-  const expirationDate = pascalParsed.expirationDate || extractedMap['expirationDate'] || extractedMap['expiry'] || '';
+  const expirationDate =
+    pascalParsed.expirationDate ||
+    extractedMap['expirationDate'] ||
+    extractedMap['expiryDate'] ||
+    extractedMap['expiry'] ||
+    '';
   const sex = pascalParsed.sex || fsmParsed.sex || extractedMap['sex'] || '';
   const rawAddress = pascalParsed.address || fsmParsed.address || extractedMap['address'] || '';
   const address = rawAddress ? normalizePhilippineAddress(rawAddress) : '';
@@ -873,7 +886,7 @@ export const executeFullCardScan = (
   let portraitImageData: ImageData | undefined;
   if (side === 'front') {
     const photoFieldSpec = spec.fields.find((f) => f.fieldKey === 'photo' || f.fieldKey === 'portrait');
-    const photoRoi = photoFieldSpec?.relativeRoi || { x: 0.04, y: 0.18, w: 0.24, h: 0.56 };
+    const photoRoi = photoFieldSpec?.relativeRoi || spec.photoRoi || { x: 0.04, y: 0.18, w: 0.24, h: 0.56 };
     portraitImageData = extractRgbaSubImageData(
       rectified.data,
       targetW,

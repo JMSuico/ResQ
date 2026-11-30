@@ -110,7 +110,8 @@ public record CreateReportRequest(
     string? ClaudeVisibleHazards = null,
     string? ClaudeUncertaintyNotes = null,
     string? PointerIconType = null,
-    List<Guid>? TaggedColleagueIds = null
+    List<Guid>? TaggedColleagueIds = null,
+    string? RoboflowModelId = null
 );
 
 public record SubmitClosureEvidenceRequest(
@@ -194,7 +195,8 @@ public record UpdateProfileRequest(
     bool? IsOrganDonor = null,
     string? SecondaryContactName = null,
     string? SecondaryContactPhone = null,
-    string? AvatarDataUrl = null
+    string? AvatarDataUrl = null,
+    bool? ClearAvatar = null
 );
 
 public record CreateReportEvidenceRequest(

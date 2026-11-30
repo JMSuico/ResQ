@@ -27,6 +27,7 @@ export interface IncidentImageAiAnalysisResponse {
   roboflowNeedsReview: boolean;
   roboflowAuthTransport: string;
   claudeModelUsed: string;
+  claudeRanOnline?: boolean;
   isGenuineIncident: boolean;
   autoApproveEligible?: boolean;
   aiVerificationStatus?: string | null;
@@ -341,18 +342,23 @@ export const autoApproveReportWithAi = (id: string): Promise<AiAutoApproveReport
 
 export const updateReportSeverity = async (
   reportId: string,
-  severity: string
+  severity: string,
+  status?: string
 ): Promise<{ message: string }> => {
   try {
     return await requestJson<{ message: string }>(`/api/reports/${reportId}/severity`, {
       method: 'PUT',
       body: JSON.stringify({ severity })
     });
-  } catch {
-    return await requestJson<{ message: string }>(`/api/reports/${reportId}/verify`, {
-      method: 'POST',
-      body: JSON.stringify({ severity })
-    });
+  } catch (err: unknown) {
+    const trimmedStatus = status?.trim();
+    if (trimmedStatus) {
+      return await requestJson<{ message: string }>(`/api/reports/${reportId}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({ status: trimmedStatus, severity })
+      });
+    }
+    throw err;
   }
 };
 

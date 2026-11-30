@@ -89,6 +89,11 @@ public interface IVerificationTokenCacheStrategy
             Guid? consumedByUserId,
             CancellationToken ct = default);
 
+    Task ReleaseConsumedPairAsync(
+        string? idTokenId,
+        string? facialTokenId,
+        CancellationToken ct = default) => Task.CompletedTask;
+
     string ComputeImagePairSha256(byte[]? frontBytes, byte[]? backBytes);
 }
 
@@ -127,7 +132,7 @@ public class HmacVerificationTokenCacheStrategy(
                 : _options.HmacSecret.Trim());
 
     private int GetEffectiveTtlMinutes() =>
-        _options.TtlMinutes == 0 ? 30 : _options.TtlMinutes;
+        _options.TtlMinutes <= 0 ? 30 : _options.TtlMinutes;
 
     public string ComputeImagePairSha256(byte[]? frontBytes, byte[]? backBytes)
     {
@@ -521,6 +526,57 @@ public class HmacVerificationTokenCacheStrategy(
         await SafeRemoveCacheAsync(CacheKey(facialResult.TokenId), ct);
 
         return (true, null, null, idResult, facialResult);
+    }
+
+    public async Task ReleaseConsumedPairAsync(
+        string? idTokenId,
+        string? facialTokenId,
+        CancellationToken ct = default)
+    {
+        List<string> tokenIds = [];
+        if (!string.IsNullOrWhiteSpace(idTokenId)) tokenIds.Add(idTokenId.Trim());
+        if (!string.IsNullOrWhiteSpace(facialTokenId)) tokenIds.Add(facialTokenId.Trim());
+        if (tokenIds.Count == 0) return;
+
+        lock (ConsumeSyncLock)
+        {
+            foreach (string tokenId in tokenIds)
+            {
+                if (StandbyCache.TryGetValue(tokenId, out CachedTokenState? state) && state.ConsumedAtUtc.HasValue)
+                {
+                    StandbyCache[tokenId] = state with { ConsumedAtUtc = null, ConsumedByUserId = null };
+                }
+            }
+        }
+
+        if (db == null) return;
+
+        if (db.Database.IsRelational())
+        {
+            await db.VerificationTokenRecords
+                .Where(t => tokenIds.Contains(t.TokenId) && t.ConsumedAtUtc != null)
+                .ExecuteUpdateAsync(
+                    setters => setters
+                        .SetProperty(t => t.ConsumedAtUtc, (DateTime?)null)
+                        .SetProperty(t => t.ConsumedByUserId, (Guid?)null),
+                    ct);
+        }
+        else
+        {
+            List<VerificationTokenRecord> records = await db.VerificationTokenRecords
+                .Where(t => tokenIds.Contains(t.TokenId) && t.ConsumedAtUtc != null)
+                .ToListAsync(ct);
+
+            if (records.Count > 0)
+            {
+                foreach (VerificationTokenRecord rec in records)
+                {
+                    rec.ConsumedAtUtc = null;
+                    rec.ConsumedByUserId = null;
+                }
+                await db.SaveChangesAsync(ct);
+            }
+        }
     }
 
     internal static double? TryReadScoreFromToken(string? token)
@@ -991,6 +1047,7 @@ public class TokenVerifiedAutoApprovalStrategy(
 
         if (!IsAutoApproveEligibleRole(role, unit))
         {
+            await _tokenCache.ReleaseConsumedPairAsync(idResult?.TokenId, facialResult?.TokenId, ct);
             return BuildPendingDecision(
                 hasSubmittedTokens: true,
                 reason: $"Role '{role}' with unit '{unit}' is not eligible for AI auto-approval and requires manual LDRRMO review.");
@@ -998,6 +1055,7 @@ public class TokenVerifiedAutoApprovalStrategy(
 
         if (!_options.AllowAutoApproveInManualMode)
         {
+            await _tokenCache.ReleaseConsumedPairAsync(idResult?.TokenId, facialResult?.TokenId, ct);
             return BuildPendingDecision(
                 hasSubmittedTokens: true,
                 reason: "Automatic approval is disabled in current verification configuration; queued for manual LDRRMO review.");
@@ -1007,6 +1065,7 @@ public class TokenVerifiedAutoApprovalStrategy(
         double threshold = _options.FaceToIdMatchThreshold > 0 ? _options.FaceToIdMatchThreshold : 0.72;
         if (faceScore.HasValue && faceScore.Value > 0.0 && faceScore.Value < threshold)
         {
+            await _tokenCache.ReleaseConsumedPairAsync(idResult?.TokenId, facialResult?.TokenId, ct);
             return new AutoApprovalDecision(
                 ShouldAutoApprove: false,
                 HasSubmittedTokens: true,

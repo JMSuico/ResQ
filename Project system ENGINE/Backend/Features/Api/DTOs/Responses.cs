@@ -294,7 +294,8 @@ public record AlertResponse(
     string? ImageUrl,
     string? TargetAudience = null,
     string? TargetUnit = null,
-    Guid? ReporterId = null
+    Guid? ReporterId = null,
+    string? MilestoneStatus = null
 );
 
 public record SettingResponse(

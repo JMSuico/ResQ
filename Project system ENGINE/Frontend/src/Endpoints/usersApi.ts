@@ -33,6 +33,7 @@ export interface UpdateOwnProfilePayload {
   displayName?: string;
   phoneNumber?: string;
   departmentOrBarangay?: string;
+  barangay?: string;
   rankOrTitle?: string;
   bloodType?: string;
   allergies?: string;
@@ -44,6 +45,7 @@ export interface UpdateOwnProfilePayload {
   secondaryContactName?: string;
   secondaryContactPhone?: string;
   avatarDataUrl?: string | null;
+  clearAvatar?: boolean;
 }
 
 export interface UpdateOwnProfileResponse {
@@ -64,6 +66,7 @@ export const updateOwnProfile = async (
       displayName: payload.displayName,
       phoneNumber: payload.phoneNumber,
       departmentOrBarangay: payload.departmentOrBarangay,
+      barangay: payload.barangay,
       rankOrTitle: payload.rankOrTitle,
       bloodType: payload.bloodType,
       allergies: payload.allergies,
@@ -74,7 +77,8 @@ export const updateOwnProfile = async (
       emergencyContactRelationship: payload.emergencyContactRelationship,
       secondaryContactName: payload.secondaryContactName,
       secondaryContactPhone: payload.secondaryContactPhone,
-      avatarDataUrl: payload.avatarDataUrl
+      avatarDataUrl: payload.avatarDataUrl,
+      clearAvatar: payload.clearAvatar
     })
   });
 

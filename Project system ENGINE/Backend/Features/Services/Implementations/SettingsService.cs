@@ -4,6 +4,7 @@
 
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Models;
+using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 
@@ -47,6 +48,23 @@ public class SettingsService(ISettingsRepository settingsRepo, IAuditLogReposito
             }
 
             await settingsRepo.UpdateAsync(setting, ct);
+
+            string prevHash = await auditRepo.GetLatestHashAsync(ct);
+            DateTime now = DateTime.UtcNow;
+            string action = "SETTINGS_UPDATED";
+            string payload = $"Key: {setting.Key}, Value: {setting.Value}, AdminId: {adminId}";
+            string newHash = AuditHelper.ComputeChainedHash(prevHash, now, adminId, action, payload);
+            await auditRepo.AddAsync(new AuditLog
+            {
+                ActorUserId = adminId == Guid.Empty ? null : adminId,
+                Action = action,
+                TargetEntity = nameof(Settings),
+                Payload = payload,
+                PreviousHash = prevHash,
+                CurrentHash = newHash,
+                Timestamp = now
+            }, ct);
+
             return true;
         }, ct);
 }

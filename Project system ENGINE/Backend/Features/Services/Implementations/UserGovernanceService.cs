@@ -60,7 +60,7 @@ public class UserGovernanceService(
             MiddleName = InputSanitizer.Sanitize(request.MiddleName),
             Surname = InputSanitizer.Sanitize(request.Surname),
             Suffix = InputSanitizer.Sanitize(request.Suffix),
-            DateOfBirth = request.DateOfBirth,
+            DateOfBirth = NormalizeUtcDateTime(request.DateOfBirth),
             Sex = InputSanitizer.Sanitize(request.Sex),
             BloodType = InputSanitizer.Sanitize(request.BloodType),
             Province = province,
@@ -154,18 +154,18 @@ public class UserGovernanceService(
         var computedName = string.Join(" ", new[] { user.FirstName, user.MiddleName, user.Surname, user.Suffix }.Where(s => !string.IsNullOrWhiteSpace(s)));
         user.FullName = string.IsNullOrWhiteSpace(computedName) ? $"{user.FirstName} {user.Surname}".Trim() : computedName;
 
-        user.DateOfBirth = request.DateOfBirth;
-        user.Sex = InputSanitizer.Sanitize(request.Sex);
-        user.BloodType = InputSanitizer.Sanitize(request.BloodType);
-        user.PhoneNumber = InputSanitizer.Sanitize(request.PhoneNumber ?? string.Empty);
+        if (request.DateOfBirth.HasValue) user.DateOfBirth = NormalizeUtcDateTime(request.DateOfBirth);
+        if (request.Sex != null) user.Sex = InputSanitizer.Sanitize(request.Sex);
+        if (request.BloodType != null) user.BloodType = InputSanitizer.Sanitize(request.BloodType);
+        user.PhoneNumber = InputSanitizer.Sanitize(request.PhoneNumber ?? user.PhoneNumber);
         if (!string.IsNullOrWhiteSpace(request.Province)) user.Province = InputSanitizer.Sanitize(request.Province);
         if (!string.IsNullOrWhiteSpace(request.CityOrMunicipality)) user.CityOrMunicipality = InputSanitizer.Sanitize(request.CityOrMunicipality);
         if (request.Barangay != null) user.Barangay = InputSanitizer.Sanitize(request.Barangay);
         if (request.StreetOrPurok != null) user.StreetOrPurok = InputSanitizer.Sanitize(request.StreetOrPurok);
 
-        user.EmergencyContactName = InputSanitizer.Sanitize(request.EmergencyContactName);
-        user.EmergencyContactPhone = InputSanitizer.Sanitize(request.EmergencyContactPhone);
-        user.EmergencyContactRelationship = InputSanitizer.Sanitize(request.EmergencyContactRelationship);
+        if (request.EmergencyContactName != null) user.EmergencyContactName = InputSanitizer.Sanitize(request.EmergencyContactName);
+        if (request.EmergencyContactPhone != null) user.EmergencyContactPhone = InputSanitizer.Sanitize(request.EmergencyContactPhone);
+        if (request.EmergencyContactRelationship != null) user.EmergencyContactRelationship = InputSanitizer.Sanitize(request.EmergencyContactRelationship);
 
         user.Role = request.Role;
         user.Unit = request.Unit;
@@ -176,29 +176,29 @@ public class UserGovernanceService(
         if (request.RankOrTitle != null) user.RankOrTitle = InputSanitizer.Sanitize(request.RankOrTitle);
         if (request.EmployeeOrResidentId != null) user.EmployeeOrResidentId = InputSanitizer.Sanitize(request.EmployeeOrResidentId);
 
-        // Role-specific
-        user.GovernmentIdType = InputSanitizer.Sanitize(request.GovernmentIdType);
-        user.GovernmentIdNumber = InputSanitizer.Sanitize(request.GovernmentIdNumber);
-        user.ResidencyCategory = InputSanitizer.Sanitize(request.ResidencyCategory);
-        user.VulnerabilityFlags = InputSanitizer.Sanitize(request.VulnerabilityFlags);
-        user.MedicalLicenseNumber = InputSanitizer.Sanitize(request.MedicalLicenseNumber);
-        user.MedicalCadre = InputSanitizer.Sanitize(request.MedicalCadre);
-        user.StationHealthCenter = InputSanitizer.Sanitize(request.StationHealthCenter);
-        user.MedicalCertifications = InputSanitizer.Sanitize(request.MedicalCertifications);
-        user.AmbulanceCallSign = InputSanitizer.Sanitize(request.AmbulanceCallSign);
-        user.FirefighterRank = InputSanitizer.Sanitize(request.FirefighterRank);
-        user.BfpBadgeNumber = InputSanitizer.Sanitize(request.BfpBadgeNumber);
-        user.FireStation = InputSanitizer.Sanitize(request.FireStation);
-        user.FireSpecialization = InputSanitizer.Sanitize(request.FireSpecialization);
-        user.ApparatusCallSign = InputSanitizer.Sanitize(request.ApparatusCallSign);
-        user.PoliceRank = InputSanitizer.Sanitize(request.PoliceRank);
-        user.PnpBadgeNumber = InputSanitizer.Sanitize(request.PnpBadgeNumber);
-        user.PrecinctOrStation = InputSanitizer.Sanitize(request.PrecinctOrStation);
-        user.PoliceAssignment = InputSanitizer.Sanitize(request.PoliceAssignment);
-        user.SidearmSerial = InputSanitizer.Sanitize(request.SidearmSerial);
-        user.PlantillaNumber = InputSanitizer.Sanitize(request.PlantillaNumber);
-        user.ExecutiveDesignation = InputSanitizer.Sanitize(request.ExecutiveDesignation);
-        user.ClearanceLevel = InputSanitizer.Sanitize(request.ClearanceLevel);
+        // Role-specific (preserve existing values when omitted / null)
+        if (request.GovernmentIdType != null) user.GovernmentIdType = InputSanitizer.Sanitize(request.GovernmentIdType);
+        if (request.GovernmentIdNumber != null) user.GovernmentIdNumber = InputSanitizer.Sanitize(request.GovernmentIdNumber);
+        if (request.ResidencyCategory != null) user.ResidencyCategory = InputSanitizer.Sanitize(request.ResidencyCategory);
+        if (request.VulnerabilityFlags != null) user.VulnerabilityFlags = InputSanitizer.Sanitize(request.VulnerabilityFlags);
+        if (request.MedicalLicenseNumber != null) user.MedicalLicenseNumber = InputSanitizer.Sanitize(request.MedicalLicenseNumber);
+        if (request.MedicalCadre != null) user.MedicalCadre = InputSanitizer.Sanitize(request.MedicalCadre);
+        if (request.StationHealthCenter != null) user.StationHealthCenter = InputSanitizer.Sanitize(request.StationHealthCenter);
+        if (request.MedicalCertifications != null) user.MedicalCertifications = InputSanitizer.Sanitize(request.MedicalCertifications);
+        if (request.AmbulanceCallSign != null) user.AmbulanceCallSign = InputSanitizer.Sanitize(request.AmbulanceCallSign);
+        if (request.FirefighterRank != null) user.FirefighterRank = InputSanitizer.Sanitize(request.FirefighterRank);
+        if (request.BfpBadgeNumber != null) user.BfpBadgeNumber = InputSanitizer.Sanitize(request.BfpBadgeNumber);
+        if (request.FireStation != null) user.FireStation = InputSanitizer.Sanitize(request.FireStation);
+        if (request.FireSpecialization != null) user.FireSpecialization = InputSanitizer.Sanitize(request.FireSpecialization);
+        if (request.ApparatusCallSign != null) user.ApparatusCallSign = InputSanitizer.Sanitize(request.ApparatusCallSign);
+        if (request.PoliceRank != null) user.PoliceRank = InputSanitizer.Sanitize(request.PoliceRank);
+        if (request.PnpBadgeNumber != null) user.PnpBadgeNumber = InputSanitizer.Sanitize(request.PnpBadgeNumber);
+        if (request.PrecinctOrStation != null) user.PrecinctOrStation = InputSanitizer.Sanitize(request.PrecinctOrStation);
+        if (request.PoliceAssignment != null) user.PoliceAssignment = InputSanitizer.Sanitize(request.PoliceAssignment);
+        if (request.SidearmSerial != null) user.SidearmSerial = InputSanitizer.Sanitize(request.SidearmSerial);
+        if (request.PlantillaNumber != null) user.PlantillaNumber = InputSanitizer.Sanitize(request.PlantillaNumber);
+        if (request.ExecutiveDesignation != null) user.ExecutiveDesignation = InputSanitizer.Sanitize(request.ExecutiveDesignation);
+        if (request.ClearanceLevel != null) user.ClearanceLevel = InputSanitizer.Sanitize(request.ClearanceLevel);
         if (!string.IsNullOrWhiteSpace(request.DisplayName))
             user.DisplayName = InputSanitizer.Sanitize(request.DisplayName);
         if (!string.IsNullOrWhiteSpace(request.IdentityVerificationStatus))
@@ -207,7 +207,7 @@ public class UserGovernanceService(
             user.FacialVerificationStatus = InputSanitizer.Sanitize(request.FacialVerificationStatus);
         if (request.Status == AccountStatus.Verified)
             user.FaceVerified = true;
-        else if (request.Status == AccountStatus.Suspended)
+        else if (request.Status is AccountStatus.Suspended or AccountStatus.Pending)
             user.FaceVerified = false;
 
         user.UpdatedAt = DateTime.UtcNow;
@@ -267,7 +267,7 @@ public class UserGovernanceService(
 
         if (request.Sex != null) user.Sex = request.Sex;
         if (request.BloodType != null) user.BloodType = request.BloodType;
-        if (request.DateOfBirth.HasValue) user.DateOfBirth = request.DateOfBirth.Value;
+        if (request.DateOfBirth.HasValue) user.DateOfBirth = NormalizeUtcDateTime(request.DateOfBirth);
         if (request.DepartmentOrBarangay != null) user.DepartmentOrBarangay = InputSanitizer.Sanitize(request.DepartmentOrBarangay);
         if (request.RankOrTitle != null) user.RankOrTitle = InputSanitizer.Sanitize(request.RankOrTitle);
         if (request.EmployeeOrResidentId != null) user.EmployeeOrResidentId = InputSanitizer.Sanitize(request.EmployeeOrResidentId);
@@ -281,7 +281,12 @@ public class UserGovernanceService(
         if (request.SecondaryContactName != null) user.SecondaryContactName = InputSanitizer.Sanitize(request.SecondaryContactName);
         if (request.SecondaryContactPhone != null) user.SecondaryContactPhone = InputSanitizer.Sanitize(request.SecondaryContactPhone);
 
-        if (!string.IsNullOrWhiteSpace(request.AvatarDataUrl))
+        if (request.ClearAvatar == true || string.Equals(request.AvatarDataUrl, string.Empty, StringComparison.Ordinal))
+        {
+            user.AvatarCapturePath = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(request.AvatarDataUrl) &&
+                 !request.AvatarDataUrl.Trim().StartsWith("/api/", StringComparison.OrdinalIgnoreCase))
         {
             string effectiveCapturesRoot = string.IsNullOrWhiteSpace(capturesRootPath)
                 ? Path.Combine(Directory.GetCurrentDirectory(), "server-data", "uploads", "captures")
@@ -429,6 +434,16 @@ public class UserGovernanceService(
 
     public async Task<string?> GetUserAvatarCapturePathAsync(Guid userId, CancellationToken ct = default) =>
         (await userRepo.GetByIdWithDeletedAsync(userId, ct))?.AvatarCapturePath;
+
+    private static DateTime? NormalizeUtcDateTime(DateTime? value) =>
+        value.HasValue
+            ? (value.Value.Kind switch
+            {
+                DateTimeKind.Utc => value.Value,
+                DateTimeKind.Local => value.Value.ToUniversalTime(),
+                _ => DateTime.SpecifyKind(value.Value, DateTimeKind.Utc)
+            })
+            : null;
 
     public static bool IsCliCreatedSuperAdmin(User u) =>
         u.Role == UserRole.LDRRMO_Admin &&

@@ -16,12 +16,15 @@ export type GovernmentIdCategory =
   | 'philhealth'
   | 'owwa'
   | 'comelec'
+  | 'voters'
   | 'senior_citizen'
+  | 'senior'
   | 'pwd'
   | 'solo_parent'
   | 'barangay'
   | 'fire'
   | 'police'
+  | 'rhu'
   | 'unknown';
 
 export interface RelativeRoi {
@@ -1170,6 +1173,14 @@ const barangaySpec = buildStandardLguOrNationalSpec(
   'Barangay ID Control Number'
 );
 
+const rhuSpec = buildStandardLguOrNationalSpec(
+  'rhu',
+  'RHU / DOH Medical Personnel Identification Card',
+  ['RURAL HEALTH UNIT', 'DEPARTMENT OF HEALTH', 'RHU', 'DOH', 'MUNICIPAL HEALTH OFFICE', 'PRC'],
+  /^(?:RHU|DOH|PRC)-[A-Z0-9-]{4,20}$|^[A-Z0-9-]{6,20}$/i,
+  'RHU / DOH Medical ID Number'
+);
+
 const unknownSpec = buildStandardLguOrNationalSpec(
   'unknown',
   'Unclassified / Manual Selection Required Document',
@@ -1193,12 +1204,15 @@ const ID_SPECS_MAP: Readonly<Record<GovernmentIdCategory, GovernmentIdSpec>> = {
   philhealth: philhealthSpec,
   owwa: owwaSpec,
   comelec: comelecSpec,
+  voters: comelecSpec,
   senior_citizen: seniorCitizenSpec,
+  senior: seniorCitizenSpec,
   pwd: pwdSpec,
   solo_parent: soloParentSpec,
   barangay: barangaySpec,
   fire: fireSpec,
   police: policeSpec,
+  rhu: rhuSpec,
   unknown: unknownSpec,
 };
 

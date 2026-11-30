@@ -43,6 +43,7 @@ def main() -> int:
         return 5
 
     try:
+        import inspect
         from inference_sdk import InferenceHTTPClient, InferenceConfiguration
     except ImportError as exc:
         print(json.dumps({"error": f"INFERENCE_SDK_NOT_INSTALLED: {exc}"}))
@@ -54,11 +55,14 @@ def main() -> int:
         client = InferenceHTTPClient(
             api_url=args.api_url,
             api_key=api_key,
-        ).configure(
-            InferenceConfiguration(
-                api_key_transport="header"  # header-based auth (inference v1.5.0+)
-            )
         )
+        cfg_params = inspect.signature(InferenceConfiguration).parameters
+        if "api_key_transport" in cfg_params:
+            client = client.configure(
+                InferenceConfiguration(
+                    api_key_transport="header"  # header-based auth (inference v1.5.0+)
+                )
+            )
 
         if has_workflow:
             workflow_params = {"classes": args.classes} if str(args.classes or "").strip() else {}

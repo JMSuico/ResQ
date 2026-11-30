@@ -20,7 +20,7 @@ import {
 } from './ocrFieldUtils';
 
 export const PRIMARY_CLAUDE_OCR_MODEL = 'claude-sonnet-4-6';
-export const FALLBACK_CLAUDE_OCR_MODEL = 'claude-sonnet-5-5';
+export const FALLBACK_CLAUDE_OCR_MODEL = 'claude-haiku-4-5-20251001';
 
 const ROBOFLOW_CLASS_ALIAS_MAP: Readonly<Record<string, string>> = {
   driver: 'drivers',
@@ -223,26 +223,20 @@ const resolveClaudeOcrErrorCode = (
 const shouldFailoverClaudeModel = (httpStatus: number, rawErrorCode?: unknown): boolean => {
   if (typeof rawErrorCode === 'string') {
     const upper = rawErrorCode.trim().toUpperCase();
-    if (SEMANTIC_REJECTION_ERROR_CODES.has(upper)) {
+    if (SEMANTIC_REJECTION_ERROR_CODES.has(upper) || upper === 'PROVIDER_UNAVAILABLE') {
       return false;
     }
-    if (upper === 'MODEL_NOT_FOUND' || upper === 'PROVIDER_UNAVAILABLE') {
+    if (upper === 'MODEL_NOT_FOUND') {
       return true;
     }
   }
-  return FAILOVER_HTTP_STATUSES.has(httpStatus);
+  return httpStatus === 404;
 };
 
 const resolveOcrEndpoint = (path: string): string => {
   let base = '';
   if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) {
     base = (import.meta.env.VITE_API_BASE_URL as string).replace(/\/$/, '');
-  }
-  if (!base && typeof window !== 'undefined') {
-    const port = window.location.port;
-    if (['1996', '1997', '1998', '5173', '5174', '5175'].includes(port)) {
-      base = `${window.location.protocol}//${window.location.hostname}:1999`;
-    }
   }
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 };

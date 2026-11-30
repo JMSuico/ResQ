@@ -3,7 +3,7 @@
 // Supports "ADD NEW PCR VITAL" to record multiple injured persons/civilians within the same incident.
 // Universal lambda expressions (=>). Strictly typed with zero 'any' and 100% pure Lucide icons.
 
-import React, { FC, useState } from 'react';
+import React, { FC, useEffect, useState } from 'react';
 import {
   HeartPulse,
   Activity,
@@ -89,6 +89,15 @@ export const PatientCareRecordModal: FC<PatientCareRecordModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [addedBannerMessage, setAddedBannerMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setCasualties([createBlankCasualty(1)]);
+      setActiveCasualtyIndex(0);
+      setErrorMessage(null);
+      setAddedBannerMessage(null);
+    }
+  }, [isOpen, reportId]);
 
   const currentCasualty: PcrCasualtyItem =
     casualties[activeCasualtyIndex] || casualties[0] || createBlankCasualty(1);

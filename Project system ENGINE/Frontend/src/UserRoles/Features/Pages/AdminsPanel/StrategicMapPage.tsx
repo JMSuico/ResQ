@@ -28,7 +28,7 @@ import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { getAnalyticsSummary, AnalyticsSummaryDto } from '@/Endpoints/analyticsApi';
 import { requestJson } from '@/Endpoints/apiClient';
-import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
+import { SatelliteCommandMap, MapMarker, IncidentPinData } from '@/Shared/SatelliteCommandMap';
 import { Dropdown } from '@/Shared';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
@@ -95,6 +95,90 @@ export const findNearestResponderUnit = (
   };
 };
 
+type SelectedMapTarget =
+  | { kind: 'incident'; report: ReportItem }
+  | { kind: 'fixture'; fixture: IncidentFixture };
+
+const mapCategoryToDefaultAgency = (category?: string | null): string => {
+  const normalized = (category || '').replace(/[\s_-]+/g, '').toUpperCase();
+  if (normalized === 'MEDICALEMERGENCY') return 'RHU';
+  if (normalized === 'STRUCTURALFIRE') return 'FIRE';
+  if (normalized === 'CRIMEORSECURITY' || normalized === 'VEHICULARACCIDENT') return 'PNP';
+  return '';
+};
+
+const matchesReportAgencyFilter = (
+  report: ReportItem,
+  filterAgency: string,
+  roster: DutyUnit[]
+): boolean => {
+  if (filterAgency === 'ALL') return true;
+  const filterUpper = filterAgency.trim().toUpperCase();
+
+  if (report.allocatedUnitCode) {
+    const allocatedUpper = report.allocatedUnitCode.trim().toUpperCase();
+    const allocatedUnit = roster.find(
+      (u) => (u.unitCode || '').trim().toUpperCase() === allocatedUpper
+    );
+    const unitAgencyUpper = (allocatedUnit?.agency || '').trim().toUpperCase();
+    if (filterUpper === 'FIRE') {
+      return (
+        unitAgencyUpper === 'FIRE' ||
+        unitAgencyUpper === 'BFP' ||
+        allocatedUpper.includes('FIRE') ||
+        allocatedUpper.includes('BFP')
+      );
+    }
+    return unitAgencyUpper === filterUpper || allocatedUpper.includes(filterUpper);
+  }
+
+  const mappedDefault = mapCategoryToDefaultAgency(report.category);
+  const recommendedUpper = (report.recommendedAgencyUnit || '').trim().toUpperCase();
+  const categoryNormalized = (report.category || '').replace(/[\s_-]+/g, '').toUpperCase();
+
+  if (filterUpper === 'FIRE') {
+    return (
+      mappedDefault === 'FIRE' ||
+      recommendedUpper.includes('FIRE') ||
+      recommendedUpper.includes('BFP')
+    );
+  }
+  if (filterUpper === 'RHU') {
+    return (
+      mappedDefault === 'RHU' ||
+      recommendedUpper.includes('RHU') ||
+      recommendedUpper.includes('MEDIC')
+    );
+  }
+  if (filterUpper === 'PNP') {
+    return (
+      mappedDefault === 'PNP' ||
+      recommendedUpper.includes('PNP') ||
+      recommendedUpper.includes('POLICE')
+    );
+  }
+  if (filterUpper === 'SECURITY') {
+    return (
+      recommendedUpper.includes('SECURITY') ||
+      categoryNormalized === 'CRIMEORSECURITY'
+    );
+  }
+  if (filterUpper === 'LDRRMO') {
+    return recommendedUpper.includes('LDRRMO') || recommendedUpper.includes('JOINT DISPATCH');
+  }
+  return recommendedUpper.includes(filterUpper);
+};
+
+const matchesRosterAgencyFilter = (unitAgency: string | undefined, filterAgency: string): boolean => {
+  if (filterAgency === 'ALL') return true;
+  const filterUpper = filterAgency.trim().toUpperCase();
+  const unitUpper = (unitAgency || '').trim().toUpperCase();
+  if (filterUpper === 'FIRE') {
+    return unitUpper === 'FIRE' || unitUpper === 'BFP';
+  }
+  return unitUpper === filterUpper;
+};
+
 export const StrategicMapPage: FC = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState<ReportItem[]>([]);
@@ -102,7 +186,9 @@ export const StrategicMapPage: FC = () => {
   const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummaryDto | null>(null);
   const [filterAgency, setFilterAgency] = useState<string>('ALL');
-  const [selectedIncident, setSelectedIncident] = useState<ReportItem | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<SelectedMapTarget | null>(null);
+  const selectedIncident = selectedTarget?.kind === 'incident' ? selectedTarget.report : null;
+  const selectedFixture = selectedTarget?.kind === 'fixture' ? selectedTarget.fixture : null;
   const [activeCenter, setActiveCenter] = useState<{ lat: number; lng: number }>({
     lat: KATIPUNAN_BASE_COORDS.latitude,
     lng: KATIPUNAN_BASE_COORDS.longitude
@@ -148,11 +234,7 @@ export const StrategicMapPage: FC = () => {
       locationLabel: resolveStreetAddressSync(Number(fix.latitude), Number(fix.longitude))
     })),
     ...reports
-      .filter((r) => {
-        if (filterAgency === 'ALL') return true;
-        const assigned = (r.allocatedUnitCode || r.recommendedAgencyUnit || r.category || '').toUpperCase();
-        return assigned.includes(filterAgency);
-      })
+      .filter((r) => matchesReportAgencyFilter(r, filterAgency, roster))
       .map((rep) => ({
         id: rep.id,
         lat: Number(rep.currentLatitude ?? rep.latitude),
@@ -183,8 +265,7 @@ export const StrategicMapPage: FC = () => {
         const lat = Number(u.baseLatitude);
         const lng = Number(u.baseLongitude);
         if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return false;
-        if (filterAgency === 'ALL') return true;
-        return (u.agency || '').toUpperCase() === filterAgency;
+        return matchesRosterAgencyFilter(u.agency, filterAgency);
       })
       .map((u) => ({
         id: `unit-${u.id}`,
@@ -245,21 +326,80 @@ export const StrategicMapPage: FC = () => {
     ? `${((resolvedCount / reports.length) * 100).toFixed(1)}%`
     : '0.0%';
 
-  const handleSelectIncident = (r: ReportItem) => {
-    setSelectedIncident(r);
+  const mappedResponders = useMemo(
+    () =>
+      roster.map((u) => ({
+        ...u,
+        name: u.unitName || u.unitCode,
+        lat: Number(u.baseLatitude),
+        lng: Number(u.baseLongitude)
+      })),
+    [roster]
+  );
+
+  const handleSelectIncident = useCallback((r: ReportItem) => {
+    setSelectedTarget({ kind: 'incident', report: r });
     if (typeof r.latitude === 'number' && typeof r.longitude === 'number') {
       setActiveCenter({ lat: r.currentLatitude ?? r.latitude, lng: r.currentLongitude ?? r.longitude });
     }
-  };
+  }, []);
+
+  const handleCloseCallout = useCallback(() => {
+    setSelectedTarget(null);
+  }, []);
+
+  const handleMapSelectIncident = useCallback(
+    (inc: IncidentPinData) => {
+      if (inc.isFixture || inc.type === 'fixture') {
+        const matchedFixture = fixtures.find((f) => f.id === inc.id);
+        if (matchedFixture) {
+          setSelectedTarget({ kind: 'fixture', fixture: matchedFixture });
+          setActiveCenter({ lat: Number(matchedFixture.latitude), lng: Number(matchedFixture.longitude) });
+          return;
+        }
+        setSelectedTarget({
+          kind: 'fixture',
+          fixture: {
+            id: inc.id,
+            fixtureCode: inc.id,
+            title: inc.title || inc.place || 'Tactical Fixture',
+            category: inc.category || 'Fixture',
+            severity: inc.severity || 'Low',
+            latitude: inc.lat,
+            longitude: inc.lng,
+            assignedUnitType: inc.recommendedAgency || 'LDRRMO',
+            isActive: true,
+            description: inc.description || ''
+          }
+        });
+        setActiveCenter({ lat: inc.lat, lng: inc.lng });
+        return;
+      }
+
+      const matched = reports.find((r) => r.id === inc.id);
+      if (matched) {
+        handleSelectIncident(matched);
+      } else if (typeof inc.lat === 'number' && typeof inc.lng === 'number') {
+        setActiveCenter({ lat: inc.lat, lng: inc.lng });
+      }
+    },
+    [fixtures, reports, handleSelectIncident]
+  );
+
+  const handleExpandMap = useCallback(() => {
+    navigate('/admin/dashboard');
+  }, [navigate]);
 
   const rankedUnitsForSelectedIncident = useMemo(() => {
     if (!selectedIncident) return [];
+    const targetLat = Number(selectedIncident.currentLatitude ?? selectedIncident.latitude);
+    const targetLng = Number(selectedIncident.currentLongitude ?? selectedIncident.longitude);
     return roster
       .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
       .map((unit) => {
         const distanceKm = calculateHaversineDistanceKm(
-          selectedIncident.latitude,
-          selectedIncident.longitude,
+          targetLat,
+          targetLng,
           unit.baseLatitude,
           unit.baseLongitude
         );
@@ -304,7 +444,9 @@ export const StrategicMapPage: FC = () => {
               { value: 'ALL', label: 'All Jurisdictions' },
               { value: 'RHU', label: 'RHU Medical' },
               { value: 'FIRE', label: 'BFP Fire & Hazmat' },
-              { value: 'PNP', label: 'PNP Police Security' }
+              { value: 'PNP', label: 'PNP Police Security' },
+              { value: 'LDRRMO', label: 'LDRRMO Command' },
+              { value: 'Security', label: 'Security Units' }
             ]}
             className="min-w-[170px]"
           />
@@ -324,7 +466,7 @@ export const StrategicMapPage: FC = () => {
       {/* Main Grid: Enlarged Map + 4-Pane Live Command Deck */}
       <div className="grid grid-cols-1 lg:grid-cols-3 xl:grid-cols-4 gap-4 flex-1 min-h-0 w-full">
         <div className={`lg:col-span-2 xl:col-span-3 ${CLAY_SURFACE} overflow-hidden relative flex flex-col flex-1 h-full min-h-[580px]`}>
-          <div className="absolute top-3 left-3 z-10 flex items-center gap-2 bg-[#F7F1EA]/95 px-3.5 py-2 rounded-xl border border-[#670626]/25 text-xs font-mono text-[#670626] shadow-md">
+          <div className="absolute top-3 left-3 z-[460] pointer-events-auto flex items-center gap-2 bg-[#F7F1EA]/95 px-3.5 py-2 rounded-xl border border-[#670626]/25 text-xs font-mono text-[#670626] shadow-md">
             <Crosshair className="w-4 h-4 text-[#670626]" />
             <span className="font-black">{markers.length}</span> Active
             <span className="text-[#A83B4D]">|</span>
@@ -332,7 +474,7 @@ export const StrategicMapPage: FC = () => {
           </div>
 
           {selectedIncident && (
-            <div className={`absolute top-3 right-3 z-20 w-80 max-w-[90%] ${CLAY_SURFACE} p-4 text-sm`}>
+            <div className={`absolute top-3 right-3 z-[470] pointer-events-auto w-80 max-w-[90%] ${CLAY_SURFACE} p-4 text-sm`}>
               <div className="flex items-center justify-between mb-2">
                 <span className="font-mono text-xs text-[#A83B4D] font-bold flex items-center gap-1.5">
                   <AlertTriangle className="w-3.5 h-3.5 text-[#670626]" />
@@ -340,7 +482,7 @@ export const StrategicMapPage: FC = () => {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setSelectedIncident(null)}
+                  onClick={handleCloseCallout}
                   className="p-1 rounded-lg hover:bg-[#E9D9D0] text-[#670626] cursor-pointer"
                   title="Close Inspector"
                 >
@@ -388,32 +530,58 @@ export const StrategicMapPage: FC = () => {
             </div>
           )}
 
-          <div className="flex-1 w-full h-full min-h-[580px] relative flex flex-col">
+          {selectedFixture && (
+            <div className={`absolute top-3 right-3 z-[470] pointer-events-auto w-80 max-w-[90%] ${CLAY_SURFACE} p-4 text-sm`}>
+              <div className="flex items-center justify-between mb-2">
+                <span className="font-mono text-xs text-[#A83B4D] font-bold flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5 text-[#670626]" />
+                  Tactical Fixture
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCloseCallout}
+                  className="p-1 rounded-lg hover:bg-[#E9D9D0] text-[#670626] cursor-pointer"
+                  title="Close Inspector"
+                >
+                  <Minimize2 className="w-4 h-4" />
+                </button>
+              </div>
+              <h3 className="font-bold text-[#670626] text-base truncate">{selectedFixture.title}</h3>
+              <p className="text-xs text-[#A83B4D] flex items-center gap-1.5 mt-1">
+                <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
+                {resolveStreetAddressSync(Number(selectedFixture.latitude), Number(selectedFixture.longitude))}
+              </p>
+              <div className="mt-2.5 pt-2.5 border-t border-[#670626]/15 space-y-1.5 font-mono text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#A83B4D]">Category:</span>
+                  <span className="font-bold text-[#670626]">{selectedFixture.category}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#A83B4D]">Jurisdiction:</span>
+                  <span className="px-2 py-0.5 rounded font-bold uppercase bg-[#E9D9D0] text-[#670626] border border-[#670626]/20">
+                    {selectedFixture.assignedUnitType}
+                  </span>
+                </div>
+                {selectedFixture.description && (
+                  <p className="text-xs font-sans text-[#670626]/85 pt-1">
+                    {selectedFixture.description}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="flex-1 w-full h-full min-h-[580px] relative z-0 flex flex-col">
             <SatelliteCommandMap
               markers={markers}
-              responders={roster.map((u) => ({
-                id: u.id,
-                unitCode: u.unitCode,
-                name: u.unitName || u.unitCode,
-                lat: Number(u.baseLatitude),
-                lng: Number(u.baseLongitude),
-                status: u.status,
-                agency: u.agency
-              }))}
-              selectedIncidentId={selectedIncident?.id}
+              responders={mappedResponders}
+              selectedIncidentId={selectedIncident?.id ?? selectedFixture?.id}
               roleFilter={filterAgency === 'RHU' ? 'RHU' : 'LDRRMO'}
-              onCloseCallout={() => setSelectedIncident(null)}
-              onSelectIncident={(inc) => {
-                const matched = reports.find((r) => r.id === inc.id);
-                if (matched) {
-                  handleSelectIncident(matched);
-                } else if (typeof inc.lat === 'number' && typeof inc.lng === 'number') {
-                  setActiveCenter({ lat: inc.lat, lng: inc.lng });
-                }
-              }}
+              onCloseCallout={handleCloseCallout}
+              onSelectIncident={handleMapSelectIncident}
               centerLat={activeCenter.lat}
               centerLng={activeCenter.lng}
-              onExpandMap={() => navigate('/admin/dashboard')}
+              onExpandMap={handleExpandMap}
               className="w-full h-full min-h-[580px] flex-1"
             />
           </div>

@@ -164,7 +164,7 @@ public sealed class BiometricTrainingBackgroundService(
         {
             byte[] normalizedBytes = new byte[normalizedVector.Length * sizeof(float)];
             Buffer.BlockCopy(normalizedVector, 0, normalizedBytes, 0, normalizedBytes.Length);
-            enrollment.EncryptedTemplateData = normalizedBytes;
+            enrollment.EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(normalizedBytes);
         }
 
         if (frames.Count == 0 && !hasVector)
@@ -263,6 +263,12 @@ public sealed class BiometricTrainingBackgroundService(
                 bestEl.ValueKind == JsonValueKind.Object)
             {
                 CollectFromContainer(bestEl, collected, seenHashes);
+            }
+
+            if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "poseSamples", out JsonElement poseSamplesEl) &&
+                poseSamplesEl.ValueKind == JsonValueKind.Object)
+            {
+                CollectFromContainer(poseSamplesEl, collected, seenHashes);
             }
 
             if (collected.Count == 0)
@@ -394,14 +400,15 @@ public sealed class BiometricTrainingBackgroundService(
         normalizedVector = null;
         originalNorm = 0.0;
 
-        if (encryptedTemplateData == null || encryptedTemplateData.Length < sizeof(float))
+        byte[] plainBytes = CaptureStorageHelper.TryDecryptBiometricTemplateBytes(encryptedTemplateData);
+        if (plainBytes.Length < sizeof(float))
         {
             return false;
         }
 
-        int count = encryptedTemplateData.Length / sizeof(float);
+        int count = plainBytes.Length / sizeof(float);
         var floats = new float[count];
-        Buffer.BlockCopy(encryptedTemplateData, 0, floats, 0, count * sizeof(float));
+        Buffer.BlockCopy(plainBytes, 0, floats, 0, count * sizeof(float));
 
         double sumSq = 0.0;
         for (int i = 0; i < floats.Length; i++)

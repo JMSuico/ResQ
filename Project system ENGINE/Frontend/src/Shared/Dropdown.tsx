@@ -260,7 +260,7 @@ export const Dropdown = <T = string,>({
             actualDirection === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
           } ${
             align === 'right' ? 'right-0' : 'left-0'
-          } ${effectiveMenuWidth} bg-[#F7F1EA] rounded-xl shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] border border-[#E9D9D0] py-1.5 z-50 animate-scaleUp overflow-hidden`}
+          } ${effectiveMenuWidth} bg-[#F7F1EA] rounded-xl shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] border border-[#E9D9D0] py-1.5 z-[200000] animate-scaleUp overflow-hidden`}
         >
           {searchable && (
             <div className="px-2 pt-1.5 pb-1 border-b border-[#E9D9D0]">

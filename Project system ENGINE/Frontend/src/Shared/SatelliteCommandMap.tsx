@@ -226,6 +226,14 @@ const computePinLifecycle = (
 const toCoordKey = (lat: number, lng: number): string =>
   `${lat.toFixed(4)},${lng.toFixed(4)}`;
 
+const normalizeIncidentId = (id: string): string =>
+  id.replace(/^(my-report-|community-report-)/i, '');
+
+const normalizeIncidentForAction = (inc: IncidentPinData): IncidentPinData => {
+  const cleanId = normalizeIncidentId(inc.id);
+  return cleanId === inc.id ? inc : { ...inc, id: cleanId };
+};
+
 const buildFallbackReportItem = (inc: IncidentPinData, displayPlace: string): ReportItem => ({
   id: inc.id,
   referenceCode: inc.id,
@@ -268,8 +276,8 @@ export const KATIPUNAN_SECTOR_BOUNDS: [[number, number], [number, number]] = [
 
 // Max pan boundary box with strict viscosity (firmly locks camera inside Katipunan jurisdiction)
 export const KATIPUNAN_MAX_PAN_BOUNDS: [[number, number], [number, number]] = [
-  [8.4550, 123.1900], // Southwest hard boundary stop
-  [8.5550, 123.3750]  // Northeast hard boundary stop
+  [8.4350, 123.1600], // Southwest hard boundary stop
+  [8.5750, 123.3950]  // Northeast hard boundary stop
 ];
 
 export const KATIPUNAN_CENTER: [number, number] = [8.51145, 123.28261];
@@ -311,9 +319,15 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const radarRingsLayerRef = useRef<L.LayerGroup | null>(null);
   const closedIncidentIdRef = useRef<string | null>(null);
   const markerInstancesRef = useRef<
-    Map<string, { marker: L.Marker; circle?: L.Circle; lastHtml: string }>
+    Map<string, { marker: L.Marker; circle?: L.Circle; staticKey: string; lastZIndex: number }>
   >(new Map());
   const requestedGeocodeKeysRef = useRef<Set<string>>(new Set());
+  const onSelectIncidentRef = useRef(onSelectIncident);
+  onSelectIncidentRef.current = onSelectIncident;
+  const prevSelectedIncidentIdRef = useRef<string | null | undefined>(selectedIncidentId);
+  const latestIncidentByIdRef = useRef<
+    Map<string, IncidentPinData & { categoryMeta: RadarPointerCategoryMeta }>
+  >(new Map());
 
   const [sortMode, setSortMode] = useState<'ALL' | 'FOR_MEDICS'>('ALL');
   const [pointerSettings, setPointerSettings] = useState(() => getMedicPointerSettings());
@@ -411,6 +425,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     }
   }, []);
 
+  const smoothlyFocusIncidentRef = useRef(smoothlyFocusIncident);
+  smoothlyFocusIncidentRef.current = smoothlyFocusIncident;
+
   useEffect(() => {
     updateCalloutPosition();
     const map = mapInstanceRef.current;
@@ -492,12 +509,14 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
     if (responders && responders.length > 0) {
       responders.forEach((r) => {
-        if (typeof r.lat === 'number' && typeof r.lng === 'number') {
+        const lat = Number(r.lat);
+        const lng = Number(r.lng);
+        if (!Number.isNaN(lat) && !Number.isNaN(lng) && !(lat === 0 && lng === 0)) {
           list.push({
             id: r.id,
             name: r.unitCode || r.name || `Unit ${r.id}`,
-            lat: r.lat,
-            lng: r.lng,
+            lat,
+            lng,
             agency: r.agency,
             status: r.status
           });
@@ -506,7 +525,15 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     }
 
     markers.forEach((m) => {
-      if (m.type === 'gps' && typeof m.lat === 'number' && typeof m.lng === 'number') {
+      if (m.type === 'gps') {
+        const lowerId = (m.id || '').toLowerCase();
+        const lowerTitle = (m.title || '').toLowerCase();
+        if (lowerId === 'citizen-gps' || lowerId.startsWith('citizen-') || lowerTitle.includes('your location')) {
+          return;
+        }
+        const lat = Number(m.lat);
+        const lng = Number(m.lng);
+        if (Number.isNaN(lat) || Number.isNaN(lng) || (lat === 0 && lng === 0)) return;
         const alreadyExists = list.some(
           (u) => u.id === m.id || u.id === m.id.replace('unit-', '') || `unit-${u.id}` === m.id
         );
@@ -514,8 +541,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           list.push({
             id: m.id,
             name: m.title || `Unit ${m.id}`,
-            lat: m.lat,
-            lng: m.lng,
+            lat,
+            lng,
             agency: m.agency,
             status: m.status
           });
@@ -548,15 +575,23 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   // Excludes responder units (type === 'gps') which are rendered separately
   const unifiedIncidents: Array<IncidentPinData & { categoryMeta: RadarPointerCategoryMeta }> =
     useMemo(() => {
-      const combined: IncidentPinData[] = incidents.map((inc) => ({
-        ...inc,
-        place:
-          inc.locationLabel && !isRawCoordinateLabel(inc.locationLabel)
-            ? inc.locationLabel
-            : inc.place && !isRawCoordinateLabel(inc.place)
-            ? inc.place
-            : resolveStreetAddressSync(inc.lat, inc.lng)
-      }));
+      const combined: IncidentPinData[] = [];
+      incidents.forEach((inc) => {
+        const lat = Number(inc.lat);
+        const lng = Number(inc.lng);
+        if (Number.isNaN(lat) || Number.isNaN(lng) || (lat === 0 && lng === 0)) return;
+        combined.push({
+          ...inc,
+          lat,
+          lng,
+          place:
+            inc.locationLabel && !isRawCoordinateLabel(inc.locationLabel)
+              ? inc.locationLabel
+              : inc.place && !isRawCoordinateLabel(inc.place)
+              ? inc.place
+              : resolveStreetAddressSync(lat, lng)
+        });
+      });
 
       markers.forEach((m) => {
         if (m.type === 'gps') return;
@@ -629,11 +664,21 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       });
     }, [incidents, markers]);
 
+  // Track faded-out incident IDs as a primitive key so visibleIncidents keeps a stable reference across 1s ticks
+  const expiredIdsKey = useMemo(
+    () =>
+      unifiedIncidents
+        .filter((inc) => computePinLifecycle(inc, tickNow).isFadedOut)
+        .map((inc) => inc.id)
+        .join('|'),
+    [unifiedIncidents, tickNow]
+  );
+
   // Filter pointers based on SORT mode, Medic Pointer Settings, and 2-minute Done fade-out expiration
   const visibleIncidents = useMemo(() => {
+    const expiredSet = new Set(expiredIdsKey ? expiredIdsKey.split('|') : []);
     return unifiedIncidents.filter((inc) => {
-      const lifecycle = computePinLifecycle(inc, tickNow);
-      if (lifecycle.isFadedOut) {
+      if (expiredSet.has(inc.id)) {
         return false;
       }
 
@@ -641,13 +686,27 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         return inc.categoryMeta.isMedicAllowed;
       }
 
-      if (pointerSettings.hideNonMedicOnSort && !inc.categoryMeta.isMedicAllowed) {
+      if (isViewerMedic && pointerSettings.hideNonMedicOnSort && !inc.categoryMeta.isMedicAllowed) {
         return false;
       }
 
       return true;
     });
-  }, [unifiedIncidents, sortMode, pointerSettings.hideNonMedicOnSort, tickNow]);
+  }, [unifiedIncidents, sortMode, isViewerMedic, pointerSettings.hideNonMedicOnSort, expiredIdsKey]);
+
+  useEffect(() => {
+    if (activePointer && !visibleIncidents.some((inc) => inc.id === activePointer.id)) {
+      setActivePointer(null);
+    }
+  }, [activePointer, visibleIncidents]);
+
+  useEffect(() => {
+    const nextMap = new Map<string, IncidentPinData & { categoryMeta: RadarPointerCategoryMeta }>();
+    visibleIncidents.forEach((inc) => {
+      nextMap.set(inc.id, inc);
+    });
+    latestIncidentByIdRef.current = nextMap;
+  }, [visibleIncidents]);
 
   // Lazily resolve OSM Nominatim street addresses for visible pins without blocking UI
   useEffect(() => {
@@ -761,6 +820,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         opacity: r.opacity,
         fillColor: '#10b981',
         fillOpacity: 0.04,
+        interactive: false,
         className: `resqtrack-radar-concentric-ring resqtrack-ring-${idx}`
       });
       radarRingsLayer.addLayer(circle);
@@ -812,8 +872,6 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   useEffect(() => {
     if (!mapInstanceRef.current) return;
     if (typeof centerLat !== 'number' || typeof centerLng !== 'number') return;
-    // Prevent competing animation loops while user is viewing or dragging a callout
-    if (activePointer) return;
 
     // Boundary guard: only pan if target is within Katipunan Municipal Sector
     if (
@@ -827,13 +885,17 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
     try {
       const cur = mapInstanceRef.current.getCenter();
-      if (Math.abs(cur.lat - centerLat) > 0.005 || Math.abs(cur.lng - centerLng) > 0.005) {
-        mapInstanceRef.current.panTo([centerLat, centerLng], { animate: false });
+      if (Math.abs(cur.lat - centerLat) > 0.001 || Math.abs(cur.lng - centerLng) > 0.001) {
+        mapInstanceRef.current.panTo([centerLat, centerLng], {
+          animate: true,
+          duration: 0.32,
+          easeLinearity: 0.2
+        });
       }
     } catch {
       // Safe fallback
     }
-  }, [centerLat, centerLng, activePointer]);
+  }, [centerLat, centerLng]);
 
   const handleRecenterSector = useCallback(() => {
     if (!mapInstanceRef.current) return;
@@ -863,55 +925,101 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     onCloseCallout?.();
   }, [activePointer, selectedIncidentId, onCloseCallout]);
 
+  // Keep activePointer coordinates synced when underlying telemetry moves (e.g. 1-BPM beacon)
+  useEffect(() => {
+    if (!activePointer) return;
+    const latest = unifiedIncidents.find((i) => i.id === activePointer.id);
+    if (
+      latest &&
+      (Math.abs(latest.lat - activePointer.lat) > 0.00001 ||
+        Math.abs(latest.lng - activePointer.lng) > 0.00001)
+    ) {
+      setActivePointer(latest);
+    }
+  }, [unifiedIncidents, activePointer]);
+
   // Sync external selectedIncidentId
   useEffect(() => {
+    const didSelectedIdChange = prevSelectedIncidentIdRef.current !== selectedIncidentId;
+    prevSelectedIncidentIdRef.current = selectedIncidentId;
+
     if (!selectedIncidentId) {
-      if (lastFocusedIdRef.current !== null) {
+      closedIncidentIdRef.current = null;
+      if (lastFocusedIdRef.current !== null && !activePointer?.isFixture) {
         setActivePointer(null);
         lastFocusedIdRef.current = null;
       }
       return;
     }
+
+    if (didSelectedIdChange && closedIncidentIdRef.current !== selectedIncidentId) {
+      closedIncidentIdRef.current = null;
+    }
+
     // If the user explicitly closed this callout, do not auto-reopen until closedIncidentIdRef is reset
     if (closedIncidentIdRef.current === selectedIncidentId) {
       return;
     }
+
+    // Do not snap activePointer back if currently showing a fixture unless selectedIncidentId actively changed
+    if (activePointer?.isFixture && !didSelectedIdChange) {
+      return;
+    }
+
     if (activePointer?.id === selectedIncidentId) {
       lastFocusedIdRef.current = selectedIncidentId;
       return;
     }
+
     const found = unifiedIncidents.find((i) => i.id === selectedIncidentId);
     if (found && found.id !== activePointer?.id) {
       lastFocusedIdRef.current = selectedIncidentId;
       setActivePointer(found);
+      if (didSelectedIdChange) {
+        smoothlyFocusIncident(found, true);
+      }
     }
-  }, [selectedIncidentId, unifiedIncidents, activePointer?.id]);
+  }, [
+    selectedIncidentId,
+    unifiedIncidents,
+    activePointer?.id,
+    activePointer?.isFixture,
+    smoothlyFocusIncident
+  ]);
 
-  // Render 16-category pointers onto Leaflet layer with prominent pulsing red/amber markers for unallocated or critical incidents
+  // Render static 16-category pointers onto Leaflet layer and bind click handlers ONCE per marker
+  // (Decoupled from tickNow, activePointer, and onSelectIncident so DOM nodes are never destroyed mid-click)
   useEffect(() => {
     const markersLayer = markersLayerRef.current;
     const circlesLayer = accuracyCirclesLayerRef.current;
     if (!markersLayer || !circlesLayer) return;
 
+    const latestMap = new Map<string, IncidentPinData & { categoryMeta: RadarPointerCategoryMeta }>();
+    visibleIncidents.forEach((inc) => {
+      latestMap.set(inc.id, inc);
+    });
+    latestIncidentByIdRef.current = latestMap;
+
+    const nowMs = Date.now();
     const activeIds = new Set<string>();
 
     visibleIncidents.forEach((inc) => {
       const lat = Number(inc.lat);
       const lng = Number(inc.lng);
-      if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return;
+      if (Number.isNaN(lat) || Number.isNaN(lng) || (lat === 0 && lng === 0)) return;
       activeIds.add(inc.id);
 
       const meta = inc.categoryMeta;
-      const lifecycle = computePinLifecycle(inc, tickNow);
+      const lifecycle = computePinLifecycle(inc, nowMs);
       const isDone = lifecycle.isDone;
       const isWorkingProgress = lifecycle.isWorkingProgress;
 
-      const isViewerMedic =
+      const viewerIsMedic =
         (roleFilter || '').toUpperCase().includes('MEDIC') ||
         (roleFilter || '').toUpperCase().includes('RHU');
 
       const isPaleNonMedic =
-        isViewerMedic &&
+        viewerIsMedic &&
         pointerSettings.paleNonMedicEnabled &&
         !meta.isMedicAllowed &&
         !isDone;
@@ -972,7 +1080,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         : '';
 
       const statusBadgeHtml = isDone
-        ? `<span style="position:absolute;top:-15px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 5px;border-radius:9999px;background:#059669;color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:7.5px;font-weight:800;letter-spacing:0.04em;line-height:1.25;box-shadow:0 2px 6px rgba(5,150,105,0.45);pointer-events:none;z-index:5;">MARK AS DONE · ${formatTwoMinCountdown(
+        ? `<span data-resqtrack-done-badge="true" style="position:absolute;top:-15px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 5px;border-radius:9999px;background:#059669;color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:7.5px;font-weight:800;letter-spacing:0.04em;line-height:1.25;box-shadow:0 2px 6px rgba(5,150,105,0.45);pointer-events:none;z-index:5;">MARK AS DONE · ${formatTwoMinCountdown(
             lifecycle.remainingFadeSeconds
           )}</span>`
         : isWorkingProgress
@@ -989,32 +1097,41 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       const doneCountdownRingSvg = isDone
         ? `<svg width="46" height="46" viewBox="0 0 46 46" style="position:absolute;top:-4px;left:-1px;pointer-events:none;z-index:3;transform:rotate(-90deg);">
             <circle cx="23" cy="23" r="${ringRadius}" fill="none" stroke="rgba(255,255,255,0.35)" stroke-width="2.5" />
-            <circle cx="23" cy="23" r="${ringRadius}" fill="none" stroke="#34D399" stroke-width="2.8" stroke-linecap="round" stroke-dasharray="${ringCircumference.toFixed(
+            <circle data-resqtrack-ring-progress="true" data-circumference="${ringCircumference.toFixed(
               2
-            )}" stroke-dashoffset="${ringDashOffset.toFixed(2)}" />
+            )}" cx="23" cy="23" r="${ringRadius}" fill="none" stroke="#34D399" stroke-width="2.8" stroke-linecap="round" stroke-dasharray="${ringCircumference.toFixed(
+            2
+          )}" stroke-dashoffset="${ringDashOffset.toFixed(2)}" />
           </svg>`
         : '';
 
-      const isTargetDispatch = selectedIncidentId === inc.id || activePointer?.id === inc.id;
-      const dispatchHaloHtml = isTargetDispatch
-        ? `<div class="resqtrack-dispatch-halo" style="box-shadow:0 0 18px ${pointerBgColor};"></div>`
-        : '';
+      const dispatchHaloHtml = `<div class="resqtrack-dispatch-halo" data-resqtrack-halo="true" style="display:none;box-shadow:0 0 18px ${pointerBgColor};"></div>`;
 
       const coreBadgeClass = isNewUpload ? 'resqtrack-core-beat' : '';
       const coreBoxShadow = isNewUpload
         ? `0 0 18px ${pointerBgColor}, 0 6px 16px rgba(20,4,10,0.55), 0 0 0 3px ${beacon.ringColor}88`
         : `0 6px 16px rgba(20,4,10,0.55), 0 0 0 2px ${pointerBgColor}55`;
 
-      const markerZIndexOffset = isTargetDispatch
-        ? 900
-        : isNewUpload
+      const markerZIndexOffset = isNewUpload
         ? 600
         : shouldPulse
         ? 250
         : 0;
 
+      const staticKey = [
+        meta.code,
+        pointerBgColor,
+        beacon.ringColor,
+        beacon.ariaLabel,
+        isDone ? 'done' : isWorkingProgress ? 'wp' : 'active',
+        isPaleNonMedic ? 'pale' : 'full',
+        shouldPulse ? 'pulse' : 'still',
+        isNewUpload ? 'new' : 'std',
+        showNewPill ? 'pill' : 'nopill'
+      ].join('|');
+
       const pinHtml = `
-          <div style="position:relative;width:44px;height:48px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow:visible;${paleStyle}transition:opacity 300ms ease;cursor:pointer;">
+          <div data-resqtrack-pin-root="true" style="position:relative;width:44px;height:48px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow:visible;${paleStyle}transition:opacity 300ms ease;cursor:pointer;">
             ${wavePulseHtml}
             ${dispatchHaloHtml}
             ${doneCountdownRingSvg}
@@ -1028,8 +1145,6 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           </div>
         `;
 
-      // Smooth distress signal live repositioning:
-      // If marker already exists, smoothly update coordinates & only swap icon if HTML changed
       const existing = markerInstancesRef.current.get(inc.id);
       if (existing) {
         const cur = existing.marker.getLatLng();
@@ -1038,24 +1153,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           if (existing.circle) {
             existing.circle.setLatLng([lat, lng]);
           }
-          if (activePointer?.id === inc.id) {
-            setActivePointer(inc);
-          }
         }
-        existing.marker.setZIndexOffset(markerZIndexOffset);
-        existing.marker.off('click');
-        existing.marker.on('click', (e) => {
-          if (e && e.originalEvent) {
-            L.DomEvent.stopPropagation(e.originalEvent);
-          } else {
-            const stoppableEvent = e as unknown as { stopPropagation?: () => void };
-            stoppableEvent.stopPropagation?.();
-          }
-          closedIncidentIdRef.current = null;
-          setActivePointer(inc);
-          onSelectIncident?.(inc);
-        });
-        if (existing.lastHtml !== pinHtml) {
+        if (existing.staticKey !== staticKey) {
           existing.marker.setIcon(
             L.divIcon({
               className: 'resqtrack-tactical-pointer',
@@ -1064,7 +1163,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
               iconAnchor: [22, 46]
             })
           );
-          existing.lastHtml = pinHtml;
+          existing.staticKey = staticKey;
         }
         return;
       }
@@ -1082,8 +1181,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         title: `${meta.label} — ${inc.id}`
       });
 
-      let accuracyCircle: L.Circle | undefined;
-
+      const incId = inc.id;
       marker.on('click', (e) => {
         if (e && e.originalEvent) {
           L.DomEvent.stopPropagation(e.originalEvent);
@@ -1091,13 +1189,20 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           const stoppableEvent = e as unknown as { stopPropagation?: () => void };
           stoppableEvent.stopPropagation?.();
         }
+        const latestInc = latestIncidentByIdRef.current.get(incId) || inc;
         closedIncidentIdRef.current = null;
-        setActivePointer(inc);
-        onSelectIncident?.(inc);
+        setActivePointer(latestInc);
+        smoothlyFocusIncidentRef.current(latestInc, true);
+        onSelectIncidentRef.current?.(latestInc);
       });
 
       markersLayer.addLayer(marker);
-      markerInstancesRef.current.set(inc.id, { marker, circle: accuracyCircle, lastHtml: pinHtml });
+      markerInstancesRef.current.set(inc.id, {
+        marker,
+        circle: undefined,
+        staticKey,
+        lastZIndex: markerZIndexOffset
+      });
     });
 
     // Clean up expired or faded-out markers
@@ -1108,7 +1213,100 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         markerInstancesRef.current.delete(id);
       }
     });
-  }, [visibleIncidents, pointerSettings.paleNonMedicEnabled, tickNow, onSelectIncident, activePointer, selectedIncidentId, roleFilter]);
+  }, [visibleIncidents, pointerSettings.paleNonMedicEnabled, roleFilter]);
+
+  // Lightweight DOM sync for 2-minute countdown text, fade opacity, and active target halo
+  // Updates marker.getElement() directly without calling setIcon() or detaching click handlers
+  useEffect(() => {
+    const viewerIsMedic =
+      (roleFilter || '').toUpperCase().includes('MEDIC') ||
+      (roleFilter || '').toUpperCase().includes('RHU');
+
+    visibleIncidents.forEach((inc) => {
+      const entry = markerInstancesRef.current.get(inc.id);
+      if (!entry) return;
+
+      const meta = inc.categoryMeta;
+      const lifecycle = computePinLifecycle(inc, tickNow);
+      const isDone = lifecycle.isDone;
+      const isWorkingProgress = lifecycle.isWorkingProgress;
+      const isPaleNonMedic =
+        viewerIsMedic &&
+        pointerSettings.paleNonMedicEnabled &&
+        !meta.isMedicAllowed &&
+        !isDone;
+
+      const pulseState = shouldPulseIncidentBeacon({
+        status: inc.status,
+        verifiedAt: inc.verifiedAt,
+        reportedAt: inc.rawReportedAt,
+        isResponded: isDone,
+        isFixture: inc.isFixture
+      });
+      const shouldPulse = pulseState.shouldPulse && !isPaleNonMedic && !isDone && !isWorkingProgress;
+      const isNewUpload = shouldPulse && pulseState.isNewUpload;
+      const isTargetDispatch = selectedIncidentId === inc.id || activePointer?.id === inc.id;
+
+      const targetZIndex = isTargetDispatch
+        ? 900
+        : isNewUpload
+        ? 600
+        : shouldPulse
+        ? 250
+        : 0;
+      if (entry.lastZIndex !== targetZIndex) {
+        entry.marker.setZIndexOffset(targetZIndex);
+        entry.lastZIndex = targetZIndex;
+      }
+
+      const el = entry.marker.getElement();
+      if (!el) return;
+
+      const haloEl = el.querySelector('[data-resqtrack-halo="true"]') as HTMLElement | null;
+      if (haloEl) {
+        const nextDisplay = isTargetDispatch ? 'block' : 'none';
+        if (haloEl.style.display !== nextDisplay) {
+          haloEl.style.display = nextDisplay;
+        }
+      }
+
+      const rootEl = el.querySelector('[data-resqtrack-pin-root="true"]') as HTMLElement | null;
+      if (rootEl) {
+        const nextOpacity = isPaleNonMedic
+          ? '0.38'
+          : isDone
+          ? lifecycle.fadeOpacity.toFixed(3)
+          : '1';
+        if (rootEl.style.opacity !== nextOpacity) {
+          rootEl.style.opacity = nextOpacity;
+        }
+      }
+
+      if (isDone) {
+        const badgeEl = el.querySelector('[data-resqtrack-done-badge="true"]') as HTMLElement | null;
+        if (badgeEl) {
+          const nextText = `MARK AS DONE · ${formatTwoMinCountdown(lifecycle.remainingFadeSeconds)}`;
+          if (badgeEl.textContent !== nextText) {
+            badgeEl.textContent = nextText;
+          }
+        }
+        const ringEl = el.querySelector('[data-resqtrack-ring-progress="true"]') as SVGElement | null;
+        if (ringEl) {
+          const circ = Number(ringEl.getAttribute('data-circumference') || '131.95');
+          const ringProgress = lifecycle.remainingFadeSeconds / TWO_MINUTE_CLOSE_SECONDS;
+          const dashOffset = circ * (1 - Math.max(0, Math.min(1, ringProgress)));
+          ringEl.setAttribute('stroke-dashoffset', dashOffset.toFixed(2));
+        }
+      }
+    });
+  }, [
+    visibleIncidents,
+    tickNow,
+    activePointer?.id,
+    selectedIncidentId,
+    pointerSettings.paleNonMedicEnabled,
+    roleFilter
+  ]);
 
   // Render on-duty responder units on map with agency vehicle badges & emerald availability rings
   useEffect(() => {
@@ -1286,7 +1484,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         weight: 2,
         dashArray: '5, 5',
         fillColor: '#f43f5e',
-        fillOpacity: 0.08
+        fillOpacity: 0.08,
+        interactive: false
       });
       dispatchLayer.addLayer(perimeter);
       return;
@@ -1321,7 +1520,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         weight: 1.5,
         dashArray: '6, 6',
         fillColor: '#f43f5e',
-        fillOpacity: 0.04
+        fillOpacity: 0.04,
+        interactive: false
       });
       dispatchLayer.addLayer(proximityCircle);
     }
@@ -1332,7 +1532,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       color: '#38bdf8',
       weight: 2,
       fillColor: '#38bdf8',
-      fillOpacity: 0.12
+      fillOpacity: 0.12,
+      interactive: false
     });
     dispatchLayer.addLayer(innerCordon);
 
@@ -1393,19 +1594,21 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   };
 
   const handleOpenClosureEvidenceClick = (inc: IncidentPinData) => {
+    const cleanInc = normalizeIncidentForAction(inc);
     if (onOpenClosureEvidence) {
-      onOpenClosureEvidence(inc);
+      onOpenClosureEvidence(cleanInc);
     } else {
-      setClosureTargetIncident(inc);
+      setClosureTargetIncident(cleanInc);
     }
   };
 
   const handleRequestDeployClick = (inc: IncidentPinData) => {
+    const cleanInc = normalizeIncidentForAction(inc);
     if (onRequestDeploy) {
-      onRequestDeploy(inc);
+      onRequestDeploy(cleanInc);
     } else {
       // In-place modal deployment without navigation or session drop
-      setDeployTargetIncident(inc);
+      setDeployTargetIncident(cleanInc);
       setIsDeployModalOpen(true);
     }
   };
@@ -1440,7 +1643,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     <div
       className={`relative w-full h-full min-h-0 flex-1 flex flex-col overflow-hidden rounded-2xl border border-[#E9D9D0] bg-[#F7F1EA] transition-all duration-300 ${
         effectiveExpanded
-          ? 'fixed inset-2 md:inset-4 z-[9999] h-[calc(100vh-1rem)] md:h-[calc(100vh-2rem)] border-2 border-[#670626] shadow-[0_24px_60px_rgba(103,6,38,0.35)]'
+          ? 'fixed inset-2 md:inset-4 z-[100001] h-[calc(100vh-1rem)] md:h-[calc(100vh-2rem)] border-2 border-[#670626] shadow-[0_24px_60px_rgba(103,6,38,0.35)]'
           : ''
       }`}
       style={
@@ -1598,26 +1801,34 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         .resqtrack-tactical-pointer,
         .leaflet-marker-icon {
           overflow: visible !important;
-          transition: transform 1.2s cubic-bezier(0.25, 1, 0.5, 1) !important;
         }
         .leaflet-zoom-anim .resqtrack-tactical-pointer,
         .leaflet-zoom-anim .leaflet-marker-icon {
           transition: transform 0.25s cubic-bezier(0, 0, 0.25, 1) !important;
         }
         .tactical-modal-scroll {
-          scrollbar-width: none !important;
-          -ms-overflow-style: none !important;
+          scrollbar-width: thin !important;
+          scrollbar-color: rgba(103, 6, 38, 0.35) transparent !important;
         }
         .tactical-modal-scroll::-webkit-scrollbar {
-          display: none !important;
-          width: 0px !important;
-          height: 0px !important;
+          width: 5px !important;
+          height: 5px !important;
+        }
+        .tactical-modal-scroll::-webkit-scrollbar-track {
+          background: transparent !important;
+        }
+        .tactical-modal-scroll::-webkit-scrollbar-thumb {
+          background: rgba(103, 6, 38, 0.32) !important;
+          border-radius: 9999px !important;
+        }
+        .tactical-modal-scroll::-webkit-scrollbar-thumb:hover {
+          background: rgba(103, 6, 38, 0.55) !important;
         }
       `}</style>
 
       {/* Top RHU Medic Radar HUD Overlay */}
       {showMedicHud && (
-        <div className="absolute top-3 left-3 z-[400] flex items-center gap-1.5 pointer-events-none">
+        <div className="absolute top-3 left-3 z-[450] flex items-center gap-1.5 pointer-events-none">
           <div className="clay-surface flex items-center gap-1.5 bg-[#F7F1EA]/95 border border-[#E9D9D0] backdrop-blur-md px-2 py-1.5 rounded-xl shadow-[0_10px_24px_-6px_rgba(103,6,38,0.22),inset_0_2px_4px_rgba(255,255,255,0.85)] pointer-events-auto">
             <button
               type="button"
@@ -1664,7 +1875,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
       {/* 16 Pointer Categories Legend Drawer */}
       {showLegendDrawer && (
-        <div className="clay-surface absolute top-16 right-3 z-[405] w-80 max-h-[75%] overflow-y-auto bg-[#F7F1EA]/95 border border-[#E9D9D0] rounded-2xl p-3.5 shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] backdrop-blur-md space-y-3 text-[#3B1722]">
+        <div className="clay-surface absolute top-16 right-3 z-[460] w-80 max-h-[75%] overflow-y-auto bg-[#F7F1EA]/95 border border-[#E9D9D0] rounded-2xl p-3.5 shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] backdrop-blur-md space-y-3 text-[#3B1722]">
           <div className="flex items-center justify-between border-b border-[#E9D9D0] pb-2">
             <span className="text-sm font-extrabold uppercase tracking-wider text-[#670626]">
               16 Radar Pointer Categories
@@ -1748,7 +1959,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       {resolvedActivePointer && activeCategoryMeta && calloutPoint && (() => {
         const containerW = mapContainerRef.current?.clientWidth || 700;
         const containerH = mapContainerRef.current?.clientHeight || 500;
-        const isCompactMinimap = isMinimapProp || containerH < 440 || containerW < 460;
+        const isCompactMinimap = isMinimapProp || containerH < 330 || containerW < 340;
 
         // Fluid responsive sizing tailored to device width & zoom
         const cardW = isCompactMinimap
@@ -1953,9 +2164,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                     </div>
                   )}
 
-                  {(!isCivilianViewer || Boolean(onExpandMap)) && (
+                  {((!isCivilianViewer && !resolvedActivePointer.isFixture) || Boolean(onExpandMap)) && (
                     <div className="flex items-center gap-1.5 pt-0.5">
-                      {!isCivilianViewer && !activeIsDone && (
+                      {!isCivilianViewer && !activeIsDone && !resolvedActivePointer.isFixture && (
                         <button
                           type="button"
                           onClick={() => handleOpenClosureEvidenceClick(resolvedActivePointer)}
@@ -2183,8 +2394,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                     </div>
                   )}
 
-                  {/* Action Footer: STRICTLY HIDDEN FOR CIVILIANS */}
-                  {!isCivilianViewer && (
+                  {/* Action Footer: STRICTLY HIDDEN FOR CIVILIANS AND FIXTURE PINS */}
+                  {!isCivilianViewer && !resolvedActivePointer.isFixture && (
                     <div className="pt-0.5 flex flex-col gap-1.5">
                       {!activeIsDone && (
                         <button
@@ -2237,27 +2448,29 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         );
       })()}
 
-      {/* Underlying Leaflet Map Canvas */}
-      <div
-        ref={mapContainerRef}
-        role="application"
-        aria-label="Satellite map of Katipunan, Zamboanga del Norte"
-        className={`absolute inset-0 w-full h-full ${className || ''}`}
-        style={{
-          width: '100%',
-          height: '100%',
-          minHeight: '100%',
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0
-        }}
-      />
+      {/* Underlying Leaflet Map Canvas (isolated CSS stacking context so Leaflet panes never bleed over overlays) */}
+      <div className="relative z-0 flex-1 w-full h-full min-h-0 isolate">
+        <div
+          ref={mapContainerRef}
+          role="application"
+          aria-label="Satellite map of Katipunan, Zamboanga del Norte"
+          className={`absolute inset-0 w-full h-full ${className || ''}`}
+          style={{
+            width: '100%',
+            height: '100%',
+            minHeight: '100%',
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0
+          }}
+        />
+      </div>
 
       {/* Floating Tactical Zoom & Recenter Controls Bar */}
       {!hideZoomControls && (
-        <div className="clay-surface absolute bottom-4 right-4 z-[400] flex flex-col items-center bg-[#F7F1EA]/95 border border-[#E9D9D0] backdrop-blur-md rounded-xl shadow-[0_12px_28px_-6px_rgba(103,6,38,0.28),inset_0_2px_4px_rgba(255,255,255,0.85)] p-0.5 pointer-events-auto select-none divide-y divide-[#E9D9D0]">
+        <div className="clay-surface absolute bottom-4 right-4 z-[450] flex flex-col items-center bg-[#F7F1EA]/95 border border-[#E9D9D0] backdrop-blur-md rounded-xl shadow-[0_12px_28px_-6px_rgba(103,6,38,0.28),inset_0_2px_4px_rgba(255,255,255,0.85)] p-0.5 pointer-events-auto select-none divide-y divide-[#E9D9D0]">
           <button
             type="button"
             onClick={handleZoomIn}
@@ -2326,7 +2539,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         rosterProp={responders as unknown as DutyUnit[]}
         onDeploySuccess={(unit, inc) => {
           setActivePointer((prev) =>
-            prev && prev.id === inc.id
+            prev && normalizeIncidentId(prev.id) === normalizeIncidentId(inc.id)
               ? {
                   ...prev,
                   status: 'Allocated',
@@ -2353,7 +2566,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         responderUnit={roleFilter}
         onSubmitted={(result) => {
           setActivePointer((prev) =>
-            prev && result.report && prev.id === result.report.id
+            prev &&
+            result.report &&
+            normalizeIncidentId(prev.id) === normalizeIncidentId(result.report.id)
               ? {
                   ...prev,
                   status: result.report.status,

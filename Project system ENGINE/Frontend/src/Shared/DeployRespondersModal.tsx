@@ -61,17 +61,28 @@ const computeAgencyMatchScore = (category: string | undefined, agency: string | 
   const normCat = (category || '').toLowerCase();
   const normAg = (agency || '').toUpperCase();
 
+  if (
+    normCat.includes('vehicular') ||
+    normCat.includes('accident') ||
+    normCat.includes('crash') ||
+    normCat.includes('collision') ||
+    normCat.includes('traffic')
+  ) {
+    if (normAg === 'RHU' || normAg === 'PNP' || normAg === 'LDRRMO') return 100;
+    if (normAg === 'FIRE' || normAg === 'BFP') return 80;
+    return 60;
+  }
   if (normCat.includes('trauma') || normCat.includes('medic') || normCat.includes('cardiac') || normCat.includes('health') || normCat.includes('injury')) {
-    return normAg === 'RHU' ? 100 : 60;
+    return normAg === 'RHU' ? 100 : normAg === 'LDRRMO' ? 80 : 60;
   }
   if (normCat.includes('fire') || normCat.includes('explosion') || normCat.includes('smoke') || normCat.includes('flame') || normCat.includes('hazard')) {
-    return normAg === 'FIRE' || normAg === 'BFP' ? 100 : 60;
+    return normAg === 'FIRE' || normAg === 'BFP' ? 100 : normAg === 'LDRRMO' ? 80 : 60;
   }
   if (normCat.includes('crime') || normCat.includes('blotter') || normCat.includes('police') || normCat.includes('security') || normCat.includes('assault') || normCat.includes('theft')) {
-    return normAg === 'PNP' ? 100 : 60;
+    return normAg === 'PNP' || normAg === 'SECURITY' ? 100 : 60;
   }
   if (normCat.includes('rescue') || normCat.includes('flood') || normCat.includes('disaster') || normCat.includes('typhoon') || normCat.includes('evac')) {
-    return normAg === 'LDRRMO' || normAg === 'BFP' ? 100 : 70;
+    return normAg === 'LDRRMO' || normAg === 'BFP' || normAg === 'FIRE' ? 100 : 70;
   }
   return 75;
 };
@@ -160,20 +171,28 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
 
   // Evaluate and score each candidate unit against incident target
   const evaluatedUnits: EvaluatedResponderUnit[] = useMemo(() => {
-    if (!incident || typeof incident.lat !== 'number' || typeof incident.lng !== 'number') {
+    if (!incident) {
       return [];
     }
 
-    const incLat = incident.lat;
-    const incLng = incident.lng;
+    const incLat = Number(incident.lat);
+    const incLng = Number(incident.lng);
+    if (Number.isNaN(incLat) || Number.isNaN(incLng)) {
+      return [];
+    }
 
     // 1. Initial distance and metric calculations
     const preEvaluated = dutyRoster.map((unit) => {
-      const uLat = typeof unit.baseLatitude === 'number' ? unit.baseLatitude : 8.5140;
-      const uLng = typeof unit.baseLongitude === 'number' ? unit.baseLongitude : 123.2830;
+      const rawLat = unit.baseLatitude ?? (unit as unknown as { lat?: number }).lat;
+      const rawLng = unit.baseLongitude ?? (unit as unknown as { lng?: number }).lng;
+      const uLat = typeof rawLat === 'number' && !Number.isNaN(rawLat) ? rawLat : 8.5140;
+      const uLng = typeof rawLng === 'number' && !Number.isNaN(rawLng) ? rawLng : 123.2830;
+      const resolvedUnitName =
+        unit.unitName || (unit as unknown as { name?: string }).name || unit.unitCode || `Unit ${unit.id}`;
+      const resolvedUnitCode = unit.unitCode || resolvedUnitName;
       const dist = calculateHaversineDistanceKm(incLat, incLng, uLat, uLng);
       const eta = calculateDynamicEtaMinutes(dist);
-      const count = (dispatchCountMap[unit.id] || 0) + (dispatchCountMap[unit.unitCode] || 0);
+      const count = (dispatchCountMap[unit.id] || 0) + (resolvedUnitCode ? dispatchCountMap[resolvedUnitCode] || 0 : 0);
 
       const proximityScore = Math.max(0, Math.round(100 - (dist / 10) * 100));
       const workloadScore = computeWorkloadScore(count);
@@ -191,6 +210,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
 
       return {
         ...unit,
+        unitName: resolvedUnitName,
+        unitCode: resolvedUnitCode,
         baseLatitude: uLat,
         baseLongitude: uLng,
         distanceKm: Number(dist.toFixed(2)),
@@ -256,7 +277,14 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
 
     // Agency filter
     if (agencyFilter !== 'ALL') {
-      list = list.filter((u) => (u.agency || '').toUpperCase() === agencyFilter.toUpperCase());
+      const targetAgency = agencyFilter.toUpperCase();
+      list = list.filter((u) => {
+        const unitAgency = (u.agency || '').toUpperCase();
+        if (targetAgency === 'FIRE') {
+          return unitAgency === 'FIRE' || unitAgency === 'BFP';
+        }
+        return unitAgency === targetAgency;
+      });
     }
 
     // Search query
@@ -264,8 +292,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
       const q = searchQuery.toLowerCase().trim();
       list = list.filter(
         (u) =>
-          u.unitName.toLowerCase().includes(q) ||
-          u.unitCode.toLowerCase().includes(q) ||
+          (u.unitName || '').toLowerCase().includes(q) ||
+          (u.unitCode || '').toLowerCase().includes(q) ||
           (u.commanderName && u.commanderName.toLowerCase().includes(q))
       );
     }
@@ -307,6 +335,12 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
       // 1. Call backend API to allocate unit to report
       await assignUnitToReport(incident.id, unitToDeploy.id);
 
+      const incLat = Number(incident.lat);
+      const incLng = Number(incident.lng);
+      const safeLat = Number.isNaN(incLat) ? 8.51145 : incLat;
+      const safeLng = Number.isNaN(incLng) ? 123.28261 : incLng;
+      const resolvedTargetUnit = unitToDeploy.unitCode || unitToDeploy.agency || unitToDeploy.id;
+
       // 2. Persist dispatch order into PostgreSQL via POST /api/dispatch-requests
       const createdOrder = await createMedicDispatchRequest({
         incidentId: incident.id,
@@ -315,15 +349,15 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         category: incident.category || 'General',
         severity: incident.severity || 'Medium',
         location: incident.place || 'Katipunan Sector',
-        coordinates: `${incident.lat.toFixed(4)}° N, ${incident.lng.toFixed(4)}° E`,
-        latitude: incident.lat,
-        longitude: incident.lng,
+        coordinates: `${safeLat.toFixed(4)}° N, ${safeLng.toFixed(4)}° E`,
+        latitude: safeLat,
+        longitude: safeLng,
         ipAddress: incident.ipAddress,
         evidenceUrl: incident.evidenceUrl,
         responderId: unitToDeploy.id,
-        targetUnit: unitToDeploy.unitCode,
+        targetUnit: resolvedTargetUnit,
         originUnit: 'LDRRMO',
-        responderName: `${unitToDeploy.unitName} (${unitToDeploy.unitCode})`,
+        responderName: `${unitToDeploy.unitName} (${resolvedTargetUnit})`,
         direction: 'ADMIN_ORDER',
         status: 'TO BE DEPLOYED',
         notes: `Dispatched via Map C2. Match: ${unitToDeploy.compositeScore}%, Dist: ${unitToDeploy.distanceKm}km.`
@@ -336,6 +370,13 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         window.dispatchEvent(
           new CustomEvent('resqtrack:report', {
             detail: {
+              id: incident.id,
+              reportId: incident.id,
+              referenceCode: incident.id,
+              title: incident.title || 'Responder Dispatched',
+              category: incident.category,
+              targetUnit: unitToDeploy.unitCode || unitToDeploy.agency,
+              notificationType: 'REQUEST DISPATCH DEPLOY',
               type: 'ADMIN_APPROVED_DEPLOY',
               incidentId: incident.id,
               unitId: unitToDeploy.id,
@@ -422,7 +463,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               <span className="text-[#7A4E59] text-xs flex items-center gap-1.5 mt-0.5">
                 <span>{incident.place || 'Katipunan Municipal Sector'}</span>
                 <span>•</span>
-                <span className="text-[#670626] font-bold">{incident.lat.toFixed(4)}° N, {incident.lng.toFixed(4)}° E</span>
+                <span className="text-[#670626] font-bold">{Number(incident.lat).toFixed(4)}° N, {Number(incident.lng).toFixed(4)}° E</span>
               </span>
             </div>
           </div>
@@ -515,8 +556,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
           </div>
 
           {/* Agency Filter Pills */}
-          <div className="flex items-center gap-1.5">
-            {(['ALL', 'RHU', 'FIRE', 'PNP'] as const).map((ag) => (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(['ALL', 'RHU', 'FIRE', 'PNP', 'LDRRMO', 'Security'] as const).map((ag) => (
               <button
                 key={ag}
                 type="button"

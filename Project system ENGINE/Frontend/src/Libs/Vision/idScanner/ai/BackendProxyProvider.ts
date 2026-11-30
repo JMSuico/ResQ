@@ -136,12 +136,6 @@ const resolveBackendEndpoint = (path: string): string => {
   if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) {
     base = (import.meta.env.VITE_API_BASE_URL as string).replace(/\/$/, '');
   }
-  if (!base && typeof window !== 'undefined') {
-    const port = window.location.port;
-    if (['1996', '1997', '1998', '5173', '5174', '5175'].includes(port)) {
-      base = `${window.location.protocol}//${window.location.hostname}:1999`;
-    }
-  }
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 };
 

@@ -219,6 +219,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             entity.HasIndex(d => d.TargetUnit);
             entity.HasIndex(d => d.OriginUnit);
             entity.HasIndex(d => d.CreatedAtUtc);
+            entity.HasIndex(d => d.IncidentId);
         });
 
         // ReportEvidenceRecord configuration
@@ -226,6 +227,11 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             entity.HasIndex(e => e.ReportId);
             entity.HasIndex(e => e.CreatedAtUtc);
+
+            entity.HasOne<Report>()
+                  .WithMany()
+                  .HasForeignKey(e => e.ReportId)
+                  .OnDelete(DeleteBehavior.Cascade);
         });
 
         // ReportFeedbackRecord configuration
@@ -233,7 +239,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             entity.HasIndex(f => f.ReportId);
             entity.HasIndex(f => f.UserId);
-            entity.HasIndex(f => new { f.ReportId, f.UserId });
+            entity.HasIndex(f => new { f.ReportId, f.UserId }).IsUnique();
+
+            entity.HasOne<Report>()
+                  .WithMany()
+                  .HasForeignKey(f => f.ReportId)
+                  .OnDelete(DeleteBehavior.Cascade);
         });
     }
 }

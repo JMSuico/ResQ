@@ -12,6 +12,7 @@ import { Footer } from './Footer';
 import { useSession } from '../Hooks/useSession';
 import { useGpsLocation } from '../Hooks/useGpsLocation';
 import { DrawerSidebarProvider } from '../Shared/ToggleDrawerSidebarMenu';
+import { PageErrorBoundary } from '../Shared/PageErrorBoundary';
 
 export interface ResponderLayoutProps {
   children?: React.ReactNode;
@@ -23,6 +24,8 @@ const DEFAULT_RESPONDER_NAME = 'Active Duty Responder';
 const DEFAULT_VERIFIED_STATUS = 'Verified';
 
 interface StoredResponderTabSession {
+  userId?: string;
+  id?: string;
   unit?: string;
   fullName?: string;
   displayName?: string;
@@ -74,6 +77,19 @@ export const ResponderLayout: React.FC<ResponderLayoutProps> = ({ children }) =>
 
   const tabSession = getTabSession();
 
+  // Enforce authenticated responder/admin session before rendering responder UI shell
+  const rawRole = (tabSession?.role || session?.role || '').toString().toLowerCase();
+  const isResponderOrAdmin =
+    rawRole.includes('responder') ||
+    rawRole === '2' ||
+    rawRole.includes('admin') ||
+    rawRole.includes('ldrrmo') ||
+    rawRole === '1';
+
+  if (!isResponderOrAdmin) {
+    return <Navigate to="/login" replace />;
+  }
+
   // Authoritative role and unit from tab sessionStorage first, then active session
   const activeRole = tabSession?.role || session?.role || DEFAULT_RESPONDER_ROLE;
   const rawUnit =
@@ -94,6 +110,7 @@ export const ResponderLayout: React.FC<ResponderLayoutProps> = ({ children }) =>
   const user = {
     name: tabSession?.displayName || tabSession?.fullName || session?.displayName || session?.fullName || DEFAULT_RESPONDER_NAME,
     id: resolvedId,
+    userId: tabSession?.userId || session?.userId || '',
     email: tabSession?.email || session?.email,
     role: activeRole,
     unit: normUnit,
@@ -174,7 +191,11 @@ export const ResponderLayout: React.FC<ResponderLayoutProps> = ({ children }) =>
                 </div>
               </div>
 
-              {children || <Outlet context={{ user, session }} />}
+              {children || (
+                <PageErrorBoundary>
+                  <Outlet context={{ user, session }} />
+                </PageErrorBoundary>
+              )}
             </div>
 
             <div className="w-full max-w-[1720px] mx-auto mt-6">

@@ -326,14 +326,8 @@ function ToolGlyph({ index }: { index: number }) {
   )
 }
 
-function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; features: InkFeatures; uid: string; reduced: boolean; inView: boolean }) {
-  const [reports, setReports] = React.useState(128)
+function FlowCard({ brand, features, uid, reduced }: { brand: string; features: InkFeatures; uid: string; reduced: boolean; inView: boolean }) {
   const [side, setSide] = React.useState("" as "" | "left" | "right")
-  React.useEffect(() => {
-    if (reduced || !inView) return
-    const t = setInterval(() => setReports((n) => n + 1), 2800)
-    return () => clearInterval(t)
-  }, [reduced, inView])
   const team = [
     { x: 58, y: 38, name: "LDRRMO · Command Dispatch" },
     { x: 104, y: 22, name: "RHU Med · Triage Inbound" },
@@ -434,13 +428,13 @@ function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; fe
           {/* the report stack */}
           <g onMouseEnter={() => setSide("right")} onMouseLeave={() => setSide("")}>
             {[2, 1, 0].map((k) => (
-              <g key={reports - k} transform={"translate(" + (450 + k * 12) + "," + (40 - k * 10) + ")"} opacity={1 - k * 0.25}>
-                <g className={"ib-sheet" + (k === 0 ? " ib-sheet-new" : "")}>
+              <g key={`dispatch-sheet-${k}`} transform={"translate(" + (450 + k * 12) + "," + (40 - k * 10) + ")"} opacity={1 - k * 0.25}>
+                <g className="ib-sheet">
                 <rect width="138" height="102" rx="3" fill="var(--ib-raise)" stroke="var(--ib-line-strong)" />
                 {k === 0 && (
                   <>
                     <text x="10" y="16" fontSize="7" fill="var(--ib-muted)" fontFamily="var(--ib-mono)">
-                      {"DISPATCH INCIDENT #" + reports}
+                      DISPATCH QUEUE · LIVE
                     </text>
                     <rect x="10" y="24" width="64" height="5" rx="1" fill="var(--ib-ink)" opacity=".75" />
                     <rect x="10" y="33" width="92" height="3" rx="1" fill="var(--ib-line-strong)" />

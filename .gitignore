@@ -93,14 +93,18 @@ artifacts/
 # 4. Local Environment Configurations, Secrets & Credentials
 # -----------------------------------------------------------------------------
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env.*.example
 *.env
 *.pfx
 *.p12
 *.key
 *.pem
 secrets.json
+UserSecrets/
+**/UserSecrets/
+Project system ENGINE/Backend/UserSecrets/
 appsettings.Local.json
 **/appsettings.Local.json
 Project system ENGINE/Backend/LocalConfig/appsettings.Local.json

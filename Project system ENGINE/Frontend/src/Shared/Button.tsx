@@ -39,6 +39,7 @@ export const Button: FC<ButtonProps> = ({
   iconPosition = 'left',
   isLoading = false,
   fullWidth = false,
+  type = 'button',
   className = '',
   disabled,
   ...props
@@ -86,6 +87,7 @@ export const Button: FC<ButtonProps> = ({
 
   return (
     <button
+      type={type}
       disabled={disabled || isLoading}
       style={{
         display: 'inline-flex',

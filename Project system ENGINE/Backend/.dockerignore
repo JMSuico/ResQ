@@ -8,3 +8,7 @@ server-data/uploads/
 *.user
 *.suo
 .env
+.env.*
+appsettings.Local.json
+LocalConfig/appsettings.Local.json
+UserSecrets/

@@ -3,6 +3,7 @@
 // Universal Lambda Expressions (=>). Injects Services and Environment ONLY. Zero emojis.
 
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
@@ -40,6 +41,14 @@ public class ReportsController(
         {
             return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
         }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (DbUpdateException)
+        {
+            return BadRequest(new { message = "Incident report could not be saved due to invalid or conflicting data." });
+        }
     }
 
     [HttpPost("analyze-image")]
@@ -65,23 +74,44 @@ public class ReportsController(
 
     [HttpGet("agency/{agency}")]
     public async Task<IActionResult> GetAgencyReportsAsync(ResponderUnitType agency, CancellationToken ct) =>
-        IsAuthorizedAgencyOrAdmin(agency)
-            ? Ok(await reportService.GetAgencyReportsAsync(agency, ct))
-            : StatusCode(StatusCodes.Status403Forbidden, new { message = $"Access denied. Only {agency} personnel or LDRRMO Administrators may view {agency} agency reports." });
+        agency == ResponderUnitType.None
+            ? (HttpContext?.Items["UserRole"] is UserRole role && role == UserRole.LDRRMO_Admin
+                ? BadRequest(new { message = "A valid operational agency (RHU, FIRE, PNP, LDRRMO) is required." })
+                : StatusCode(StatusCodes.Status403Forbidden, new { message = "Access denied. Agency 'None' is not permitted for non-admin personnel." }))
+            : IsAuthorizedAgencyOrAdmin(agency)
+                ? Ok(await reportService.GetAgencyReportsAsync(agency, ct))
+                : StatusCode(StatusCodes.Status403Forbidden, new { message = $"Access denied. Only {agency} personnel or LDRRMO Administrators may view {agency} agency reports." });
 
     [HttpGet("{id:guid}/image")]
     public async Task<IActionResult> GetReportImageAsync(Guid id, CancellationToken ct)
     {
+        if (HttpContext?.Items["UserRole"] is not UserRole)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only view images of your own reports." });
+
         string? path = await reportService.GetReportImagePathAsync(id, ct);
+        if (string.IsNullOrWhiteSpace(path) ||
+            !CaptureStorageHelper.IsPathWithinAllowedRoots(path) ||
+            !System.IO.File.Exists(path))
+            return NotFound(new { message = "No image is attached to this report." });
+
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(path, ct);
         return MediaStreamResponseHelper.CreateBytesOrRangeResponse(HttpContext, bytes, contentType);
     }
 
     [HttpGet("{id:guid}/evidences")]
-    public async Task<IActionResult> GetReportEvidencesAsync(Guid id, CancellationToken ct) =>
-        CurrentUserId == Guid.Empty && HttpContext?.Items["UserRole"] is not UserRole
-            ? Unauthorized(new { message = "Authentication session required." })
-            : Ok(await reportService.GetReportEvidencesAsync(id, ct));
+    public async Task<IActionResult> GetReportEvidencesAsync(Guid id, CancellationToken ct)
+    {
+        if (HttpContext?.Items["UserRole"] is not UserRole)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only view evidences of your own reports." });
+
+        return Ok(await reportService.GetReportEvidencesAsync(id, ct));
+    }
 
     [HttpPost("{id:guid}/evidences")]
     public async Task<IActionResult> AddReportEvidenceAsync(Guid id, [FromBody] CreateReportEvidenceRequest request, CancellationToken ct) =>
@@ -103,8 +133,18 @@ public class ReportsController(
     [HttpGet("{reportId:guid}/evidences/{evidenceId:guid}")]
     public async Task<IActionResult> GetReportEvidenceFileAsync(Guid reportId, Guid evidenceId, CancellationToken ct)
     {
+        if (HttpContext?.Items["UserRole"] is not UserRole)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!await CallerMayAccessReportAsync(reportId, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only view evidences of your own reports." });
+
         ReportEvidenceRecord? evidence = await reportService.GetReportEvidenceRecordAsync(reportId, evidenceId, ct);
-        if (evidence is null) return NotFound(new { message = "Evidence record not found." });
+        if (evidence is null ||
+            string.IsNullOrWhiteSpace(evidence.FilePath) ||
+            !CaptureStorageHelper.IsPathWithinAllowedRoots(evidence.FilePath) ||
+            !System.IO.File.Exists(evidence.FilePath))
+            return NotFound(new { message = "Evidence record not found." });
 
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(evidence.FilePath, ct);
         return MediaStreamResponseHelper.CreateBytesOrRangeResponse(HttpContext, bytes, contentType);
@@ -115,21 +155,35 @@ public class ReportsController(
         Ok(await reportService.GetReportFeedbackAsync(id, ct));
 
     [HttpPost("{id:guid}/feedback")]
-    public async Task<IActionResult> SubmitReportFeedbackAsync(Guid id, [FromBody] SubmitReportFeedbackRequest request, CancellationToken ct) =>
-        CurrentUserId == Guid.Empty
-            ? Unauthorized(new { message = "Authentication required to submit feedback." })
-            : await reportService.SubmitReportFeedbackAsync(id, CurrentUserId, request, ct) switch
-            {
-                { NotFound: true, Error: var err } => NotFound(new { message = err }),
-                { Success: false, Error: var err } => BadRequest(new { message = err }),
-                { Feedback: var feedback } => Ok(feedback)
-            };
+    public async Task<IActionResult> SubmitReportFeedbackAsync(Guid id, [FromBody] SubmitReportFeedbackRequest request, CancellationToken ct)
+    {
+        if (CurrentUserId == Guid.Empty)
+            return Unauthorized(new { message = "Authentication required to submit feedback." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only submit feedback on your own reports." });
+
+        return await reportService.SubmitReportFeedbackAsync(id, CurrentUserId, request, ct) switch
+        {
+            { NotFound: true, Error: var err } => NotFound(new { message = err }),
+            { Success: false, Error: var err } => BadRequest(new { message = err }),
+            { Feedback: var feedback } => Ok(feedback)
+        };
+    }
 
     [HttpPost("{id:guid}/beacon")]
-    public async Task<IActionResult> PostDistressBeaconAsync(Guid id, [FromBody] DistressBeaconRequest beacon, CancellationToken ct) =>
-        await reportService.RecordDistressBeaconAsync(id, beacon, ct)
+    public async Task<IActionResult> PostDistressBeaconAsync(Guid id, [FromBody] DistressBeaconRequest beacon, CancellationToken ct)
+    {
+        if (CurrentUserId == Guid.Empty)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for your own reports." });
+
+        return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
             ? Ok(new { message = "Distress beacon recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })
             : NotFound();
+    }
 
     [HttpPost("{id:guid}/ai-auto-approve")]
     public async Task<IActionResult> AiAutoApproveReportAsync(Guid id, CancellationToken ct) =>
@@ -235,10 +289,25 @@ public class ReportsController(
         return (unit, name);
     }
 
+    private async Task<bool> CallerMayAccessReportAsync(Guid reportId, CancellationToken ct)
+    {
+        if (HttpContext?.Items["UserRole"] is not UserRole role)
+            return false;
+
+        if (role == UserRole.LDRRMO_Admin || role == UserRole.Responder)
+            return true;
+
+        if (role != UserRole.Civilian || CurrentUserId == Guid.Empty)
+            return false;
+
+        List<ReportResponse> mine = await reportService.GetMyReportsAsync(CurrentUserId, ct);
+        return mine.Any(r => r.Id == reportId);
+    }
+
     private bool IsAuthorizedAgencyOrAdmin(ResponderUnitType agency) =>
         HttpContext?.Items["UserRole"] is UserRole role
         && (role == UserRole.LDRRMO_Admin
-            || (role == UserRole.Responder && HttpContext.Items["UserUnit"] is ResponderUnitType unit && (unit == agency || agency == ResponderUnitType.None)));
+            || (role == UserRole.Responder && HttpContext.Items["UserUnit"] is ResponderUnitType unit && unit == agency && agency != ResponderUnitType.None));
 
     private bool IsAuthorizedResponderOrAdmin() =>
         HttpContext?.Items["UserRole"] is UserRole role

@@ -48,17 +48,31 @@ export const getAuthToken = (): string | null => {
       }
     }
 
-    // 4. General fallback local storage
     if (port) {
       const portToken = localStorage.getItem(`resqtrack_token_${port}`);
       if (portToken && portToken.trim() !== '') {
         return portToken;
       }
-    }
-
-    const localToken = localStorage.getItem('resqtrack_token');
-    if (localToken && localToken.trim() !== '') {
-      return localToken;
+      const localToken = localStorage.getItem('resqtrack_token');
+      if (localToken && localToken.trim() !== '') {
+        return localToken;
+      }
+    } else {
+      // 4. Standard port (80/443 where window.location.port === ''):
+      // Fallback across role-port keys and resqtrack_token only when unambiguous.
+      const fallbackKeys = [
+        'resqtrack_token_1998',
+        'resqtrack_token_1997',
+        'resqtrack_token_1996',
+        'resqtrack_token'
+      ];
+      const candidates = fallbackKeys
+        .map((key) => (localStorage.getItem(key) || '').trim())
+        .filter((val) => val !== '');
+      const uniqueCandidates = Array.from(new Set(candidates));
+      if (uniqueCandidates.length === 1) {
+        return uniqueCandidates[0];
+      }
     }
   } catch {
     // Storage access safeguard
@@ -128,13 +142,50 @@ export const requestJson = async <T>(url: string, options: RequestInit = {}): Pr
   }
 
   const contentType = response.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await response.json() : null;
+  const isJsonResponse =
+    contentType.includes('application/json') || contentType.includes('application/problem+json');
+  const data = isJsonResponse ? await response.json().catch(() => null) : null;
 
   if (!response.ok) {
-    const payload = data as { message?: string; error?: string; detail?: string } | null;
-    let errorMsg = payload?.message || payload?.error || payload?.detail;
+    const payload = data as {
+      message?: string;
+      error?: string;
+      detail?: string;
+      title?: string;
+      errors?: Record<string, string[] | string>;
+    } | null;
+
+    const validationMessages: string[] = [];
+    if (payload?.errors && typeof payload.errors === 'object') {
+      for (const value of Object.values(payload.errors)) {
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (typeof item === 'string' && item.trim() !== '') {
+              validationMessages.push(item.trim());
+            }
+          }
+        } else if (typeof value === 'string' && value.trim() !== '') {
+          validationMessages.push(value.trim());
+        }
+      }
+    }
+
+    const baseMessage = payload?.message || payload?.error || payload?.detail || payload?.title;
+    let errorMsg: string | undefined;
+    if (validationMessages.length > 0) {
+      const joinedValidation = validationMessages.join('; ');
+      errorMsg =
+        baseMessage && !joinedValidation.includes(baseMessage)
+          ? `${baseMessage}: ${joinedValidation}`
+          : joinedValidation;
+    } else {
+      errorMsg = baseMessage;
+    }
+
     if (!errorMsg) {
-      if (response.status === 502 || response.status === 503) {
+      if (response.status === 401) {
+        errorMsg = 'Session expired or unauthorized. Please sign in again.';
+      } else if (response.status === 502 || response.status === 503) {
         errorMsg = 'Backend API is unreachable on port 1999. Please launch the backend with ".\\start.ps1 start".';
       } else {
         errorMsg = `HTTP error ${response.status}`;

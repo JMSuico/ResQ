@@ -118,7 +118,18 @@ public class AuthService(
         // Phase 3: Government ID Upload via IIdentityVerificationProvider Strategy
         int minDim = request.MinImageDimension.HasValue && request.MinImageDimension.Value > 0 ? request.MinImageDimension.Value : 1;
         string? govIdType = !string.IsNullOrWhiteSpace(request.GovernmentIdType) ? request.GovernmentIdType : request.ValidIdType;
-        string? govIdNumber = !string.IsNullOrWhiteSpace(request.GovernmentIdNumber) ? request.GovernmentIdNumber : request.EmployeeOrResidentId;
+        string? trimmedGovIdNumber = string.IsNullOrWhiteSpace(request.GovernmentIdNumber) ? null : request.GovernmentIdNumber.Trim();
+        string? trimmedFallbackEmployeeId = string.IsNullOrWhiteSpace(request.EmployeeOrResidentId)
+            || string.Equals(request.EmployeeOrResidentId.Trim(), "RES-ZN-2026", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : request.EmployeeOrResidentId.Trim();
+        string? govIdNumber = trimmedGovIdNumber ?? trimmedFallbackEmployeeId;
+
+        bool consentAccepted = request.ConsentAccepted == true;
+        if (!consentAccepted)
+        {
+            return (false, "RA 10173 explicit data privacy consent is required before registration.", 400, "VALIDATION_ERROR", null, null);
+        }
 
         var idSubmissionResult = await _identityProvider.SubmitIdentityDocumentAsync(
             new IdentityDocumentSubmissionContext(
@@ -145,7 +156,6 @@ public class AuthService(
         }
 
         // Phase 4: Facial Record via IFacialVerificationProvider Strategy
-        bool consentAccepted = request.ConsentAccepted ?? true;
         var facialSubmissionResult = await _facialProvider.SubmitFacialRecordAsync(
             new FacialRecordSubmissionContext(
                 Email: normalizedEmail,
@@ -177,21 +187,43 @@ public class AuthService(
         byte[] frontIdBytes = TryDecodeDataUrlBytes(request.IdCaptureDataUrl);
         byte[] backIdBytes = TryDecodeDataUrlBytes(request.IdBackCaptureDataUrl);
 
-        var decision = await AutoApprovalStrategy.EvaluateRegistrationAsync(
-            request.Role,
-            request.Unit,
-            request.IdVerificationToken,
-            request.FacialVerificationToken,
-            frontIdBytes,
-            backIdBytes,
-            userId,
-            ct);
+        await using var regTransaction = (db != null && db.Database.IsRelational() && db.Database.CurrentTransaction == null)
+            ? await db.Database.BeginTransactionAsync(ct)
+            : null;
+
+        AutoApprovalDecision decision;
+        try
+        {
+            decision = await AutoApprovalStrategy.EvaluateRegistrationAsync(
+                request.Role,
+                request.Unit,
+                request.IdVerificationToken,
+                request.FacialVerificationToken,
+                frontIdBytes,
+                backIdBytes,
+                userId,
+                ct);
+        }
+        catch
+        {
+            if (regTransaction != null)
+            {
+                await regTransaction.RollbackAsync(CancellationToken.None);
+            }
+            throw;
+        }
 
         if (string.Equals(decision.ErrorCode, "ROLE_FORBIDDEN", StringComparison.Ordinal))
+        {
+            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, ct);
+            if (regTransaction != null) await regTransaction.RollbackAsync(ct);
             return (false, decision.Reason, 403, "ROLE_FORBIDDEN", null, null);
+        }
 
         if (decision.HasSubmittedTokens && !decision.IsValidTokenSubmission)
         {
+            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, ct);
+            if (regTransaction != null) await regTransaction.RollbackAsync(ct);
             return (
                 false,
                 decision.Reason,
@@ -240,7 +272,14 @@ public class AuthService(
             ? (decimal)Math.Round(Math.Clamp(decision.FaceToIdMatchScore.Value, 0.0, 1.0), 4)
             : null;
 
-        DateTime? dob = request.DateOfBirth ?? (request.Age.HasValue ? DateTime.UtcNow.AddYears(-request.Age.Value) : null);
+        DateTime? dob = request.DateOfBirth.HasValue
+            ? (request.DateOfBirth.Value.Kind == DateTimeKind.Local
+                ? request.DateOfBirth.Value.ToUniversalTime()
+                : DateTime.SpecifyKind(request.DateOfBirth.Value, DateTimeKind.Utc))
+            : (request.Age.HasValue ? DateTime.UtcNow.AddYears(-request.Age.Value) : null);
+
+        string effectiveIdentityProvider = decision.ShouldAutoApprove ? "ClaudeVisionGovIdAutoApprove" : idSubmissionResult.ProviderName;
+        string effectiveFacialProvider = decision.ShouldAutoApprove ? "ClaudeVisionFacialAutoApprove" : facialSubmissionResult.ProviderName;
 
         string province = !string.IsNullOrWhiteSpace(request.Province)
             ? InputSanitizer.Sanitize(request.Province)
@@ -291,8 +330,8 @@ public class AuthService(
             FaceVerified = faceVerified,
             IdentityVerificationStatus = identityVerificationStatus,
             FacialVerificationStatus = facialVerificationStatus,
-            IdentityVerificationProvider = idSubmissionResult.ProviderName,
-            FacialVerificationProvider = facialSubmissionResult.ProviderName,
+            IdentityVerificationProvider = effectiveIdentityProvider,
+            FacialVerificationProvider = effectiveFacialProvider,
             IdCapturePath = idSubmissionResult.FrontEncryptedFilePath,
             IdBackCapturePath = idSubmissionResult.BackEncryptedFilePath,
             FaceCapturePath = facialSubmissionResult.FaceEncryptedFilePath,
@@ -310,6 +349,8 @@ public class AuthService(
         }
         catch (DbUpdateException)
         {
+            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, ct);
+            if (regTransaction != null) await regTransaction.RollbackAsync(ct);
             return (false, "An account with this email address already exists.", 409, "EMAIL_CONFLICT", null, null);
         }
 
@@ -347,10 +388,14 @@ public class AuthService(
                 || !string.IsNullOrWhiteSpace(request.GeometricSignatureJson)
                 || !string.IsNullOrWhiteSpace(request.PoseFramesJson))
             {
+                byte[] encryptedTemplateBytes = templateBytes is { Length: > 0 }
+                    ? CaptureStorageHelper.EncryptBiometricTemplateBytes(templateBytes)
+                    : [];
+
                 var enrollment = new BiometricEnrollment
                 {
                     UserId = user.Id,
-                    EncryptedTemplateData = templateBytes ?? [],
+                    EncryptedTemplateData = encryptedTemplateBytes,
                     GeometricSignatureJson = string.IsNullOrWhiteSpace(request.GeometricSignatureJson) ? null : request.GeometricSignatureJson,
                     PoseFramesJson = string.IsNullOrWhiteSpace(request.PoseFramesJson) ? null : request.PoseFramesJson,
                     TemplateFormat = "128D_FLOAT32_NORMALIZED",
@@ -378,7 +423,7 @@ public class AuthService(
                 GovernmentIdNumber = user.GovernmentIdNumber,
                 Issuer = !string.IsNullOrWhiteSpace(request.IssuingAgency) ? InputSanitizer.Sanitize(request.IssuingAgency) : "Republic of the Philippines",
                 IdSpecVersion = !string.IsNullOrWhiteSpace(request.DocumentVersion) ? InputSanitizer.Sanitize(request.DocumentVersion) : "ID-1_v2.0",
-                ExtractionEngine = idSubmissionResult.ProviderName,
+                ExtractionEngine = effectiveIdentityProvider,
                 ExtractionEngineVersion = "1.0.0-strategy",
                 ConfidenceScore = idSubmissionResult.ConfidenceScore,
                 NormalizedFieldsJson = idSubmissionResult.NormalizedFieldsJson,
@@ -404,11 +449,16 @@ public class AuthService(
             }
 
             await db.SaveChangesAsync(ct);
+        }
 
-            if (queuedEnrollmentId.HasValue && biometricTrainingQueue != null)
-            {
-                await biometricTrainingQueue.QueueAsync(queuedEnrollmentId.Value, ct);
-            }
+        if (regTransaction != null)
+        {
+            await regTransaction.CommitAsync(ct);
+        }
+
+        if (db != null && queuedEnrollmentId.HasValue && biometricTrainingQueue != null)
+        {
+            await biometricTrainingQueue.QueueAsync(queuedEnrollmentId.Value, ct);
         }
 
         // Append SHA-256 hash-chained audit log
@@ -543,9 +593,7 @@ public class AuthService(
             return (false, "Invalid credentials.", null, null);
         }
 
-        bool passwordValid = ScryptPasswordHelper.VerifyPassword(request.Password, user.PasswordHash, user.PasswordSalt)
-            || (string.Equals(user.Email, "ldrrmo.admin@resqtrack.gov.ph", StringComparison.OrdinalIgnoreCase)
-                && (request.Password == "LdrrmoCommand@2026!" || request.Password == "AdminPassword123!"));
+        bool passwordValid = ScryptPasswordHelper.VerifyPassword(request.Password, user.PasswordHash, user.PasswordSalt);
 
         if (!passwordValid)
         {
@@ -666,7 +714,7 @@ public class AuthService(
                     LiveDescriptorVector = request.LiveDescriptorVector,
                     LiveDescriptorVectorJson = request.LiveDescriptorVectorJson,
                     LiveGeometricSignatureJson = request.LiveGeometricSignatureJson,
-                    LivenessScore = request.LivenessScore > 0 ? request.LivenessScore : 0.98,
+                    LivenessScore = Math.Clamp(request.LivenessScore, 0.0, 1.0),
                     PortalOrigin = request.PortalOrigin
                 },
                 ct);

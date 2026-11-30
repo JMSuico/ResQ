@@ -363,10 +363,18 @@ public class SharedGovIdForensicsEvaluator(
                 attempt.HttpStatusCode,
                 attempt.ModelUsed);
 
+            bool isClientPayloadError =
+                attempt.HttpStatusCode is 400 or 413 or 415 or 422 &&
+                !string.Equals(attempt.ErrorCode, "CLAUDE_API_KEY_MISSING", StringComparison.OrdinalIgnoreCase);
+
             return BuildFailureResult(
-                errorCode: "PROVIDER_UNAVAILABLE",
-                errorMessage: attempt.ErrorMessage ?? "Claude Vision verification service is unavailable; proceed with pending manual review.",
-                authenticityVerdict: "PROVIDER_UNAVAILABLE",
+                errorCode: isClientPayloadError
+                    ? (attempt.ErrorCode ?? "UNREADABLE_OR_BLANK_IMAGE")
+                    : "PROVIDER_UNAVAILABLE",
+                errorMessage: attempt.ErrorMessage ?? (isClientPayloadError
+                    ? "The uploaded Government ID image payload could not be decoded cleanly by AI Vision. Upload a crisp JPEG or PNG image."
+                    : "Claude Vision verification service is unavailable; proceed with pending manual review."),
+                authenticityVerdict: isClientPayloadError ? "UNREADABLE_OR_BLANK" : "PROVIDER_UNAVAILABLE",
                 detectedIdType: null,
                 detectedIdLabel: null,
                 matchesSelectedIdType: true,
@@ -374,7 +382,7 @@ public class SharedGovIdForensicsEvaluator(
                 backSlotSide: null,
                 areSidesIdentical: false,
                 imagePairSha256: pairSha,
-                requiresPendingManualReview: true,
+                requiresPendingManualReview: !isClientPayloadError,
                 providerUsed: attempt.ModelUsed,
                 modelUsed: attempt.ModelUsed,
                 roboflowDetection: rfDetection);
@@ -595,6 +603,26 @@ public class SharedGovIdForensicsEvaluator(
                     frontSlotSide,
                     backSlotSide,
                     areSidesIdentical: true,
+                    imagePairSha256,
+                    false,
+                    provider,
+                    provider,
+                    authenticityReason);
+            }
+
+            if (string.Equals(frontSlotSide, "UNKNOWN", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(authenticityVerdict, "VERIFIED_GENUINE", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildFailureResult(
+                    "WRONG_ID_SIDE_FRONT_EXPECTED",
+                    reportedErrorMessage ?? "Invalid Government ID: The Front ID slot could not be confirmed as the Front side of a physical Government ID.",
+                    authenticityVerdict ?? "WRONG_ID_SIDE",
+                    detectedIdType,
+                    detectedIdLabel,
+                    explicitMatchesSelectedType ?? true,
+                    frontSlotSide,
+                    backSlotSide,
+                    false,
                     imagePairSha256,
                     false,
                     provider,
@@ -1586,10 +1614,14 @@ public class ClaudeFaceToGovIdMatchStrategy(
         }
 
         RoboflowWorkflowDetectionResult? rfFaceDetection = null;
+        RoboflowWorkflowDetectionResult? rfIdPortraitDetection = null;
         try
         {
             rfFaceDetection = await _roboflowWorkflowStrategy.DetectFaceAsync(
                 new RoboflowWorkflowImageInput(input.LiveFacialBytes, input.LiveFacialMimeType),
+                ct);
+            rfIdPortraitDetection = await _roboflowWorkflowStrategy.DetectFaceAsync(
+                new RoboflowWorkflowImageInput(input.FrontIdBytes, input.FrontIdMimeType),
                 ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1605,6 +1637,13 @@ public class ClaudeFaceToGovIdMatchStrategy(
             "FACE_DETECTION",
             null,
             rfFaceDetection);
+
+        if (rfIdPortraitDetection is { Predictions.Count: > 0 } &&
+            rfIdPortraitDetection.Predictions.OrderByDescending(p => p.Confidence).FirstOrDefault() is { } topIdFace)
+        {
+            faceDatasetContext +=
+                $"\nDetected Front ID portrait bounding box ROI (class={topIdFace.ClassName}, conf={topIdFace.Confidence:F2}, center=({topIdFace.X:F0},{topIdFace.Y:F0}), size={topIdFace.Width:F0}x{topIdFace.Height:F0}).";
+        }
 
         string systemPromptText = string.IsNullOrWhiteSpace(faceDatasetContext)
             ? BuildBiometricMatchSystemPrompt()

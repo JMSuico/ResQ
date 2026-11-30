@@ -16,7 +16,9 @@ export interface LayoutWrappersProps {
   defaultUnit?: string;
 }
 
-const getTabSession = (): {
+interface TabSessionRecord {
+  userId?: string;
+  id?: string;
   unit?: string;
   fullName?: string;
   displayName?: string;
@@ -25,28 +27,30 @@ const getTabSession = (): {
   role?: string;
   status?: string;
   faceVerified?: boolean;
-} | null => {
+}
+
+const getTabSession = (): TabSessionRecord | null => {
   if (typeof window === 'undefined') return null;
   try {
     // 1. Tab-isolated session storage (Guarantees independent sessions across tabs)
     const tabRaw = sessionStorage.getItem('resqtrack_session') || sessionStorage.getItem('resqtrack_user');
-    if (tabRaw) return JSON.parse(tabRaw) as { unit?: string; fullName?: string; displayName?: string; employeeOrResidentId?: string; employeeId?: string; role?: string; status?: string; faceVerified?: boolean };
+    if (tabRaw) return JSON.parse(tabRaw) as TabSessionRecord;
 
     // 2. Active tab unit-specific local storage
     const tabUnit = (sessionStorage.getItem('resqtrack_unit') || '').toLowerCase().trim();
     if (tabUnit && tabUnit !== 'none') {
       const unitRaw = localStorage.getItem(`resqtrack_session_${tabUnit}`) || localStorage.getItem(`resqtrack_user_${tabUnit}`);
-      if (unitRaw) return JSON.parse(unitRaw) as { unit?: string; fullName?: string; displayName?: string; employeeOrResidentId?: string; employeeId?: string; role?: string; status?: string; faceVerified?: boolean };
+      if (unitRaw) return JSON.parse(unitRaw) as TabSessionRecord;
     }
 
     const port = window.location.port || '1997';
     if (port === '1996') {
       const adminRaw = localStorage.getItem('resqtrack_session_1996') || localStorage.getItem('resqtrack_user_1996');
-      if (adminRaw) return JSON.parse(adminRaw) as { unit?: string; fullName?: string; displayName?: string; employeeOrResidentId?: string; employeeId?: string; role?: string; status?: string; faceVerified?: boolean };
+      if (adminRaw) return JSON.parse(adminRaw) as TabSessionRecord;
     } else {
       const portRaw = localStorage.getItem(`resqtrack_session_${port}`) || localStorage.getItem(`resqtrack_user_${port}`);
       if (portRaw) {
-        const parsed = JSON.parse(portRaw) as { unit?: string; fullName?: string; displayName?: string; employeeOrResidentId?: string; employeeId?: string; role?: string; status?: string; faceVerified?: boolean };
+        const parsed = JSON.parse(portRaw) as TabSessionRecord;
         if (!(parsed.role || '').toLowerCase().includes('admin')) {
           return parsed;
         }
@@ -82,6 +86,8 @@ export const LayoutWrappers: React.FC<LayoutWrappersProps> = ({
   const user = {
     name: tabSession?.displayName || tabSession?.fullName || session?.displayName || session?.fullName || (isAdmin ? 'LDRRMO Commander' : 'Active Duty Officer'),
     id: tabSession?.employeeOrResidentId || tabSession?.employeeId || session?.employeeOrResidentId || session?.employeeId || '-',
+    userId: tabSession?.userId || session?.userId || '',
+    email: session?.email || '',
     role: activeRole,
     unit: activeUnit,
     status: tabSession?.status || session?.status || 'Verified',
@@ -125,13 +131,8 @@ export const AdminLayout: React.FC = () => {
   const activeRole = (tabSession?.role || session?.role || '').toLowerCase();
   const isAdmin = activeRole.includes('admin') || activeRole.includes('ldrrmo') || activeRole === '1';
 
-  if (currentPort === '1996') {
-    if (!isAdmin) {
-      return <Navigate to="/admin/login" replace />;
-    }
-  } else if (currentPort === '1997' || currentPort === '1998') {
-    // Unified dev mode fallback: Allow direct rendering of Admin Executive Command
-    return <LayoutWrappers defaultRole="LDRRMO_Admin" defaultUnit="LDRRMO" />;
+  if (!isAdmin) {
+    return <Navigate to={currentPort === '1996' ? '/admin/login' : '/login'} replace />;
   }
 
   return <LayoutWrappers defaultRole="LDRRMO_Admin" defaultUnit="LDRRMO" />;
@@ -140,10 +141,26 @@ export const AdminLayout: React.FC = () => {
 export { ResponderLayout } from './ResponderLayout';
 
 export const CivilianLayout: React.FC = () => {
+  const { session } = useSession();
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
+  const tabSession = getTabSession();
+
   if (currentPort === '1996') {
     return <Navigate to="/admin/login" replace />;
   }
+
+  const activeRole = (tabSession?.role || session?.role || '').toString().toLowerCase();
+  const isAuthorizedCivilianView =
+    activeRole.includes('civilian') ||
+    activeRole === '3' ||
+    activeRole.includes('admin') ||
+    activeRole.includes('ldrrmo') ||
+    activeRole === '1';
+
+  if (!isAuthorizedCivilianView) {
+    return <Navigate to="/login" replace />;
+  }
+
   return <LayoutWrappers defaultRole="Civilian" defaultUnit="None" />;
 };
 

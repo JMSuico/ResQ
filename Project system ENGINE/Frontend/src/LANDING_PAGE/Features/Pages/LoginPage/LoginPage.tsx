@@ -131,9 +131,9 @@ export const LoginPage: FC = () => {
     const rawRole = (sessionUser?.role ?? '').toString().toLowerCase();
     const rawUnit = (sessionUser?.unit ?? '').toString();
 
-    const isLdrrmo = rawRole.includes('admin') || rawRole.includes('ldrrmo') || rawRole === '0';
-    const isResp = rawRole.includes('responder') || rawRole === '1';
-    const isCiv = rawRole.includes('civilian') || rawRole === '2';
+    const isLdrrmo = rawRole.includes('admin') || rawRole.includes('ldrrmo') || rawRole === '1';
+    const isResp = rawRole.includes('responder') || rawRole === '2';
+    const isCiv = rawRole.includes('civilian') || rawRole === '3';
 
     const okMsg = isLdrrmo
       ? 'LDRRMO Executive Command clearance verified. Redirecting to Command Console…'

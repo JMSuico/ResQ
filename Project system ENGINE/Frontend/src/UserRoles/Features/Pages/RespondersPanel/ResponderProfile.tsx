@@ -176,7 +176,7 @@ export const ResponderProfile: React.FC = () => {
   const handleResetAvatar = async () => {
     setAvatarUrl(null);
     try {
-      await updateOwnProfile({ avatarDataUrl: null });
+      await updateOwnProfile({ avatarDataUrl: null, clearAvatar: true });
       window.dispatchEvent(
         new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: null } })
       );

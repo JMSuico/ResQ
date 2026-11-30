@@ -16,7 +16,8 @@ public class TriageService(
     IDutyUnitRepository unitRepo,
     IIncidentFixtureRepository fixtureRepo,
     IAuditLogRepository auditRepo,
-    IUserRepository userRepo) : ITriageService
+    IUserRepository userRepo,
+    IAlertRepository? alertRepo = null) : ITriageService
 {
     public async Task<List<IncidentFixtureResponse>> GetActiveFixturesAsync(CancellationToken ct = default) =>
         (await fixtureRepo.GetAllActiveAsync(ct)).Select(f => new IncidentFixtureResponse(
@@ -28,10 +29,11 @@ public class TriageService(
         var report = await reportRepo.GetByIdAsync(reportId, ct);
         if (report == null) return (false, "Report not found.");
 
+        DateTime utcNow = DateTime.UtcNow;
         report.Status = request.Status;
         if (request.Status == ReportStatus.Verified)
         {
-            report.VerifiedAt ??= DateTime.UtcNow;
+            report.VerifiedAt ??= utcNow;
             report.RequiresManualVerification = false;
         }
         if (adminId != Guid.Empty)
@@ -45,16 +47,21 @@ public class TriageService(
                 ? request.AdminNote.Trim()
                 : $"{report.Note} | Note: {request.AdminNote.Trim()}";
 
-        if (request.Status == ReportStatus.Resolved || request.Status == ReportStatus.Closed)
+        if (request.Status is ReportStatus.Responded or ReportStatus.Resolved or ReportStatus.Closed)
         {
-            report.ResolvedAt ??= DateTime.UtcNow;
-            if (request.Status == ReportStatus.Closed)
-                report.ClosedAt ??= DateTime.UtcNow;
+            report.ResolvedAt ??= utcNow;
+            if (request.Status is ReportStatus.Resolved or ReportStatus.Closed)
+            {
+                report.ClosedAt ??= utcNow;
+                report.ClosureApprovalMode ??= "ADMIN_TRIAGE";
+            }
             if (report.AllocatedUnitId.HasValue)
                 await unitRepo.UpdateStatusAsync(report.AllocatedUnitId.Value, DutyStatus.OnDuty, ct);
         }
 
         await reportRepo.UpdateAsync(report, ct);
+        if (alertRepo is not null)
+            await alertRepo.ResetReadStatesForReportAsync(reportId, ct);
 
         // Audit Log
         string prevHash = await auditRepo.GetLatestHashAsync(ct);
@@ -82,6 +89,9 @@ public class TriageService(
         var report = await reportRepo.GetByIdAsync(reportId, ct);
         if (report == null) return (false, "Report not found.");
 
+        if (report.Status is ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected)
+            return (false, $"Cannot allocate a unit to a report that is already {report.Status}.");
+
         var unit = await unitRepo.GetByIdAsync(unitId, ct);
         if (unit == null)
         {
@@ -90,10 +100,11 @@ public class TriageService(
             {
                 unit = (await unitRepo.GetAllAsync(ct)).FirstOrDefault(u => u.Agency == user.Unit);
             }
-            unit ??= (await unitRepo.GetAllAsync(ct)).FirstOrDefault();
         }
-        if (unit == null) return (false, "Duty unit not found.");
+        if (unit == null) throw new KeyNotFoundException("Duty unit not found.");
+        if (unit.Status == DutyStatus.OffDuty) throw new InvalidOperationException($"Duty unit {unit.UnitCode} is currently OffDuty.");
 
+        Guid? previousUnitId = report.AllocatedUnitId;
         report.AllocatedUnitId = unit.Id;
         report.AllocatedUnitCode = unit.UnitCode;
         report.Status = ReportStatus.Allocated;
@@ -101,7 +112,13 @@ public class TriageService(
         report.RequiresManualVerification = false;
 
         await reportRepo.UpdateAsync(report, ct);
+        if (previousUnitId.HasValue && previousUnitId.Value != unit.Id)
+        {
+            await unitRepo.UpdateStatusAsync(previousUnitId.Value, DutyStatus.OnDuty, ct);
+        }
         await unitRepo.UpdateStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+        if (alertRepo is not null)
+            await alertRepo.ResetReadStatesForReportAsync(reportId, ct);
 
         // Audit Log
         string prevHash = await auditRepo.GetLatestHashAsync(ct);

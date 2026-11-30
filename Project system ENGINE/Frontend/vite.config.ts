@@ -32,8 +32,8 @@ export default defineConfig({
         target: backendTarget,
         changeOrigin: true,
         secure: false,
-        timeout: 30000,
-        proxyTimeout: 30000,
+        timeout: 120000,
+        proxyTimeout: 120000,
         configure: (proxy) => {
           proxy.on('error', (err: Error & { code?: string }, req: IncomingMessage, res: ServerResponse | unknown) => {
             const reqUrl = req?.url || '';

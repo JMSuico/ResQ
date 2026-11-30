@@ -182,6 +182,10 @@ public static class StartupSchemaReconciler
                     [RequestedByUserId] UNIQUEIDENTIFIER NULL,
                     [RequestedByName] NVARCHAR(150) NOT NULL,
                     [RespondedByName] NVARCHAR(150) NULL,
+                    [IncidentId] UNIQUEIDENTIFIER NULL,
+                    [Category] NVARCHAR(64) NULL,
+                    [EvidenceUrl] NVARCHAR(500) NULL,
+                    [AllocatedUnitId] UNIQUEIDENTIFIER NULL,
                     [CreatedAtUtc] DATETIME2 NOT NULL,
                     [UpdatedAtUtc] DATETIME2 NOT NULL
                 );
@@ -192,6 +196,15 @@ public static class StartupSchemaReconciler
                 CREATE INDEX [IX_DispatchRequests_CreatedAtUtc] ON [dbo].[DispatchRequests]([CreatedAtUtc]);
             END
             """,
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'IncidentId') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [IncidentId] UNIQUEIDENTIFIER NULL;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'Category') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [Category] NVARCHAR(64) NULL;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'EvidenceUrl') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [EvidenceUrl] NVARCHAR(500) NULL;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'AllocatedUnitId') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [AllocatedUnitId] UNIQUEIDENTIFIER NULL;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'GpsAccuracyMeters') IS NULL ALTER TABLE [dbo].[Reports] ADD [GpsAccuracyMeters] FLOAT NULL;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'IsHardwareGeolocated') IS NULL ALTER TABLE [dbo].[Reports] ADD [IsHardwareGeolocated] BIT NOT NULL CONSTRAINT [DF_Reports_IsHardwareGeolocated] DEFAULT 0;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'IsBlurry') IS NULL ALTER TABLE [dbo].[Reports] ADD [IsBlurry] BIT NOT NULL CONSTRAINT [DF_Reports_IsBlurry] DEFAULT 0;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'RequiresManualVerification') IS NULL ALTER TABLE [dbo].[Reports] ADD [RequiresManualVerification] BIT NOT NULL CONSTRAINT [DF_Reports_RequiresManualVerification] DEFAULT 0;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'RecommendedAgencyUnit') IS NULL ALTER TABLE [dbo].[Reports] ADD [RecommendedAgencyUnit] NVARCHAR(50) NULL;",
             """
             IF OBJECT_ID(N'dbo.ReportEvidences', N'U') IS NULL
             BEGIN
@@ -236,7 +249,19 @@ public static class StartupSchemaReconciler
                 );
                 CREATE INDEX [IX_ReportFeedbacks_ReportId] ON [dbo].[ReportFeedbacks]([ReportId]);
                 CREATE INDEX [IX_ReportFeedbacks_UserId] ON [dbo].[ReportFeedbacks]([UserId]);
-                CREATE INDEX [IX_ReportFeedbacks_ReportId_UserId] ON [dbo].[ReportFeedbacks]([ReportId], [UserId]);
+                CREATE UNIQUE INDEX [IX_ReportFeedbacks_ReportId_UserId] ON [dbo].[ReportFeedbacks]([ReportId], [UserId]);
+            END
+            """,
+            """
+            IF EXISTS (
+                SELECT 1 FROM sys.indexes
+                WHERE name = N'IX_ReportFeedbacks_ReportId_UserId'
+                  AND object_id = OBJECT_ID(N'dbo.ReportFeedbacks')
+                  AND is_unique = 0
+            )
+            BEGIN
+                DROP INDEX [IX_ReportFeedbacks_ReportId_UserId] ON [dbo].[ReportFeedbacks];
+                CREATE UNIQUE INDEX [IX_ReportFeedbacks_ReportId_UserId] ON [dbo].[ReportFeedbacks]([ReportId], [UserId]);
             END
             """,
             """
@@ -411,6 +436,11 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"BiometricEnrollments\" ADD COLUMN IF NOT EXISTS \"TrainingCompletedAtUtc\" timestamp with time zone;",
             "ALTER TABLE IF EXISTS \"BiometricEnrollments\" ADD COLUMN IF NOT EXISTS \"TrainingNotes\" text;",
             "ALTER TABLE IF EXISTS \"BiometricEnrollments\" ADD COLUMN IF NOT EXISTS \"TrainedFrameCount\" integer NOT NULL DEFAULT 0;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"GpsAccuracyMeters\" double precision;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"IsHardwareGeolocated\" boolean NOT NULL DEFAULT false;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"IsBlurry\" boolean NOT NULL DEFAULT false;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"RequiresManualVerification\" boolean NOT NULL DEFAULT false;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"RecommendedAgencyUnit\" character varying(50);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"SubmittedIpAddress\" character varying(64);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"ReporterContactNumber\" character varying(40);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"RoboflowModelId\" character varying(120);",
@@ -471,6 +501,10 @@ public static class StartupSchemaReconciler
                 "RequestedByUserId" uuid NULL,
                 "RequestedByName" character varying(150) NOT NULL,
                 "RespondedByName" character varying(150) NULL,
+                "IncidentId" uuid NULL,
+                "Category" character varying(64) NULL,
+                "EvidenceUrl" character varying(500) NULL,
+                "AllocatedUnitId" uuid NULL,
                 "CreatedAtUtc" timestamp with time zone NOT NULL,
                 "UpdatedAtUtc" timestamp with time zone NOT NULL
             );
@@ -480,6 +514,10 @@ public static class StartupSchemaReconciler
             CREATE INDEX IF NOT EXISTS "IX_DispatchRequests_OriginUnit" ON "DispatchRequests"("OriginUnit");
             CREATE INDEX IF NOT EXISTS "IX_DispatchRequests_CreatedAtUtc" ON "DispatchRequests"("CreatedAtUtc");
             """,
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"IncidentId\" uuid;",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"Category\" character varying(64);",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"EvidenceUrl\" character varying(500);",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"AllocatedUnitId\" uuid;",
             """
             CREATE TABLE IF NOT EXISTS "ReportEvidences" (
                 "Id" uuid PRIMARY KEY,
@@ -519,7 +557,8 @@ public static class StartupSchemaReconciler
             );
             CREATE INDEX IF NOT EXISTS "IX_ReportFeedbacks_ReportId" ON "ReportFeedbacks"("ReportId");
             CREATE INDEX IF NOT EXISTS "IX_ReportFeedbacks_UserId" ON "ReportFeedbacks"("UserId");
-            CREATE INDEX IF NOT EXISTS "IX_ReportFeedbacks_ReportId_UserId" ON "ReportFeedbacks"("ReportId", "UserId");
+            DROP INDEX IF EXISTS "IX_ReportFeedbacks_ReportId_UserId";
+            CREATE UNIQUE INDEX IF NOT EXISTS "IX_ReportFeedbacks_ReportId_UserId" ON "ReportFeedbacks"("ReportId", "UserId");
             """,
             "UPDATE \"Reports\" SET \"Category\" = 1 WHERE \"Category\" < 1 OR \"Category\" > 4;",
             "UPDATE \"Reports\" SET \"Severity\" = 2 WHERE \"Severity\" < 1 OR \"Severity\" > 4;",

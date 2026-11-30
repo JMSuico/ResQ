@@ -136,7 +136,11 @@ public class RespondersService(
 
     private async Task<DutyUnit?> ResolveUnitByUserIdAsync(Guid userId, CancellationToken ct) =>
         await db.Users.FirstOrDefaultAsync(u => u.Id == userId, ct) is { } user
-            ? await db.DutyUnits.FirstOrDefaultAsync(d => d.Agency == user.Unit, ct)
+            ? await db.DutyUnits
+                .Where(d => d.Agency == user.Unit)
+                .OrderBy(d => d.Status == DutyStatus.OnDuty ? 0 : d.Status == DutyStatus.Standby ? 1 : 2)
+                .ThenBy(d => d.UnitCode)
+                .FirstOrDefaultAsync(ct)
             : null;
 
     private async Task<(bool Success, string? Error, DutyUnitResponse? Unit)> MutateDutyStatusAsync(DutyUnit unit, DutyStatus status, Guid? actorId, CancellationToken ct)
@@ -194,7 +198,14 @@ public class RespondersService(
     private async Task<(bool Success, string? Error, BlotterResponse? Blotter)> ExecuteBlotterSaveAsync(CreateBlotterRequest request, Guid? userId, CancellationToken ct)
     {
         var blotterNum = $"BLOTTER-{DateTime.UtcNow:yyyy}-{Guid.NewGuid().ToString()[..6].ToUpperInvariant()}";
-        var incidentTime = request.IncidentDateTime ?? DateTime.UtcNow;
+        var incidentTime = request.IncidentDateTime.HasValue
+            ? (request.IncidentDateTime.Value.Kind switch
+            {
+                DateTimeKind.Utc => request.IncidentDateTime.Value,
+                DateTimeKind.Local => request.IncidentDateTime.Value.ToUniversalTime(),
+                _ => DateTime.SpecifyKind(request.IncidentDateTime.Value, DateTimeKind.Utc)
+            })
+            : DateTime.UtcNow;
         var seal = ComputeBlotterSeal(blotterNum, incidentTime, request.NarrativeStatement, request.InvestigatingOfficerBadge ?? string.Empty);
 
         var entry = new PoliceBlotterEntry

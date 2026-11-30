@@ -175,6 +175,7 @@ const SmartRosterRouter: React.FC = () => {
 export const App: React.FC = () => {
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
   const isAdminPort = currentPort === '1996';
+  const isNonAdminDedicatedPort = currentPort === '1997' || currentPort === '1998';
 
   return (
     <BrowserRouter>
@@ -185,7 +186,7 @@ export const App: React.FC = () => {
           <Route path="/home" element={isAdminPort ? <AdminLoginPage /> : <LandingPage />} />
           <Route path="/landing" element={isAdminPort ? <AdminLoginPage /> : <LandingPage />} />
           <Route path="/login" element={isAdminPort ? <AdminLoginPage /> : <LoginPage />} />
-          <Route path="/admin/login" element={<AdminLoginPage />} />
+          <Route path="/admin/login" element={isNonAdminDedicatedPort ? <Navigate to="/login" replace /> : <AdminLoginPage />} />
           <Route path="/responder/login" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <LoginPage />} />
           <Route path="/civilian/login" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <LoginPage />} />
           <Route path="/register" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <RegisterPage />} />
@@ -200,7 +201,7 @@ export const App: React.FC = () => {
         <Route path="/submitted-reports" element={isAdminPort ? <Navigate to="/admin/submitted-reports" replace /> : <SmartDashboardRouter />} />
 
         {/* LDRRMO Admin Executive Command Portal (/admin/*) */}
-        <Route path="/admin" element={<AdminLayout />}>
+        <Route path="/admin" element={isNonAdminDedicatedPort ? <Navigate to="/login" replace /> : <AdminLayout />}>
           <Route index element={<Navigate to="/admin/dashboard" replace />} />
           <Route path="dashboard" element={<AdminDashboard />} />
           <Route path="strategic-map" element={<StrategicMapPage />} />

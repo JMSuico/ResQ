@@ -578,13 +578,26 @@ export const normalizeStandardDate = (raw: string): { readonly normalized: strin
     return { normalized: `${yyyy}-${mm}-${dd}`, valid: true };
   }
 
-  // Format 2: MM/DD/YYYY or DD/MM/YYYY
-  const dmy = cleaned.match(/\b(0?[1-9]|[12]\d|3[01])[-/.](0?[1-9]|1[0-2])[-/.]((?:19|20)\d{2})\b/);
+  // Format 2: DD/MM/YYYY or MM/DD/YYYY (disambiguate using component ranges > 12)
+  const dmy = cleaned.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.]((?:19|20)\d{2})\b/);
   if (dmy) {
+    const first = parseInt(dmy[1], 10);
+    const second = parseInt(dmy[2], 10);
     const yyyy = dmy[3];
-    const mm = dmy[2].padStart(2, '0');
-    const dd = dmy[1].padStart(2, '0');
-    return { normalized: `${yyyy}-${mm}-${dd}`, valid: true };
+    if (first >= 1 && first <= 31 && second >= 1 && second <= 31) {
+      let dd = first;
+      let mm = second;
+      if (second > 12 && first <= 12) {
+        mm = first;
+        dd = second;
+      }
+      if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+        return {
+          normalized: `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`,
+          valid: true
+        };
+      }
+    }
   }
 
   // Format 3: Month DD, YYYY or DD Month YYYY (e.g. JANUARY 15, 1995 or 15 JAN 1995)

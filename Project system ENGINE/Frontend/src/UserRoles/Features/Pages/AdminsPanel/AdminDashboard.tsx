@@ -21,7 +21,9 @@ import {
   Zap,
   Send,
   CheckCircle2,
-  MapPin
+  MapPin,
+  XCircle,
+  X
 } from 'lucide-react';
 import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
 import { getIncidentFixtures, allocateReportUnit, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
@@ -53,7 +55,7 @@ import {
   CLAY_SURFACE,
   CLAY_WELL,
   formatIncidentStatusBadge,
-  getStandbyAutoDispatch,
+  runStandbyAutoDispatch,
   type StandbyAutoDispatchOutput
 } from './Shared/adminCommandHelpers';
 
@@ -305,6 +307,7 @@ export const AdminDashboard: FC = () => {
   const [autoDispatchOutput, setAutoDispatchOutput] = useState<StandbyAutoDispatchOutput | null>(null);
   const [isAutoDispatchingId, setIsAutoDispatchingId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   // Time horizon dropdown filters for charts
   const [curveTimeHorizon, setCurveTimeHorizon] = useState<string>('24h');
@@ -396,8 +399,10 @@ export const AdminDashboard: FC = () => {
     let cancelled = false;
 
     const rankUnits = async () => {
-      const result = await getStandbyAutoDispatch(
+      const result = await runStandbyAutoDispatch(
         {
+          incidentId: 0,
+          targetReportId: focusedIncident.id,
           incidentLat: Number(focusedIncident.currentLatitude ?? focusedIncident.latitude ?? KATIPUNAN_BASE_COORDS.latitude),
           incidentLng: Number(focusedIncident.currentLongitude ?? focusedIncident.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
           incidentType: focusedIncident.category,
@@ -421,8 +426,10 @@ export const AdminDashboard: FC = () => {
   const handleOneClickAutoDispatch = async (inc: ReportItem, preferredUnitCode?: string): Promise<void> => {
     setIsAutoDispatchingId(inc.id);
     try {
-      const dispatchPlan = await getStandbyAutoDispatch(
+      const dispatchPlan = await runStandbyAutoDispatch(
         {
+          incidentId: 0,
+          targetReportId: inc.id,
           incidentLat: Number(inc.currentLatitude ?? inc.latitude ?? KATIPUNAN_BASE_COORDS.latitude),
           incidentLng: Number(inc.currentLongitude ?? inc.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
           incidentType: inc.category,
@@ -438,11 +445,14 @@ export const AdminDashboard: FC = () => {
         : dispatchPlan.selectedUnit;
 
       if (!chosenRanked) {
-        showToast('No available units found in range for auto-dispatch.');
+        const noUnitMsg = 'No available units found in range for auto-dispatch.';
+        setErrorBanner(noUnitMsg);
+        showToast(noUnitMsg);
         return;
       }
 
-      await allocateReportUnit(inc.id, chosenRanked.unit.id).catch(() => undefined);
+      await allocateReportUnit(inc.id, chosenRanked.unit.id);
+      setErrorBanner(null);
       setReports((prev) =>
         prev.map((r) =>
           r.id === inc.id
@@ -455,13 +465,31 @@ export const AdminDashboard: FC = () => {
             : r
         )
       );
-      try {
-        window.dispatchEvent(new CustomEvent('resqtrack:report'));
-      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: {
+            id: inc.id,
+            reportId: inc.id,
+            referenceCode: inc.referenceCode,
+            title: inc.title,
+            category: inc.category,
+            targetUnit: chosenRanked.unit.unitCode,
+            status: 'Allocated'
+          }
+        })
+      );
       showToast(
         `Auto-Dispatched ${chosenRanked.unit.unitCode} (${chosenRanked.distanceKm} km, ~${chosenRanked.etaMinutes}m ETA) to ${inc.referenceCode || inc.title}.`
       );
       await loadData();
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : `Failed to auto-dispatch unit to ${inc.referenceCode || inc.title}.`;
+      console.error('[AdminDashboard] Auto-dispatch error:', err);
+      setErrorBanner(errMsg);
+      showToast(errMsg);
     } finally {
       setIsAutoDispatchingId(null);
     }
@@ -590,6 +618,27 @@ export const AdminDashboard: FC = () => {
         <div className="fixed top-20 right-6 z-50 p-3.5 rounded-2xl bg-[#F7F1EA] border-2 border-[#670626] text-[#670626] text-sm font-mono font-bold shadow-[0_14px_34px_rgba(74,4,26,0.35)] flex items-center gap-2.5">
           <CheckCircle2 className="w-4 h-4 text-[#670626] flex-shrink-0" />
           <span>{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Explicit API Error Banner */}
+      {errorBanner && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-700 text-rose-900 text-sm font-mono font-bold flex items-center justify-between gap-3 shadow-sm"
+        >
+          <div className="flex items-center gap-2">
+            <XCircle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+            <span>{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="p-1 rounded-lg hover:bg-rose-200/70 text-rose-900 cursor-pointer"
+            aria-label="Dismiss error banner"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 

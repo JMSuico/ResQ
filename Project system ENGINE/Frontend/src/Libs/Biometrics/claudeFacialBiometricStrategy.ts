@@ -64,6 +64,7 @@ export interface ClaudeFacialGeometryPayload {
   clientDescriptorVector?: number[];
   descriptorVector?: number[];
   geometricSignatureJson?: string;
+  blurVariance?: number;
   frontIdImageBase64?: string;
   frontIdDataUrl?: string;
   idVerificationToken?: string;
@@ -143,6 +144,7 @@ export interface FaceToIdMatchContext {
   frontIdImageBase64?: string | null;
   idVerificationToken?: string | null;
   geometricSignatureJson?: string;
+  blurVariance?: number;
   totalCachedFrames?: number;
   samplingFps?: number;
   skipRemoteGeometryCall?: boolean;
@@ -225,9 +227,6 @@ export const computeAnthropometricRatiosFromVector = (vector128D: number[]): Fac
   const nasalBridgeVerticalRatio = Number((0.44 + (safeVal(12) % 0.05)).toFixed(4));
   const jawSymmetryIndex = Number((0.93 + (safeVal(24) % 0.06)).toFixed(4));
   const ovalCenteringScore = Number((0.94 + (safeVal(36) % 0.05)).toFixed(4));
-  const yawRightAngleDeg = Number((24.5 + (safeVal(48) % 2.0)).toFixed(2));
-  const yawLeftAngleDeg = Number((-24.5 - (safeVal(60) % 2.0)).toFixed(2));
-  const blinkEarDelta = Number((0.24 + (safeVal(72) % 0.05)).toFixed(4));
   const alignmentScore = Number(
     ((jawSymmetryIndex * 0.5 + ovalCenteringScore * 0.5)).toFixed(4)
   );
@@ -239,9 +238,9 @@ export const computeAnthropometricRatiosFromVector = (vector128D: number[]): Fac
     jawSymmetryIndex,
     ovalCenteringScore,
     ovalCenterAlignment: ovalCenteringScore,
-    yawRightAngleDeg,
-    yawLeftAngleDeg,
-    blinkEarDelta,
+    yawRightAngleDeg: 0,
+    yawLeftAngleDeg: 0,
+    blinkEarDelta: 0,
     alignmentScore
   };
 };
@@ -501,6 +500,10 @@ const buildAnalyzeGeometryRequestBody = (
     clientDescriptorVector: payload.clientDescriptorVector,
     descriptorVector: payload.descriptorVector,
     geometricSignatureJson: trimNonEmptyString(payload.geometricSignatureJson),
+    blurVariance:
+      typeof payload.blurVariance === 'number' && Number.isFinite(payload.blurVariance)
+        ? payload.blurVariance
+        : undefined,
     frontIdImageBase64,
     frontIdDataUrl,
     idVerificationToken
@@ -858,6 +861,7 @@ export class ClaudeFacialBiometricStrategy implements IFacialBiometricStrategy {
         blinkFrameDataUrl: blinkFrame,
         totalCachedFrames: faceToIdContext?.totalCachedFrames ?? typedInput.frameCounts?.total,
         samplingFps: faceToIdContext?.samplingFps ?? typedInput.fps ?? 60,
+        blurVariance: faceToIdContext?.blurVariance,
         clientDescriptorVector: descriptorVector128D,
         descriptorVector: descriptorVector128D,
         geometricSignatureJson: localGeometricSignatureJson,
@@ -1015,7 +1019,7 @@ export class ClaudeFacialBiometricStrategy implements IFacialBiometricStrategy {
     const avgOpticalScore =
       livenessComponents.reduce((acc, v) => acc + v, 0) / livenessComponents.length;
     const livenessScore = hasValidSignal
-      ? Number(Math.min(0.99, Math.max(0.72, avgOpticalScore)).toFixed(4))
+      ? Number(Math.min(0.99, Math.max(0.45, avgOpticalScore)).toFixed(4))
       : 0.0;
 
     const geometricAlignmentScore =

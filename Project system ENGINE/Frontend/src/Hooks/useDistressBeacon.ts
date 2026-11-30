@@ -36,6 +36,11 @@ export const useDistressBeacon = (options: DistressBeaconOptions = {}): Distress
   const [lastBeaconAt, setLastBeaconAt] = useState<number | null>(null);
   const [latestCoords, setLatestCoords] = useState<{ latitude: number; longitude: number; accuracy: number } | null>(null);
   const intervalRef = useRef<number | null>(null);
+  const beaconCountRef = useRef<number>(0);
+  const onBeaconSentRef = useRef(onBeaconSent);
+  const onErrorRef = useRef(onError);
+  onBeaconSentRef.current = onBeaconSent;
+  onErrorRef.current = onError;
 
   const dispatchBeacon = useCallback(async (): Promise<boolean> => {
     if (!activeIncidentId) return false;
@@ -60,21 +65,20 @@ export const useDistressBeacon = (options: DistressBeaconOptions = {}): Distress
               })
             });
 
-            setBeaconCount((prev) => {
-              const next = prev + 1;
-              if (onBeaconSent) {
-                onBeaconSent({ latitude: lat, longitude: lng, accuracy, count: next });
-              }
-              return next;
-            });
+            const nextCount = beaconCountRef.current + 1;
+            beaconCountRef.current = nextCount;
+            setBeaconCount(nextCount);
+            if (onBeaconSentRef.current) {
+              onBeaconSentRef.current({ latitude: lat, longitude: lng, accuracy, count: nextCount });
+            }
             setLastBeaconAt(Date.now());
             setLatestCoords({ latitude: lat, longitude: lng, accuracy });
-            console.info(`[DistressBeacon 1-BPM] Ping #${beaconCount + 1} dispatched for incident ${activeIncidentId}: ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+            console.info(`[DistressBeacon 1-BPM] Ping #${nextCount} dispatched for incident ${activeIncidentId}: ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
             resolve(true);
           } catch (err: unknown) {
             const errorObj = err instanceof Error ? err : new Error(String(err));
             console.warn('[DistressBeacon] Heartbeat delivery error:', errorObj.message);
-            if (onError) onError(errorObj);
+            if (onErrorRef.current) onErrorRef.current(errorObj);
             resolve(false);
           }
         },
@@ -89,7 +93,7 @@ export const useDistressBeacon = (options: DistressBeaconOptions = {}): Distress
         }
       );
     });
-  }, [activeIncidentId, beaconCount, onBeaconSent, onError]);
+  }, [activeIncidentId]);
 
   useEffect(() => {
     if (!enabled || !activeIncidentId) {

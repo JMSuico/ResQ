@@ -2,7 +2,7 @@
 // PoliceBlotterModal.tsx -- PNP Police blotter entry and cryptographic incident record modal.
 // Universal lambda expressions (=>). Strictly typed with zero 'any' and 100% pure Lucide icons.
 
-import React, { FC, useState } from 'react';
+import React, { FC, useEffect, useState } from 'react';
 import { Shield, FileText, Check, AlertCircle, Lock, BadgeCheck } from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
@@ -46,6 +46,13 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
   const [station, setStation] = useState('Katipunan Municipal Police Station');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setLocation(defaultLocation);
+      setErrorMessage(null);
+    }
+  }, [isOpen, defaultLocation, reportId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

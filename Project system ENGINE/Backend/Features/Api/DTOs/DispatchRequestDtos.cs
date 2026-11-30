@@ -19,7 +19,11 @@ public record CreateDispatchRequest(
     double Latitude = 8.5147,
     double Longitude = 123.2842,
     string? RequestedByName = null,
-    string? IpAddress = null
+    string? IpAddress = null,
+    Guid? IncidentId = null,
+    string? Category = null,
+    string? EvidenceUrl = null,
+    Guid? AllocatedUnitId = null
 );
 
 public record UpdateDispatchStatusRequest(
@@ -46,5 +50,9 @@ public record DispatchRequestResponse(
     string RequestedByName,
     string? RespondedByName,
     DateTime CreatedAtUtc,
-    DateTime UpdatedAtUtc
+    DateTime UpdatedAtUtc,
+    Guid? IncidentId = null,
+    string? Category = null,
+    string? EvidenceUrl = null,
+    Guid? AllocatedUnitId = null
 );

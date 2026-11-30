@@ -25,6 +25,7 @@ import {
   Clock,
   MapPin
 } from 'lucide-react';
+import { ApiError } from '@/Endpoints/apiClient';
 import {
   analyzeIncidentImage,
   createReport,
@@ -35,6 +36,7 @@ import {
 } from '@/Endpoints/reportsApi';
 import { CameraCaptureModal, CameraCaptureMetadata } from '@/Shared/CameraCaptureModal';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
+import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import {
@@ -175,7 +177,16 @@ const getInitialStoredContact = (): string => {
 };
 
 export const ReportAccidentPage: React.FC = () => {
-  const { coords, isHardwareGeolocated, signalQuality, resolvedAddress, refreshGps } = useGpsLocation();
+  const { session } = useSession();
+  const {
+    coords,
+    isHardwareGeolocated,
+    signalQuality,
+    error: gpsError,
+    resolvedAddress,
+    refreshGps,
+    refreshLocation
+  } = useGpsLocation();
   const { dispatchReportEvent } = useReportEventBus();
   const navigate = useNavigate();
 
@@ -203,6 +214,7 @@ export const ReportAccidentPage: React.FC = () => {
   const [aiAnalysisUnavailable, setAiAnalysisUnavailable] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [sessionExpiredError, setSessionExpiredError] = useState<boolean>(false);
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
   const [submittedReport, setSubmittedReport] = useState<ExtendedReportItem | null>(null);
@@ -237,7 +249,10 @@ export const ReportAccidentPage: React.FC = () => {
     }
   };
 
-  const triggerDualAiVisionAnalysis = async (nextImageDataUrl: string): Promise<void> => {
+  const triggerDualAiVisionAnalysis = async (
+    nextImageDataUrl: string,
+    preserveExistingOnFailure = false
+  ): Promise<void> => {
     setIsAnalyzingAi(true);
     setAiAnalysisUnavailable(null);
     try {
@@ -249,7 +264,9 @@ export const ReportAccidentPage: React.FC = () => {
       })) as ExtendedAiAnalysisResponse;
       applyAiAnalysisResult(res);
     } catch {
-      setAiAnalysis(null);
+      if (!preserveExistingOnFailure) {
+        setAiAnalysis(null);
+      }
       setAiAnalysisUnavailable(
         'AI scene analysis service is currently unavailable. Your report will be routed for duty officer triage.'
       );
@@ -259,21 +276,26 @@ export const ReportAccidentPage: React.FC = () => {
   };
 
   const handleCaptureComplete = (dataUrl: string, meta: CameraCaptureMetadata): void => {
+    setError(null);
     setImageDataUrl(dataUrl);
     setCaptureMetadata(meta);
     if (meta.aiPreview) {
       applyAiAnalysisResult(meta.aiPreview);
+      setIsAnalyzingAi(false);
+      return;
     }
+    setAiAnalysis(null);
     void triggerDualAiVisionAnalysis(meta.analysisImageDataUrl || dataUrl);
   };
 
   const handleFileUploadChange = (e: React.ChangeEvent<HTMLInputElement>): void => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setError(null);
     const reader = new FileReader();
     reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      if (!result) return;
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) return;
 
       const img = new Image();
       img.onload = () => {
@@ -291,7 +313,8 @@ export const ReportAccidentPage: React.FC = () => {
         let varianceScore = 0;
         let dynamicThreshold = DEFAULT_CLARITY_THRESHOLD;
         let thresholdReasoning = 'Uploaded Photo · Canvas unavailable';
-        let isBlurry = true;
+        let isBlurry = false;
+        let compressedDataUrl = rawDataUrl;
 
         if (ctx) {
           ctx.drawImage(img, 0, 0, targetW, targetH);
@@ -301,9 +324,19 @@ export const ReportAccidentPage: React.FC = () => {
           dynamicThreshold = dyn.threshold;
           thresholdReasoning = `Uploaded Photo · ${dyn.reasoning}`;
           isBlurry = varianceScore < dynamicThreshold;
+          compressedDataUrl = canvas.toDataURL('image/jpeg', 0.90);
+        } else if (rawDataUrl.length > 3_500_000) {
+          setError('Uploaded photo exceeds size limit and could not be compressed in this browser.');
+          return;
         }
 
-        setImageDataUrl(result);
+        if (compressedDataUrl.length > 3_500_000) {
+          setError('Uploaded photo is too large even after compression. Please choose a smaller image.');
+          return;
+        }
+
+        setAiAnalysis(null);
+        setImageDataUrl(compressedDataUrl);
         setCaptureMetadata({
           varianceScore,
           isBlurry,
@@ -314,21 +347,22 @@ export const ReportAccidentPage: React.FC = () => {
           longitude: coords.longitude,
           accuracyMeters: coords.accuracy,
           isHardwareGeolocated,
-          analysisImageDataUrl: result
+          analysisImageDataUrl: compressedDataUrl
         });
-        void triggerDualAiVisionAnalysis(result);
+        void triggerDualAiVisionAnalysis(compressedDataUrl);
       };
       img.onerror = () => {
         setError('Unable to decode uploaded image file.');
       };
-      img.src = result;
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
     e.target.value = '';
   };
 
-  const handleForceResync = () => {
+  const handleForceResync = (): void => {
     setIsResyncing(true);
+    refreshLocation();
     refreshGps();
     setTimeout(() => setIsResyncing(false), RESYNC_ANIMATION_MS);
   };
@@ -344,14 +378,12 @@ export const ReportAccidentPage: React.FC = () => {
 
   const handleOpenConfirm = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAnalyzingAi) {
+      return;
+    }
     if (!title.trim()) {
       setError('Incident title is required.');
       scrollToStep(stepTriageRef);
-      return;
-    }
-    if (!isHardwareGeolocated && coords.isFallback) {
-      refreshGps();
-      setError('Enable device GPS/location to submit.');
       return;
     }
     setError(null);
@@ -363,16 +395,22 @@ export const ReportAccidentPage: React.FC = () => {
       aiAnalysis.isGenuineIncident === true &&
       !captureMetadata?.isBlurry &&
       aiAnalysis.detectedCategory !== 'NonIncident' &&
-      (aiAnalysis.autoApproveEligible === true || !aiAnalysis.roboflowNeedsReview)
+      (typeof aiAnalysis.autoApproveEligible === 'boolean'
+        ? aiAnalysis.autoApproveEligible
+        : !aiAnalysis.roboflowNeedsReview)
   );
 
   const handleFinalSubmit = async () => {
+    if (isAnalyzingAi) return;
     setIsLoading(true);
     setError(null);
+    setSessionExpiredError(false);
 
     try {
       const trimmedContact = reporterContactNumber.trim();
+      const isFallbackGps = !isHardwareGeolocated || coords.isFallback;
       const requiresManualVerification =
+        isFallbackGps ||
         Boolean(captureMetadata?.isBlurry) ||
         (aiAnalysis ? !isAutoApproveEligible : Boolean(captureMetadata?.requiresManualVerification));
 
@@ -384,11 +422,11 @@ export const ReportAccidentPage: React.FC = () => {
         latitude: coords.latitude,
         longitude: coords.longitude,
         gpsAccuracyMeters: coords.accuracy,
-        isHardwareGeolocated,
+        isHardwareGeolocated: !isFallbackGps,
         isBlurry: captureMetadata?.isBlurry ?? false,
         requiresManualVerification,
         locationLabel: locationLabel.trim() || autoResolvedStreet,
-        imageDataUrl: imageDataUrl || undefined,
+        imageDataUrl: captureMetadata?.analysisImageDataUrl || imageDataUrl || undefined,
         reporterContactNumber: trimmedContact || undefined,
         roboflowModelId: aiAnalysis?.roboflowModelId ?? null,
         roboflowPrediction: aiAnalysis?.roboflowPrediction ?? null,
@@ -458,8 +496,19 @@ export const ReportAccidentPage: React.FC = () => {
       setIsConfirmModalOpen(false);
       setSubmittedReport(enrichedReport);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to submit report.';
-      setError(msg);
+      const isUnauthorized =
+        (err instanceof ApiError && err.status === 401) ||
+        (err instanceof Error &&
+          (err.message.toLowerCase().includes('401') ||
+            err.message.toLowerCase().includes('unauthorized') ||
+            err.message.toLowerCase().includes('session expired')));
+      if (isUnauthorized) {
+        setSessionExpiredError(true);
+        setError('Your session has expired (401 Unauthorized). Please sign in again to submit your report.');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Failed to submit report.';
+        setError(msg);
+      }
       setIsConfirmModalOpen(false);
     } finally {
       setIsLoading(false);
@@ -697,7 +746,29 @@ export const ReportAccidentPage: React.FC = () => {
         </button>
       </div>
 
-      {/* 3. Error Callout */}
+      {/* 3. Auth Session & Error Callouts */}
+      {(!session || sessionExpiredError) && (
+        <div className="clay-surface p-4 rounded-xl bg-amber-50 border-2 border-amber-400 text-sm text-amber-950 font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-700 flex-shrink-0" />
+            <span>
+              {sessionExpiredError
+                ? 'Session expired (401 Unauthorized). Please sign in again before submitting your report.'
+                : 'No active civilian session detected. You may need to sign in before submitting a report.'}
+            </span>
+          </div>
+          <CivilianButton
+            type="button"
+            variant="primary"
+            size="sm"
+            onClick={() => navigate('/login')}
+            className="whitespace-nowrap self-start sm:self-auto"
+          >
+            Sign In Again
+          </CivilianButton>
+        </div>
+      )}
+
       {error && (
         <div className="clay-surface p-4 rounded-xl bg-[#F7F1EA] border-2 border-[#670626] text-sm text-[#670626] font-bold flex items-center gap-3 shadow-lg">
           <AlertTriangle className="w-5 h-5 text-[#670626] flex-shrink-0" />
@@ -763,6 +834,16 @@ export const ReportAccidentPage: React.FC = () => {
             </div>
           </div>
 
+          {(gpsError || (!isHardwareGeolocated && coords.isFallback)) && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-mono flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
+              <span>
+                {gpsError ||
+                  'Hardware GPS unavailable on this connection. Municipal Katipunan fallback coordinates are active; your report can still be submitted and will be flagged for manual verification.'}
+              </span>
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label className="text-sm font-bold text-[#670626]">
@@ -784,6 +865,7 @@ export const ReportAccidentPage: React.FC = () => {
             <input
               type="text"
               value={locationLabel}
+              maxLength={255}
               onChange={(e) => {
                 setHasEditedLocation(true);
                 setLocationLabel(e.target.value);
@@ -878,10 +960,7 @@ export const ReportAccidentPage: React.FC = () => {
                     size="lg"
                     onClick={() => {
                       if (!isHardwareGeolocated && coords.isFallback) {
-                        refreshGps();
-                        setError('Enable device GPS/location before opening camera.');
-                        scrollToStep(stepGpsRef);
-                        return;
+                        refreshLocation();
                       }
                       setIsCameraOpen(true);
                     }}
@@ -1042,7 +1121,9 @@ export const ReportAccidentPage: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#A83B4D] font-bold uppercase">Claude Haiku 4.5</span>
                     <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold">
-                      {aiAnalysis.claudeModelUsed || 'Unavailable'}
+                      {aiAnalysis.claudeRanOnline === false
+                        ? 'Local Fallback'
+                        : aiAnalysis.claudeModelUsed || 'Unavailable'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
@@ -1118,6 +1199,7 @@ export const ReportAccidentPage: React.FC = () => {
             <input
               type="text"
               value={title}
+              maxLength={200}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g. Motorcycle collision along National Hwy"
               required
@@ -1210,6 +1292,7 @@ export const ReportAccidentPage: React.FC = () => {
             <input
               type="text"
               value={reporterContactNumber}
+              maxLength={40}
               onChange={(e) => handleContactInput(e.target.value)}
               placeholder="e.g. 0917 123 4567"
               className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm font-mono text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
@@ -1222,6 +1305,7 @@ export const ReportAccidentPage: React.FC = () => {
             </label>
             <textarea
               value={note}
+              maxLength={2000}
               onChange={(e) => setNote(e.target.value)}
               rows={3}
               placeholder="Injuries, hazards, or traffic details..."
@@ -1237,6 +1321,7 @@ export const ReportAccidentPage: React.FC = () => {
             variant="danger"
             size="lg"
             isLoading={isLoading}
+            disabled={isLoading || isAnalyzingAi}
             className="w-full !py-4 font-black uppercase tracking-wider text-base rounded-xl"
             icon={<Zap className="w-5 h-5" />}
           >
@@ -1324,6 +1409,7 @@ export const ReportAccidentPage: React.FC = () => {
               variant="danger"
               size="lg"
               isLoading={isLoading}
+              disabled={isLoading || isAnalyzingAi}
               onClick={handleFinalSubmit}
               className="flex-1 !py-3.5 font-black uppercase tracking-wider text-sm"
             >
