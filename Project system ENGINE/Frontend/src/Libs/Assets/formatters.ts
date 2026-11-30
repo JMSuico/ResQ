@@ -7,6 +7,7 @@ export const formatIsoTimestamp = (isoDate?: string | null): string => {
   try {
     const d = new Date(isoDate);
     return d.toLocaleString('en-US', {
+      timeZone: 'Asia/Manila',
       month: 'short',
       day: '2-digit',
       year: 'numeric',

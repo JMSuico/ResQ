@@ -4,7 +4,7 @@
 // Stitch Official Cherry (#670626) / Warm Ivory (#F7F1EA) / Soft Beige (#E9D9D0) / Muted Cherry (#A83B4D) Clay Design System.
 // Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis, ZERO Unsplash URLs, ZERO static baselines.
 
-import React, { FC, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { FC, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import {
   Send,
@@ -57,7 +57,12 @@ import {
 import { ResponderButton } from './Shared/ResponderButton';
 import { ResponderModalCard } from './Shared/ResponderModalCard';
 
-type AgencyScope = 'RHU' | 'FIRE' | 'PNP';
+type AgencyScope = 'RHU' | 'FIRE' | 'PNP' | 'LDRRMO' | 'Security';
+
+type DispatchRequestWithUnits = DispatchRequestRecord & {
+  originUnit?: string | null;
+  targetUnit?: string | null;
+};
 
 type FilterTabKey = 'ALL' | 'UNIT_REQUESTS' | 'ADMIN_ORDERS';
 
@@ -73,12 +78,37 @@ const SEVERITY_WEIGHT: Record<string, number> = {
 
 const resolveActiveAgency = (rawUnit?: string | null): AgencyScope => {
   const normalized = (rawUnit || '').trim().toUpperCase();
-  if (normalized === 'FIRE' || normalized === 'BFP') return 'FIRE';
-  if (normalized === 'PNP' || normalized === 'POLICE') return 'PNP';
+  if (normalized.includes('FIRE') || normalized.includes('BFP')) return 'FIRE';
+  if (normalized.includes('PNP') || normalized.includes('POLICE')) return 'PNP';
+  if (normalized.includes('SECURITY')) return 'Security';
+  if (normalized.includes('LDRRMO') || normalized.includes('MDRRMO') || normalized.includes('ADMIN')) {
+    return 'LDRRMO';
+  }
   return 'RHU';
 };
 
-const classifyDispatchAgency = (record: DispatchRequestRecord): AgencyScope => {
+const matchUnitScope = (raw?: string | null): AgencyScope | null => {
+  const upper = (raw || '').trim().toUpperCase();
+  if (!upper || upper === 'NONE' || upper === 'ALL') return null;
+  if (upper.includes('FIRE') || upper.includes('BFP')) return 'FIRE';
+  if (upper.includes('PNP') || upper.includes('POLICE')) return 'PNP';
+  if (upper.includes('SECURITY')) return 'Security';
+  if (upper.includes('RHU') || upper.includes('MEDIC')) return 'RHU';
+  if (upper.includes('LDRRMO') || upper.includes('MDRRMO')) return 'LDRRMO';
+  return null;
+};
+
+const classifyDispatchAgency = (record: DispatchRequestWithUnits): AgencyScope => {
+  const targetMatch = matchUnitScope(record.targetUnit);
+  if (targetMatch && targetMatch !== 'LDRRMO') {
+    return targetMatch;
+  }
+
+  const originMatch = matchUnitScope(record.originUnit);
+  if (originMatch && (originMatch !== 'LDRRMO' || record.direction !== 'ADMIN_ORDER')) {
+    return originMatch;
+  }
+
   const combined = `${record.incidentCode} ${record.responderId} ${record.responderName} ${record.category} ${record.incidentTitle}`.toUpperCase();
   if (
     combined.includes('FIRE') ||
@@ -95,7 +125,6 @@ const classifyDispatchAgency = (record: DispatchRequestRecord): AgencyScope => {
     combined.includes('POLICE') ||
     combined.includes('CRIME') ||
     combined.includes('ROBBERY') ||
-    combined.includes('SECURITY') ||
     combined.includes('CHECKPOINT') ||
     combined.includes('BLOTTER') ||
     combined.includes('DISTURBANCE') ||
@@ -103,6 +132,20 @@ const classifyDispatchAgency = (record: DispatchRequestRecord): AgencyScope => {
   ) {
     return 'PNP';
   }
+  if (combined.includes('SECURITY') || combined.includes('GUARD') || combined.includes('PERIMETER')) {
+    return 'Security';
+  }
+  if (
+    combined.includes('LDRRMO') ||
+    combined.includes('MDRRMO') ||
+    combined.includes('TYPHOON') ||
+    combined.includes('FLOOD') ||
+    combined.includes('EVACUATION')
+  ) {
+    return 'LDRRMO';
+  }
+  if (targetMatch) return targetMatch;
+  if (originMatch) return originMatch;
   return 'RHU';
 };
 
@@ -148,6 +191,26 @@ const AGENCY_UI_META: Record<
     codePrefix: 'PNP',
     requestBadge: 'PNP UNIT REQUEST',
     icon: Shield
+  },
+  LDRRMO: {
+    label: 'LDRRMO COMMAND',
+    shortUnit: 'LDRRMO Operations Unit',
+    defaultCategory: 'Disaster / Command Dispatch',
+    defaultResponderId: 'LDRRMO-CMD-01',
+    defaultResponderName: 'LDRRMO Operations Unit',
+    codePrefix: 'LDRRMO',
+    requestBadge: 'LDRRMO UNIT REQUEST',
+    icon: ShieldAlert
+  },
+  Security: {
+    label: 'SECURITY PATROL',
+    shortUnit: 'Municipal Security Unit',
+    defaultCategory: 'Security / Patrol',
+    defaultResponderId: 'SEC-PAT-01',
+    defaultResponderName: 'Municipal Security Unit',
+    codePrefix: 'SEC',
+    requestBadge: 'SECURITY UNIT REQUEST',
+    icon: Shield
   }
 };
 
@@ -158,10 +221,22 @@ export const RequestDeployPage: FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  const activeAgency = useMemo<AgencyScope>(
-    () => resolveActiveAgency(session?.unit),
-    [session?.unit]
-  );
+  const activeAgency = useMemo<AgencyScope>(() => {
+    const unitFromSession =
+      session?.unit && session.unit !== 'None'
+        ? session.unit
+        : typeof window !== 'undefined'
+        ? sessionStorage.getItem('resqtrack_unit')
+        : null;
+    return resolveActiveAgency(unitFromSession);
+  }, [session?.unit]);
+
+  const isLdrrmoAdmin = useMemo(() => {
+    const roleLower = (session?.role || '').trim().toLowerCase();
+    return roleLower.includes('admin') || roleLower.includes('ldrrmo');
+  }, [session?.role]);
+
+  const handledDeepLinkRef = useRef<string | null>(null);
   const agencyMeta = AGENCY_UI_META[activeAgency];
   const AgencyIcon = agencyMeta.icon;
 
@@ -215,60 +290,80 @@ export const RequestDeployPage: FC = () => {
     const incidentIdParam = searchParams.get('incidentId');
     if (!incidentIdParam || isLoading) return;
 
+    const normalizedParam = incidentIdParam.trim().toLowerCase();
+    if (handledDeepLinkRef.current === normalizedParam) return;
+    handledDeepLinkRef.current = normalizedParam;
+
+    const matchByIncidentKey = (list: DispatchRequestRecord[]) =>
+      list.find((r) => {
+        const recIncidentId = (r.incidentId || r.id || '').trim().toLowerCase();
+        const recId = (r.id || '').trim().toLowerCase();
+        const recCode = (r.incidentCode || '').trim().toLowerCase();
+        return (
+          recIncidentId === normalizedParam ||
+          recId === normalizedParam ||
+          recCode === normalizedParam
+        );
+      });
+
     const handleDeepLinkIncident = async () => {
-      const existing = requests.find(
-        (r) =>
-          r.incidentId.toLowerCase() === incidentIdParam.toLowerCase() ||
-          r.incidentCode.toLowerCase() === incidentIdParam.toLowerCase() ||
-          r.id.toLowerCase() === incidentIdParam.toLowerCase()
-      );
+      try {
+        let existing = matchByIncidentKey(requests);
 
-      if (existing) {
-        setHighlightedId(existing.id);
-        setSelectedRecord(existing);
-        addToast(
-          `Focused ${activeAgency} dispatch record ${existing.incidentCode} (${existing.status}).`,
-          'info'
-        );
-      } else {
-        const titleParam =
-          searchParams.get('title') ||
-          `${agencyMeta.label} Field Dispatch (${incidentIdParam.toUpperCase()})`;
-        const locationParam = searchParams.get('location') || 'Reported Field Location';
-        const coordsParam =
-          searchParams.get('coordinates') ||
-          `${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`;
-        const severityParam = searchParams.get('severity') || 'Critical';
-        const resolvedCode = incidentIdParam.toUpperCase().startsWith(agencyMeta.codePrefix)
-          ? incidentIdParam.toUpperCase()
-          : `${agencyMeta.codePrefix}-${incidentIdParam.slice(0, 6).toUpperCase()}`;
+        if (!existing) {
+          const freshAll = await getDispatchRequests().catch(() => [] as DispatchRequestRecord[]);
+          const freshScoped = freshAll.filter(
+            (rec) => classifyDispatchAgency(rec as DispatchRequestWithUnits) === activeAgency
+          );
+          existing = matchByIncidentKey(freshScoped);
+        }
 
-        const created = await createMedicDispatchRequest({
-          incidentId: incidentIdParam,
-          incidentCode: resolvedCode,
-          incidentTitle: titleParam,
-          category: agencyMeta.defaultCategory,
-          severity: severityParam,
-          location: locationParam,
-          coordinates: coordsParam,
-          responderId:
-            session?.employeeOrResidentId || session?.userId || agencyMeta.defaultResponderId,
-          responderName: session?.fullName || agencyMeta.defaultResponderName,
-          notes: `Initiated from ${agencyMeta.label} Radar Pointer — awaiting LDRRMO Admin clearance to deploy.`
-        });
+        if (existing) {
+          setHighlightedId(existing.id);
+          setSelectedRecord(existing);
+          addToast(
+            `Focused ${activeAgency} dispatch record ${existing.incidentCode} (${existing.status}).`,
+            'info'
+          );
+        } else {
+          const titleParam =
+            searchParams.get('title') ||
+            `${agencyMeta.label} Field Dispatch (${incidentIdParam.toUpperCase()})`;
+          const locationParam = searchParams.get('location') || 'Reported Field Location';
+          const coordsParam =
+            searchParams.get('coordinates') ||
+            `${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`;
+          const severityParam = searchParams.get('severity') || 'Critical';
+          const resolvedCode = incidentIdParam.toUpperCase().startsWith(agencyMeta.codePrefix)
+            ? incidentIdParam.toUpperCase()
+            : `${agencyMeta.codePrefix}-${incidentIdParam.slice(0, 6).toUpperCase()}`;
 
-        await loadRequests();
-        setHighlightedId(created.id);
-        setSelectedRecord(created);
-        addToast(
-          `Created ${activeAgency} Dispatch Request ${created.incidentCode} as Submitted.`,
-          'success'
-        );
+          setFormIncidentCode(resolvedCode);
+          setFormTitle(titleParam);
+          setFormLocation(locationParam);
+          setFormCoordinates(coordsParam);
+          setFormSeverity(severityParam);
+          setFormNotes(
+            `Initiated from ${agencyMeta.label} Radar Pointer (${resolvedCode}) — review & submit to request LDRRMO Admin clearance.`
+          );
+          setIsCreateModalOpen(true);
+          addToast(
+            `Pre-filled dispatch request for ${resolvedCode}. Confirm & submit when ready.`,
+            'info'
+          );
+        }
+      } catch {
+        handledDeepLinkRef.current = null;
+        addToast('Failed to process deep-linked incident dispatch.', 'warning');
+      } finally {
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.delete('incidentId');
+        nextParams.delete('title');
+        nextParams.delete('location');
+        nextParams.delete('coordinates');
+        nextParams.delete('severity');
+        setSearchParams(nextParams, { replace: true });
       }
-
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.delete('incidentId');
-      setSearchParams(nextParams, { replace: true });
     };
 
     void handleDeepLinkIncident();
@@ -313,6 +408,8 @@ export const RequestDeployPage: FC = () => {
         location: formLocation.trim(),
         coordinates: formCoordinates.trim() || fallbackCoords,
         evidenceUrl: formEvidenceUrl.trim() || undefined,
+        originUnit: activeAgency,
+        targetUnit: activeAgency,
         responderId:
           session?.employeeOrResidentId || session?.userId || agencyMeta.defaultResponderId,
         responderName: session?.fullName || agencyMeta.defaultResponderName,
@@ -342,6 +439,10 @@ export const RequestDeployPage: FC = () => {
   };
 
   const handleSimulateAdminApprove = async (record: DispatchRequestRecord) => {
+    if (!isLdrrmoAdmin) {
+      addToast('Only LDRRMO Administrators may approve outgoing dispatch requests.', 'warning');
+      return;
+    }
     try {
       const updated = await approveMedicRequestByAdmin(record.id);
       if (updated) {
@@ -824,7 +925,7 @@ export const RequestDeployPage: FC = () => {
                               </>
                             )}
 
-                            {item.status === 'PENDING' && (
+                            {item.status === 'PENDING' && isLdrrmoAdmin && (
                               <ResponderButton
                                 variant="primary"
                                 size="xs"
@@ -834,6 +935,12 @@ export const RequestDeployPage: FC = () => {
                               >
                                 Approve
                               </ResponderButton>
+                            )}
+
+                            {item.status === 'PENDING' && !isLdrrmoAdmin && (
+                              <span className="text-xs font-mono font-bold text-[#A83B4D] px-2">
+                                Awaiting Admin
+                              </span>
                             )}
 
                             <ResponderButton
@@ -957,14 +1064,20 @@ export const RequestDeployPage: FC = () => {
                       </div>
                     ) : item.status === 'PENDING' ? (
                       <div className="flex items-center justify-between w-full gap-2">
-                        <ResponderButton
-                          variant="primary"
-                          size="xs"
-                          icon={<Sparkles className="w-3.5 h-3.5" />}
-                          onClick={() => void handleSimulateAdminApprove(item)}
-                        >
-                          Approve
-                        </ResponderButton>
+                        {isLdrrmoAdmin ? (
+                          <ResponderButton
+                            variant="primary"
+                            size="xs"
+                            icon={<Sparkles className="w-3.5 h-3.5" />}
+                            onClick={() => void handleSimulateAdminApprove(item)}
+                          >
+                            Approve
+                          </ResponderButton>
+                        ) : (
+                          <span className="text-xs font-mono font-bold text-[#A83B4D]">
+                            Awaiting Admin Approval
+                          </span>
+                        )}
                         <ResponderButton
                           variant="outline"
                           size="xs"
@@ -1076,7 +1189,7 @@ export const RequestDeployPage: FC = () => {
           selectedRecord ? (
             <div className="flex flex-wrap items-center justify-between w-full gap-2">
               <div className="flex items-center gap-2">
-                {selectedRecord.status === 'PENDING' && (
+                {selectedRecord.status === 'PENDING' && isLdrrmoAdmin && (
                   <ResponderButton
                     variant="primary"
                     size="sm"
@@ -1085,6 +1198,11 @@ export const RequestDeployPage: FC = () => {
                   >
                     Approve Deploy
                   </ResponderButton>
+                )}
+                {selectedRecord.status === 'PENDING' && !isLdrrmoAdmin && (
+                  <span className="text-xs font-mono font-bold text-[#A83B4D]">
+                    Awaiting LDRRMO Admin Approval
+                  </span>
                 )}
                 {selectedRecord.status === 'TO BE DEPLOYED' && (
                   <>

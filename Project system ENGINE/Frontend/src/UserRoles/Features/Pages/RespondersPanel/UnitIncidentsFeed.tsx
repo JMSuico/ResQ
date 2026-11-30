@@ -28,10 +28,15 @@ import { computeTwoMinFadeSecondsLeft } from '@/Endpoints/analyticsApi';
 import {
   submitPcrRecord,
   getPcrRecords,
+  getPoliceBlotters,
   createMedicDispatchRequest,
+  getDutyRoster,
   CreatePcrPayload,
-  PatientCareRecord
+  PatientCareRecord,
+  PoliceBlotterEntry,
+  DutyUnit
 } from '@/Endpoints/responderOpsApi';
+import { allocateReportUnit } from '@/Endpoints/adminGovernanceApi';
 import {
   Button,
   ImageLightboxModal,
@@ -113,6 +118,16 @@ type SortMode = 'CRITICAL_FIRST' | 'NEWEST_FIRST' | 'OLDEST_FIRST' | 'STATUS_ORD
 
 const MAX_EVIDENCE_SLOTS = 40;
 const TWO_MINUTES_MS = 2 * 60 * 1000;
+
+const isInProgressStatus = (status?: string | null): boolean => {
+  const lower = (status || '').trim().toLowerCase();
+  return (
+    lower === 'inprogress' ||
+    lower === 'in_progress' ||
+    lower === 'working progress' ||
+    lower === 'workingprogress'
+  );
+};
 
 const COMMON_INTERVENTIONS: string[] = [
   'O2 Therapy (High-Flow)',
@@ -319,6 +334,7 @@ export const UnitIncidentsFeed: React.FC = () => {
   ).toUpperCase();
 
   const [incidents, setIncidents] = useState<ReportItem[]>([]);
+  const [roster, setRoster] = useState<DutyUnit[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [filterMode, setFilterMode] = useState<FilterTabMode>('ALL');
@@ -352,6 +368,7 @@ export const UnitIncidentsFeed: React.FC = () => {
   const [isSavingPcr, setIsSavingPcr] = useState<boolean>(false);
 
   const [activeBlotterIncident, setActiveBlotterIncident] = useState<ReportItem | null>(null);
+  const [blottersByIncident, setBlottersByIncident] = useState<Record<string, PoliceBlotterEntry[]>>({});
   const [closureModalIncident, setClosureModalIncident] = useState<ReportItem | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -420,12 +437,15 @@ export const UnitIncidentsFeed: React.FC = () => {
 
   const loadIncidents = useCallback(async () => {
     try {
-      const [data, allPcrs] = await Promise.all([
+      const [data, allPcrs, allBlotters, rosterData] = await Promise.all([
         getAgencyReports(activeAgencyUnit),
-        getPcrRecords().catch(() => [] as PatientCareRecord[])
+        getPcrRecords().catch(() => [] as PatientCareRecord[]),
+        getPoliceBlotters().catch(() => [] as PoliceBlotterEntry[]),
+        getDutyRoster(activeAgencyUnit).catch(() => [] as DutyUnit[])
       ]);
       const reportList = Array.isArray(data) ? data : [];
       setIncidents(reportList);
+      setRoster(Array.isArray(rosterData) ? rosterData : []);
 
       const pcrGrouped: Record<string, CasualtyVitalEntry[]> = {};
       (Array.isArray(allPcrs) ? allPcrs : []).forEach((p) => {
@@ -434,6 +454,14 @@ export const UnitIncidentsFeed: React.FC = () => {
         pcrGrouped[p.reportId].push(mapPcrRecordToEntry(p));
       });
       setPcrRecordsByIncident(pcrGrouped);
+
+      const blotterGrouped: Record<string, PoliceBlotterEntry[]> = {};
+      (Array.isArray(allBlotters) ? allBlotters : []).forEach((b) => {
+        if (!b.reportId) return;
+        if (!blotterGrouped[b.reportId]) blotterGrouped[b.reportId] = [];
+        blotterGrouped[b.reportId].push(b);
+      });
+      setBlottersByIncident(blotterGrouped);
 
       await Promise.all(reportList.slice(0, 20).map((inc) => refreshEvidencesForIncident(inc)));
     } catch (err) {
@@ -522,7 +550,7 @@ export const UnitIncidentsFeed: React.FC = () => {
           st === 'EnRoute' ||
           st === 'OnScene' ||
           st === 'Responded' ||
-          st === 'InProgress'
+          isInProgressStatus(st)
         );
       }).length,
     [incidents, getEffectiveStatus]
@@ -530,7 +558,7 @@ export const UnitIncidentsFeed: React.FC = () => {
 
   const inProgressCount = useMemo(
     () =>
-      incidents.filter((i) => getEffectiveStatus(i) === 'InProgress').length,
+      incidents.filter((i) => isInProgressStatus(getEffectiveStatus(i))).length,
     [incidents, getEffectiveStatus]
   );
 
@@ -560,11 +588,11 @@ export const UnitIncidentsFeed: React.FC = () => {
         effectiveStatus !== 'EnRoute' &&
         effectiveStatus !== 'OnScene' &&
         effectiveStatus !== 'Responded' &&
-        effectiveStatus !== 'InProgress'
+        !isInProgressStatus(effectiveStatus)
       ) {
         return false;
       }
-      if (filterMode === 'IN_PROGRESS' && effectiveStatus !== 'InProgress') {
+      if (filterMode === 'IN_PROGRESS' && !isInProgressStatus(effectiveStatus)) {
         return false;
       }
       if (
@@ -862,7 +890,13 @@ export const UnitIncidentsFeed: React.FC = () => {
     e.preventDefault();
     if (!activePcrIncident) return;
 
-    const invalidEntry = draftCasualties.find(
+    const unsavedCasualties = draftCasualties.filter((entry) => !entry.pcrReference);
+    if (unsavedCasualties.length === 0) {
+      showToast('All listed casualties are already saved. Click + Add PCR to record a new casualty.');
+      return;
+    }
+
+    const invalidEntry = unsavedCasualties.find(
       (entry) =>
         !entry.patientName.trim() ||
         !entry.age.trim() ||
@@ -879,7 +913,7 @@ export const UnitIncidentsFeed: React.FC = () => {
 
     setIsSavingPcr(true);
     try {
-      for (const entry of draftCasualties) {
+      for (const entry of unsavedCasualties) {
         const payload: CreatePcrPayload = {
           reportId: activePcrIncident.id,
           patientName: entry.patientName.trim(),
@@ -913,11 +947,11 @@ export const UnitIncidentsFeed: React.FC = () => {
         type: 'MULTI_CASUALTY_PCR_SAVED',
         incidentId: activePcrIncident.id,
         referenceCode: activePcrIncident.referenceCode,
-        casualtyCount: draftCasualties.length
+        casualtyCount: unsavedCasualties.length
       });
 
       showToast(
-        `Saved ${draftCasualties.length} PCR record(s) for ${activePcrIncident.referenceCode}`
+        `Saved ${unsavedCasualties.length} new PCR record(s) for ${activePcrIncident.referenceCode}`
       );
       setActivePcrIncident(null);
     } catch {
@@ -939,11 +973,23 @@ export const UnitIncidentsFeed: React.FC = () => {
         `Incident marked RESPONDED by ${responderName} at ${nowFormatted}.`
       );
       await loadIncidents();
+      if (selectedDetailIncident?.id === inc.id) {
+        setSelectedDetailIncident({
+          ...inc,
+          status: 'Responded',
+          verifiedAt: inc.verifiedAt || new Date().toISOString()
+        });
+      }
 
       dispatchReportEvent({
         type: 'INCIDENT_RESPONDED_GREEN_POINTER',
+        id: inc.id,
+        reportId: inc.id,
         incidentId: inc.id,
         referenceCode: inc.referenceCode,
+        title: inc.title,
+        category: inc.category,
+        targetUnit: inc.recommendedAgencyUnit || activeAgencyUnit,
         status: 'Responded',
         pointerColor: '#10B981',
         respondedAt: nowFormatted,
@@ -974,17 +1020,87 @@ export const UnitIncidentsFeed: React.FC = () => {
     const actionLabel = nextStatus === 'Allocated' ? 'Dispatched' : nextStatus;
 
     try {
+      if (nextStatus === 'Allocated') {
+        const activeRoster =
+          roster.length > 0
+            ? roster
+            : await getDutyRoster(activeAgencyUnit).catch(() => [] as DutyUnit[]);
+        const sameAgency = activeRoster.filter(
+          (u) => (u.agency || '').trim().toUpperCase() === activeAgencyUnit
+        );
+        const candidates = sameAgency.length > 0 ? sameAgency : activeRoster;
+        const targetUnit =
+          candidates.find((u) => u.status === 'OnDuty') ||
+          candidates.find((u) => u.status === 'Standby') ||
+          candidates[0];
+
+        if (!targetUnit) {
+          showToast(
+            `No active ${activeAgencyUnit} duty unit available in roster to allocate for ${inc.referenceCode}.`
+          );
+          return;
+        }
+
+        await allocateReportUnit(inc.id, targetUnit.id);
+        await loadIncidents();
+        if (selectedDetailIncident?.id === inc.id) {
+          setSelectedDetailIncident({
+            ...inc,
+            status: 'Allocated',
+            allocatedUnitId: targetUnit.id,
+            allocatedUnitCode: targetUnit.unitCode
+          });
+        }
+
+        dispatchReportEvent({
+          type: 'INCIDENT_DISPATCHED',
+          id: inc.id,
+          reportId: inc.id,
+          incidentId: inc.id,
+          referenceCode: inc.referenceCode,
+          title: inc.title,
+          category: inc.category,
+          targetUnit: targetUnit.agency || activeAgencyUnit,
+          unitCode: targetUnit.unitCode,
+          status: 'Allocated'
+        });
+
+        broadcastNotificationEvent(
+          `Dispatched · ${inc.referenceCode}`,
+          `${inc.title} allocated to ${targetUnit.unitCode} by ${responderName} (${nowFormatted})`,
+          { incidentId: inc.id, unitCode: targetUnit.unitCode, status: 'Allocated' }
+        );
+
+        showToast(`${inc.referenceCode} dispatched to ${targetUnit.unitCode}`);
+        return;
+      }
+
       await verifyReport(
         inc.id,
         nextStatus,
         `Incident ${actionLabel} by ${responderName} (${activeAgencyUnit}) at ${nowFormatted}.`
       );
       await loadIncidents();
+      if (selectedDetailIncident?.id === inc.id) {
+        setSelectedDetailIncident({
+          ...inc,
+          status: nextStatus,
+          verifiedAt:
+            nextStatus === 'Verified'
+              ? inc.verifiedAt || new Date().toISOString()
+              : inc.verifiedAt
+        });
+      }
 
       dispatchReportEvent({
         type: `INCIDENT_${actionLabel.toUpperCase()}`,
+        id: inc.id,
+        reportId: inc.id,
         incidentId: inc.id,
         referenceCode: inc.referenceCode,
+        title: inc.title,
+        category: inc.category,
+        targetUnit: inc.recommendedAgencyUnit || activeAgencyUnit,
         status: nextStatus
       });
 
@@ -996,7 +1112,7 @@ export const UnitIncidentsFeed: React.FC = () => {
 
       showToast(`${inc.referenceCode} ${actionLabel}`);
     } catch (err: unknown) {
-      console.warn('[UnitIncidentsFeed] verifyReport failed:', err);
+      console.warn('[UnitIncidentsFeed] incident action failed:', err);
       showToast(`Failed to update ${inc.referenceCode} on server.`);
     }
   };
@@ -1497,7 +1613,9 @@ export const UnitIncidentsFeed: React.FC = () => {
                       title="File Police Blotter"
                     >
                       <Shield className="w-4 h-4 text-indigo-700" />
-                      <span>Blotter</span>
+                      <span>
+                        Blotter {(blottersByIncident[inc.id] || []).length > 0 ? `(${blottersByIncident[inc.id].length})` : ''}
+                      </span>
                     </button>
                   )}
 
@@ -1562,6 +1680,11 @@ export const UnitIncidentsFeed: React.FC = () => {
                 const isAwaitingVerification =
                   (effectiveStatus === 'Reported' || effectiveStatus === 'Submitted') &&
                   !inc.verifiedAt &&
+                  !inc.allocatedUnitCode &&
+                  !isClosedOrResolved &&
+                  !isRejected;
+                const canDispatch =
+                  (isAwaitingVerification || effectiveStatus === 'Verified') &&
                   !inc.allocatedUnitCode &&
                   !isClosedOrResolved &&
                   !isRejected;
@@ -1639,6 +1762,15 @@ export const UnitIncidentsFeed: React.FC = () => {
                               Reject
                             </button>
                           </>
+                        )}
+                        {canDispatch && !isAwaitingVerification && (
+                          <button
+                            type="button"
+                            onClick={(e) => void handleVerifyIncidentAction(inc, 'Allocated', e)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] font-bold text-xs cursor-pointer"
+                          >
+                            Dispatch
+                          </button>
                         )}
                         <button
                           type="button"
@@ -1781,6 +1913,11 @@ export const UnitIncidentsFeed: React.FC = () => {
           !selectedDetailIncident.allocatedUnitCode &&
           !detailIsClosedOrResolved &&
           !detailIsRejected;
+        const detailCanDispatch =
+          (detailAwaitingVerification || detailStatusLower === 'verified') &&
+          !selectedDetailIncident.allocatedUnitCode &&
+          !detailIsClosedOrResolved &&
+          !detailIsRejected;
         const detailFadeSecondsLeft = computeTwoMinFadeSecondsLeft(
           selectedDetailIncident.resolvedAt,
           selectedDetailIncident.closedAt,
@@ -1842,6 +1979,16 @@ export const UnitIncidentsFeed: React.FC = () => {
                       Reject
                     </Button>
                   </>
+                )}
+                {detailCanDispatch && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={(e) => void handleVerifyIncidentAction(selectedDetailIncident, 'Allocated', e)}
+                    icon={<Send className="w-4 h-4" />}
+                  >
+                    Dispatch
+                  </Button>
                 )}
                 {!detailIsRejected && !detailIsClosedOrResolved && (
                   <>
@@ -1981,7 +2128,7 @@ export const UnitIncidentsFeed: React.FC = () => {
             )}
 
             {/* Case Closure / 2-Minute Done Fade Countdown Notice */}
-            {(detailIsClosedOrResolved || detailStatusLower === 'inprogress') && (
+            {(detailIsClosedOrResolved || isInProgressStatus(selectedDetailIncident.status)) && (
               <div className="p-4 rounded-xl bg-emerald-100 border-2 border-emerald-700/35 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                 <div>
                   <div className="text-sm font-black text-emerald-900 flex items-center gap-1.5">
@@ -2659,13 +2806,19 @@ export const UnitIncidentsFeed: React.FC = () => {
         incident={closureModalIncident}
         responderUnit={activeAgencyUnit}
         onSubmitted={(result: ClosureEvidenceSubmissionResult) => {
+          const targetReport = result.report || closureModalIncident;
           showToast(
             result.message ||
-              `Updated ${result.report?.referenceCode || 'incident'} (${result.reportStatus})`
+              `Updated ${targetReport?.referenceCode || 'incident'} (${result.reportStatus})`
           );
           dispatchReportEvent({
             type: 'CLOSURE_EVIDENCE_SUBMITTED',
-            reportId: result.report?.id,
+            id: targetReport?.id,
+            reportId: targetReport?.id,
+            referenceCode: targetReport?.referenceCode,
+            title: targetReport?.title,
+            category: targetReport?.category,
+            targetUnit: activeAgencyUnit,
             status: result.reportStatus
           });
           if (selectedDetailIncident?.id && result.report?.id === selectedDetailIncident.id) {

@@ -44,6 +44,10 @@ import {
   type ClaudeFacialGeometryAnalysisResult,
   type RoboflowFacePredictionBox
 } from '@/Libs/Biometrics/claudeFacialBiometricStrategy';
+import {
+  ensureMediaPipeFaceLandmarker,
+  evaluateMediaPipeVideoFrame
+} from '@/Libs/Biometrics/mediapipeFaceLandmarkerHelper';
 
 export interface FacialCaptureMetadata {
   totalFramesCached: number;
@@ -545,6 +549,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         roboflowAbortRef.current.abort();
       }
       stopCameraStream();
+      biometricFrameCache.clear();
     };
   }, [stopCameraStream]);
 
@@ -590,7 +595,8 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
       prevGrayRef.current = skinRes.ycbcr.y;
     }
 
-    const detectedFaceNow = Boolean(skinRes?.isValidFace);
+    const mpMetrics = evaluateMediaPipeVideoFrame(video, now);
+    const detectedFaceNow = Boolean(skinRes?.isValidFace || mpMetrics?.detected);
     if (detectedFaceNow && skinRes?.landmarks?.faceBox) {
       const fb = skinRes.landmarks.faceBox;
       const boxW = Math.max(24, fb.w * 2);
@@ -629,21 +635,32 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         ? Math.round(effectiveVar)
         : Math.round(smoothedVarRef.current * 0.75 + effectiveVar * 0.25);
 
-    const trackedYaw = skinRes
-      ? Math.round(skinRes.yawDegrees * 10) / 10
-      : currentPose === 'RIGHT'
-      ? 25
-      : currentPose === 'LEFT'
-      ? -25
+    const trackedYaw = mpMetrics?.detected
+      ? mpMetrics.yawDeg
+      : skinRes
+      ? -Number((skinRes.yawDegrees * 1).toFixed(1))
       : 0;
-    const trackedPitch = skinRes
-      ? Math.round(skinRes.pitchDegrees * 10) / 10
-      : currentPose === 'UP'
-      ? 15
+    const trackedPitch = mpMetrics?.detected
+      ? mpMetrics.pitchDeg
+      : skinRes
+      ? Number((skinRes.pitchDegrees * 1).toFixed(1))
       : 0;
 
     // Gate frame ingestion by genuine tracked face presence and capture crisp 640x480 snapshots for Roboflow & Claude Vision
-    if (skinRes?.isValidFace) {
+    const poseQualified =
+      currentPose === 'CENTER'
+        ? Math.abs(trackedYaw) <= 15 || !mpMetrics?.detected
+        : currentPose === 'RIGHT'
+        ? trackedYaw >= 10 || (!mpMetrics?.detected && Boolean(skinRes?.isValidFace))
+        : currentPose === 'LEFT'
+        ? trackedYaw <= -10 || (!mpMetrics?.detected && Boolean(skinRes?.isValidFace))
+        : currentPose === 'BLINK'
+        ? mpMetrics?.detected
+          ? mpMetrics.isBlinking
+          : Boolean(skinRes?.isValidFace)
+        : true;
+
+    if ((skinRes?.isValidFace || mpMetrics?.detected) && poseQualified) {
       let frameDataUrl = '';
       const snapCanvas = snapshotCanvasRef.current;
       if (snapCanvas) {
@@ -671,10 +688,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     const elapsed = Math.max(0, (now - poseStartTimeRef.current) / 1000);
     const activePoseConfig = POSE_CONFIGS[currentPose];
     const currentPoseCounts = biometricFrameCache.getPoseCounts();
-    const canAutoAdvanceOnTimeout =
-      currentPose === 'CENTER'
-        ? (currentPoseCounts[currentPose] || 0) > 0
-        : (currentPoseCounts[currentPose] || 0) > 0 || (currentPoseCounts.CENTER || 0) > 0;
+    const canAutoAdvanceOnTimeout = (currentPoseCounts[currentPose] || 0) > 0;
     if (
       elapsed >= activePoseConfig.durationSeconds &&
       canAutoAdvanceOnTimeout &&
@@ -706,9 +720,10 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     }
   }, [currentPose]);
 
-  // Start sampling loop whenever camera is streaming
+  // Start sampling loop whenever camera is streaming and warm up MediaPipe FaceLandmarker WASM
   useEffect(() => {
     if (cameraState === 'streaming') {
+      void ensureMediaPipeFaceLandmarker();
       if (samplingTimerRef.current !== null) {
         window.clearInterval(samplingTimerRef.current);
       }
@@ -853,27 +868,15 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         }
       }
       if (!fallbackFrameUrl) {
-        const tempCanvas = document.createElement('canvas');
-        tempCanvas.width = 640;
-        tempCanvas.height = 480;
-        const tCtx = tempCanvas.getContext('2d');
-        if (tCtx) {
-          tCtx.fillStyle = '#14020a';
-          tCtx.fillRect(0, 0, 640, 480);
-          tCtx.strokeStyle = '#ff5c74';
-          tCtx.lineWidth = 3;
-          tCtx.beginPath();
-          tCtx.ellipse(320, 240, 140, 180, 0, 0, Math.PI * 2);
-          tCtx.stroke();
-          measuredVar = computeLaplacianVariance(tCtx, 640, 480).variance;
-          fallbackFrameUrl = tempCanvas.toDataURL('image/jpeg', 0.88);
-        }
+        poseAdvanceLockRef.current = false;
+        setLocalError(`No live ${currentPose} pose frame captured yet. Position your face inside the oval and hold the requested pose cleanly.`);
+        return;
       }
       biometricFrameCache.addFrame(
         currentPose,
         fallbackFrameUrl,
         measuredVar,
-        trackedYaw,
+        -trackedYaw,
         trackedPitch,
         trackedRealFace
       );
@@ -1341,11 +1344,15 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         return Number(avg.toFixed(2));
       };
 
+      const cacheMeta = biometricFrameCache.getMetadata();
+      const measuredBlurVariance = Math.round(cacheMeta.averageLaplacian || lastLaplacian || 0);
+
       const localGeometricSignatureJson = JSON.stringify(
         buildAlignedGeometricSignature(trainedProfile.descriptorVector, {
           strategy: claudeFacialBiometricStrategy.strategyName,
           version: '2.0',
           samplingFps: measuredFps,
+          blurVariance: measuredBlurVariance,
           yawRightDeg: computeAverageTrackedYaw(rightFrames, 0),
           yawLeftDeg: computeAverageTrackedYaw(leftFrames, 0),
           vectorNorm,
@@ -1377,6 +1384,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
           frontIdDataUrl: frontIdCaptureDataUrl,
           idVerificationToken,
           geometricSignatureJson: localGeometricSignatureJson,
+          blurVariance: measuredBlurVariance,
           totalCachedFrames: liveCounts.total,
           samplingFps: measuredFps,
           skipRemoteGeometryCall: !options?.callRemoteFaceToId
@@ -1511,7 +1519,9 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
           requiresPendingManualReview: boolean;
         }
       ): void => {
-        const resolvedTrainingStatus = verificationOutcome.isFaceMatchedToId
+        const resolvedTrainingStatus = isStaticFileUpload
+          ? 'STATIC_FILE_PENDING_REVIEW'
+          : verificationOutcome.isFaceMatchedToId
           ? 'FACE_TO_ID_VERIFIED'
           : claudePkg.hasTrackedRealFace
           ? 'TRAINED_4_POSE_VERIFIED'
@@ -1692,8 +1702,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         analysis.errorCode === 'FACE_ID_MISMATCH' ||
         analysis.errorCode === 'LIVENESS_SPOOF_REJECTED' ||
         !analysis.ok ||
-        !analysis.isLiveHuman ||
-        hasVerifiedIdContext;
+        !analysis.isLiveHuman;
 
       if (isExplicitRejection) {
         const similarityOrNull =

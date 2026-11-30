@@ -17,9 +17,10 @@ public class ClaudeMessagesClient(
 {
     private const string DefaultPrimaryModel = "claude-sonnet-4-6";
     private const string DefaultFallbackModel = "claude-sonnet-5-5";
+    private const string IncidentVisionHaikuModel = "claude-haiku-4-5-20251001";
     private const string DefaultEndpoint = "https://api.anthropic.com/v1/messages";
     private const string DefaultAnthropicVersion = "2023-06-01";
-    private const double DefaultAttemptTimeoutSeconds = 22.0;
+    private const double DefaultAttemptTimeoutSeconds = 12.0;
 
     private static readonly Lazy<HttpClient> FallbackHttpClient = new(() => new HttpClient());
 
@@ -213,9 +214,19 @@ public class ClaudeMessagesClient(
             models.Add(firstModel);
         }
 
+        if (firstModel.Equals(IncidentVisionHaikuModel, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(primaryModel) &&
+                !models.Any(m => string.Equals(m, primaryModel, StringComparison.OrdinalIgnoreCase)))
+            {
+                models.Add(primaryModel);
+            }
+
+            return models;
+        }
+
         if (!string.IsNullOrWhiteSpace(modelOverride) &&
-            (firstModel.Equals("claude-haiku-4-5-20251001", StringComparison.OrdinalIgnoreCase) ||
-             firstModel.Equals("claude-haiku-4-5", StringComparison.OrdinalIgnoreCase) ||
+            (firstModel.Equals("claude-haiku-4-5", StringComparison.OrdinalIgnoreCase) ||
              firstModel.Contains("haiku", StringComparison.OrdinalIgnoreCase)) &&
             !string.IsNullOrWhiteSpace(primaryModel) &&
             !models.Any(m => string.Equals(m, primaryModel, StringComparison.OrdinalIgnoreCase)))
@@ -236,9 +247,10 @@ public class ClaudeMessagesClient(
     {
         string?[] candidates =
         [
+            Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY"),
+            Environment.GetEnvironmentVariable("Claude__ApiKey"),
             _configuration?["Claude:ApiKey"],
             _configuration?["Anthropic:ApiKey"],
-            Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY"),
             Environment.GetEnvironmentVariable("CLAUDE_API_KEY")
         ];
 

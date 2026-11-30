@@ -57,14 +57,35 @@ public class ClaudeAutoDispatchResponderStrategy(
 
         var selected = scoredCandidates.FirstOrDefault();
 
-        if (request.ApplyDispatch && selected != null)
+        if (request.ApplyDispatch && selected != null && request.TargetReportId.HasValue)
         {
+            var targetReport = await db.Reports.FirstOrDefaultAsync(r => r.Id == request.TargetReportId.Value, ct);
             var unitEntity = candidatePool.FirstOrDefault(u =>
                 string.Equals(u.UnitCode, selected.UnitCode, StringComparison.OrdinalIgnoreCase));
-            if (unitEntity != null)
+            if (targetReport != null &&
+                unitEntity != null &&
+                targetReport.Status is not (ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected))
             {
+                Guid? prevUnitId = targetReport.AllocatedUnitId;
+                if (prevUnitId.HasValue && prevUnitId.Value != unitEntity.Id)
+                {
+                    var prevUnit = await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == prevUnitId.Value, ct);
+                    if (prevUnit != null && prevUnit.Status == DutyStatus.Dispatched)
+                    {
+                        prevUnit.Status = DutyStatus.OnDuty;
+                        prevUnit.UpdatedAt = DateTime.UtcNow;
+                    }
+                }
+
                 unitEntity.Status = DutyStatus.Dispatched;
                 unitEntity.UpdatedAt = DateTime.UtcNow;
+
+                targetReport.AllocatedUnitId = unitEntity.Id;
+                targetReport.AllocatedUnitCode = unitEntity.UnitCode;
+                targetReport.Status = ReportStatus.Allocated;
+                targetReport.VerifiedAt ??= DateTime.UtcNow;
+                targetReport.RequiresManualVerification = false;
+
                 await db.SaveChangesAsync(ct);
             }
         }
@@ -130,7 +151,8 @@ public class ClaudeAutoDispatchResponderStrategy(
             FairnessRotationScore: Math.Round(fairnessRotationScore, 2),
             WorkloadScore: Math.Round(workloadScore, 2),
             CompositeScore: Math.Round(compositeScore, 2),
-            SelectionReason: reason);
+            SelectionReason: reason,
+            UnitId: unit.Id);
     }
 
     private static int CountHistoricalDispatches(DutyUnit unit, IReadOnlyList<ReportDispatchAllocationRow> allReports) =>
@@ -171,9 +193,11 @@ public class ClaudeAutoDispatchResponderStrategy(
     private static bool MatchesAgency(ResponderUnitType agency, string requested) =>
         requested.Trim().ToUpperInvariant() switch
         {
+            var s when s.Contains("JOINT DISPATCH") || s.Contains("ALL") =>
+                agency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security or ResponderUnitType.LDRRMO,
             var s when s.Contains("RHU") || s.Contains("MEDIC") || s.Contains("EMS") || s.Contains("HEALTH") => agency == ResponderUnitType.RHU,
             var s when s.Contains("FIRE") || s.Contains("BFP") => agency == ResponderUnitType.FIRE,
-            var s when s.Contains("PNP") || s.Contains("POLICE") => agency == ResponderUnitType.PNP,
+            var s when s.Contains("PNP") || s.Contains("POLICE") || s.Contains("SECURITY") => agency is ResponderUnitType.PNP or ResponderUnitType.Security,
             var s when s.Contains("LDRRMO") || s.Contains("COMMAND") => agency == ResponderUnitType.LDRRMO,
             var s => string.Equals(agency.ToString(), s, StringComparison.OrdinalIgnoreCase)
         };

@@ -43,7 +43,7 @@ import { createPortal } from 'react-dom';
 import { useFluidResposiveness } from '@/Hooks/useFluidResposiveness';
 
 export interface HeaderProps {
-  user?: UserSessionChipProps['user'];
+  user?: UserSessionChipProps['user'] & { userId?: string };
 }
 
 export type ResponderNotificationCategory =
@@ -56,12 +56,15 @@ export type ResponderNotificationCategory =
 
 export interface ResponderNotificationItem {
   id: string;
+  reportId?: string;
+  sourceKind?: 'alert' | 'report' | 'dispatch' | 'live';
   referenceCode: string;
   category: ResponderNotificationCategory;
   statusLabel?: string;
   incidentCategory?: string;
   targetAudience?: string;
   targetUnit?: string;
+  originUnit?: string;
   reporterId?: string;
   title: string;
   message: string;
@@ -75,6 +78,7 @@ export interface ResponderNotificationItem {
 interface RawNotificationPayload {
   id?: string;
   reportId?: string;
+  sourceKind?: 'alert' | 'report' | 'dispatch' | 'live';
   referenceCode?: string;
   reporterId?: string | null;
   type?: string;
@@ -90,6 +94,7 @@ interface RawNotificationPayload {
   incidentCategory?: string;
   targetAudience?: string | null;
   targetUnit?: string;
+  originUnit?: string;
   unit?: string;
   agency?: string;
   recommendedAgencyUnit?: string;
@@ -115,12 +120,20 @@ const EXPANDED_SIDEBAR_VAR = 'var(--brand-w, 260px)';
 const ALERT_POLL_INTERVAL_MS = 10000;
 const MAX_DISPLAY_UNREAD_COUNT = 99;
 const LOCAL_STORAGE_READ_KEY = 'resqtrack.alerts.read';
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const getScopedReadStorageKey = (scope: { userId: string; role: string; unit: string }): string =>
+  `${LOCAL_STORAGE_READ_KEY}.${scope.role || 'unknown'}.${scope.unit || 'none'}.${scope.userId || 'anon'}`;
+
+const buildReadMilestoneKey = (id: string, statusLabel?: string): string =>
+  statusLabel && statusLabel.trim() ? `${id}:${statusLabel.trim()}` : id;
 
 const normalizeUnitCode = (unit?: string): string => {
   const upper = (unit || '').toUpperCase().trim();
-  if (upper.includes('MEDIC') || upper.includes('RHU')) return 'RHU';
-  if (upper.includes('FIRE') || upper.includes('BFP')) return 'FIRE';
-  if (upper.includes('SECURITY') || upper.includes('POLICE') || upper.includes('PNP')) return 'PNP';
+  if (upper.includes('LDRRMO') || upper.includes('COMMAND') || upper.includes('ADMIN')) return 'LDRRMO';
+  if (upper.includes('MEDIC') || upper.includes('RHU') || upper.includes('EMS') || upper.includes('AMB')) return 'RHU';
+  if (upper.includes('FIRE') || upper.includes('BFP') || upper.includes('ENG')) return 'FIRE';
+  if (upper.includes('SECURITY') || upper.includes('POLICE') || upper.includes('PNP') || upper.includes('PATROL')) return 'PNP';
   return upper;
 };
 
@@ -129,13 +142,14 @@ const extractCanonicalTargetUnits = (rawUnit?: string): string[] => {
   if (!upper || upper === 'NONE' || upper.includes('NON-INCIDENT') || upper.includes('NONINCIDENT')) {
     return [];
   }
-  if (upper.includes('JOINT DISPATCH')) {
+  if (upper === 'ALL' || upper.includes('JOINT DISPATCH')) {
     return ['RHU', 'FIRE', 'PNP'];
   }
   const matched: string[] = [];
-  if (upper.includes('RHU') || upper.includes('MEDIC')) matched.push('RHU');
-  if (upper.includes('FIRE') || upper.includes('BFP')) matched.push('FIRE');
-  if (upper.includes('PNP') || upper.includes('POLICE') || upper.includes('SECURITY')) matched.push('PNP');
+  if (upper.includes('LDRRMO')) matched.push('LDRRMO');
+  if (upper.includes('RHU') || upper.includes('MEDIC') || upper.includes('EMS') || upper.includes('AMB')) matched.push('RHU');
+  if (upper.includes('FIRE') || upper.includes('BFP') || upper.includes('ENG')) matched.push('FIRE');
+  if (upper.includes('PNP') || upper.includes('POLICE') || upper.includes('SECURITY') || upper.includes('PATROL')) matched.push('PNP');
   return matched;
 };
 
@@ -150,27 +164,89 @@ const normalizeSessionRole = (rawRole?: string): 'admin' | 'responder' | 'civili
   return 'civilian';
 };
 
+interface StoredSessionScopeFields {
+  userId?: string;
+  id?: string;
+  role?: string;
+  unit?: string;
+}
+
+const parseStoredSessionScope = (raw: string | null): StoredSessionScopeFields | null => {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as StoredSessionScopeFields;
+  } catch {
+    return null;
+  }
+};
+
 const resolveActiveSessionScope = (
   propUser?: HeaderProps['user']
 ): { userId: string; role: 'admin' | 'responder' | 'civilian'; unit: string } => {
-  let userId = propUser?.id && propUser.id !== '-' ? propUser.id : '';
+  let userId = propUser?.userId && propUser.userId !== '-' ? String(propUser.userId).trim() : '';
   let role = propUser?.role || '';
-  let unit = propUser?.unit || '';
+  let unit = propUser?.unit && propUser.unit !== 'None' ? propUser.unit : '';
 
   if (typeof window !== 'undefined') {
     try {
-      const tabRaw =
+      const mergeCandidate = (candidate: StoredSessionScopeFields | null): void => {
+        if (!candidate) return;
+        if (!userId && candidate.userId) userId = String(candidate.userId).trim();
+        if (!role && candidate.role) role = candidate.role;
+        if ((!unit || unit === 'None') && candidate.unit && candidate.unit !== 'None') {
+          unit = candidate.unit;
+        }
+      };
+
+      // 1. Tab-isolated sessionStorage first
+      const tabSession = parseStoredSessionScope(
         window.sessionStorage.getItem('resqtrack_session') ||
-        window.sessionStorage.getItem('resqtrack_user');
-      if (tabRaw) {
-        const parsed = JSON.parse(tabRaw) as { userId?: string; id?: string; role?: string; unit?: string };
-        userId = userId || parsed.userId || parsed.id || '';
-        role = role || parsed.role || '';
-        if (!unit || unit === 'None') unit = parsed.unit || '';
+          window.sessionStorage.getItem('resqtrack_user')
+      );
+      mergeCandidate(tabSession);
+
+      // 2. Tab unit-scoped localStorage
+      const rawTabUnit = (window.sessionStorage.getItem('resqtrack_unit') || '').toLowerCase().trim();
+      const effectiveUnitKey =
+        rawTabUnit && rawTabUnit !== 'none'
+          ? rawTabUnit
+          : unit && unit.toLowerCase() !== 'none'
+          ? unit.toLowerCase().trim()
+          : '';
+      if (!unit && effectiveUnitKey) {
+        unit = effectiveUnitKey.toUpperCase();
       }
-      if (!unit || unit === 'None') {
-        const tabUnit = window.sessionStorage.getItem('resqtrack_unit') || '';
-        if (tabUnit && tabUnit !== 'none') unit = tabUnit;
+      if (effectiveUnitKey) {
+        const unitSession = parseStoredSessionScope(
+          window.localStorage.getItem(`resqtrack_session_${effectiveUnitKey}`) ||
+            window.localStorage.getItem(`resqtrack_user_${effectiveUnitKey}`)
+        );
+        mergeCandidate(unitSession);
+      }
+
+      // 3. Port-scoped localStorage hydration for fresh tabs
+      const port = window.location.port || '1997';
+      if (port === '1996') {
+        const adminSession = parseStoredSessionScope(
+          window.localStorage.getItem('resqtrack_session_1996') ||
+            window.localStorage.getItem('resqtrack_user_1996')
+        );
+        mergeCandidate(adminSession);
+      } else {
+        const portSession = parseStoredSessionScope(
+          window.localStorage.getItem(`resqtrack_session_${port}`) ||
+            window.localStorage.getItem(`resqtrack_user_${port}`)
+        );
+        if (portSession && !(portSession.role || '').toLowerCase().includes('admin')) {
+          mergeCandidate(portSession);
+        }
+        if ((!userId || !role) && normalizeSessionRole(role) === 'admin') {
+          const adminSession = parseStoredSessionScope(
+            window.localStorage.getItem('resqtrack_session_1996') ||
+              window.localStorage.getItem('resqtrack_user_1996')
+          );
+          mergeCandidate(adminSession);
+        }
       }
     } catch {
       // Ignore storage read failure
@@ -198,6 +274,11 @@ const getScopeDisplayMeta = (scope: { role: 'admin' | 'responder' | 'civilian'; 
     };
   }
   switch (scope.unit) {
+    case 'LDRRMO':
+      return {
+        badge: 'LDRRMO',
+        subtitle: 'LDRRMO Operations & multi-agency tactical coordination'
+      };
     case 'FIRE':
       return {
         badge: 'FIRE (BFP)',
@@ -224,9 +305,14 @@ const isNotificationExclusiveToSession = (
   const audienceUpper = (item.targetAudience || '').toUpperCase().trim();
   const isBroadcast = (item.referenceCode || '').toUpperCase().startsWith('BRD-');
 
+  // Official municipal broadcasts (BRD-*) notify ALL active roles & units
+  if (isBroadcast) {
+    return true;
+  }
+
   if (scope.role === 'admin') {
     if (audienceUpper === 'CIVILIAN') {
-      return isBroadcast;
+      return false;
     }
     return true;
   }
@@ -238,23 +324,29 @@ const isNotificationExclusiveToSession = (
     if (audienceUpper.startsWith('RESPONDER_') || audienceUpper === 'ADMIN') {
       return false;
     }
-    if (isBroadcast || audienceUpper === 'CIVILIAN') {
+    if (audienceUpper === 'CIVILIAN') {
       return true;
     }
     return Boolean(scope.userId && item.reporterId && item.reporterId.toLowerCase() === scope.userId.toLowerCase());
   }
 
-  // Strictly segregated Responder unit channels: RHU (Medic) vs FIRE (BFP) vs PNP
+  // Strictly segregated Responder unit channels: LDRRMO vs RHU (Medic) vs FIRE (BFP) vs PNP
   const activeUnit = normalizeUnitCode(scope.unit);
   if (!activeUnit || activeUnit === 'NONE') {
     return false;
+  }
+
+  if (activeUnit === 'LDRRMO') {
+    return audienceUpper !== 'CIVILIAN';
   }
 
   if (audienceUpper.startsWith('RESPONDER_') && audienceUpper !== `RESPONDER_${activeUnit}`) {
     return false;
   }
 
-  const explicitUnits = extractCanonicalTargetUnits(item.targetUnit);
+  const explicitUnits = extractCanonicalTargetUnits(
+    [item.targetUnit, item.originUnit].filter(Boolean).join(' ')
+  );
   if (explicitUnits.length > 0) {
     return explicitUnits.includes(activeUnit);
   }
@@ -420,13 +512,17 @@ const resolveIncidentStatusLabel = (
     return 'Mark as Done';
   }
   if (
-    s === 'inprogress' ||
-    s === 'in_progress' ||
-    s === 'working progress' ||
     s === 'allocated' ||
     s === 'enroute' ||
     s === 'onscene' ||
-    s === 'dispatched' ||
+    s === 'dispatched'
+  ) {
+    return 'Dispatched';
+  }
+  if (
+    s === 'inprogress' ||
+    s === 'in_progress' ||
+    s === 'working progress' ||
     category === 'SUBMITTED INCIDENT LOGS'
   ) {
     return 'Working Progress';
@@ -464,9 +560,7 @@ const resolveTargetRoute = (
     return explicitRoute;
   }
   if (activeRole === 'admin' || activeRole === 'ldrrmo_admin') {
-    return category === 'REQUEST DISPATCH DEPLOY' || category === 'ADMIN REQUEST YOU TO DEPLOY'
-      ? '/admin/dispatch'
-      : '/admin/incidents';
+    return '/admin/incidents';
   }
   if (activeRole === 'civilian') {
     return '/civilian/my-reports';
@@ -513,7 +607,6 @@ const normalizeRawNotification = (
       ? `Sector telemetry update at ${raw.location || raw.locationLabel || raw.sector}`
       : 'Official LDRRMO safety notice & dispatch channel notification.');
   const timestamp = raw.timestamp || raw.createdAt || new Date().toISOString();
-  const isRead = Boolean(raw.isRead || raw.read || readIds.includes(id));
   const targetRoute = resolveTargetRoute(
     category,
     raw.targetRoute || raw.route || raw.link,
@@ -529,14 +622,26 @@ const normalizeRawNotification = (
     raw.statusLabel
   );
 
+  const milestoneKey = buildReadMilestoneKey(id, statusLabel);
+  const hasMilestoneRead = readIds.includes(milestoneKey);
+  const hasPriorMilestoneForId =
+    readIds.includes(id) || readIds.some((entry) => entry.startsWith(`${id}:`));
+  const isBackendRead = Boolean(raw.isRead || raw.read);
+  const isRead =
+    hasMilestoneRead ||
+    (isBackendRead && (!hasPriorMilestoneForId || raw.sourceKind === 'dispatch'));
+
   return {
     id,
+    reportId: raw.reportId,
+    sourceKind: raw.sourceKind,
     referenceCode,
     category,
     statusLabel,
     incidentCategory: raw.incidentCategory || raw.category,
     targetAudience: raw.targetAudience || undefined,
     targetUnit: raw.targetUnit || raw.recommendedAgencyUnit || raw.unit || raw.agency,
+    originUnit: raw.originUnit,
     reporterId: raw.reporterId || undefined,
     title,
     message,
@@ -573,6 +678,7 @@ const mapAlertToNotification = (
     {
       id: alert.reportId,
       reportId: alert.reportId,
+      sourceKind: 'alert',
       referenceCode: alert.referenceCode,
       reporterId: alert.reporterId,
       targetAudience: alert.targetAudience,
@@ -633,6 +739,7 @@ const mapReportToNotification = (
     {
       id: report.id,
       reportId: report.id,
+      sourceKind: 'report',
       referenceCode: report.referenceCode || report.id.slice(0, 8).toUpperCase(),
       reporterId: report.reporterId,
       targetAudience: fromCivilianMine ? 'CIVILIAN' : undefined,
@@ -677,6 +784,10 @@ const mapDispatchToNotification = (
       ? 'Mark as Done'
       : dispatch.status === 'RESPONDED'
       ? 'Working Progress'
+      : dispatch.status === 'DECLINED'
+      ? 'Declined'
+      : dispatch.status === 'DEPLOY'
+      ? 'Deployed'
       : dispatch.direction === 'ADMIN_ORDER'
       ? 'Admin Deploy Order'
       : 'Request Dispatch Deploy';
@@ -685,17 +796,19 @@ const mapDispatchToNotification = (
     {
       id: dispatch.id,
       reportId: dispatch.incidentId,
+      sourceKind: 'dispatch',
       referenceCode: dispatch.incidentCode || dispatch.id,
       title: `${dispatch.incidentTitle} (${dispatch.status})`,
       message: dispatch.notes || `${dispatch.responderName} — ${dispatch.location}`,
       category: dispatch.category,
       statusLabel,
       incidentCategory: dispatch.category,
-      targetUnit: dispatch.responderId || dispatch.responderName,
+      targetUnit: dispatch.targetUnit || dispatch.responderId || dispatch.responderName,
+      originUnit: dispatch.originUnit,
       severity: dispatch.severity,
       timestamp: dispatch.updatedAt || dispatch.requestedAt,
       locationLabel: dispatch.location,
-      isRead: dispatch.status === 'CLOSED' || dispatch.status === 'DECLINED',
+      isRead: dispatch.status === 'CLOSED',
       notificationType: notifType
     },
     idx + 1000,
@@ -721,7 +834,18 @@ const formatTimeAgo = (iso?: string): string => {
 export const Header: React.FC<HeaderProps> = ({ user }) => {
   const [isAlertsOpen, setIsAlertsOpen] = useState<boolean>(false);
   const [notifications, setNotifications] = useState<ResponderNotificationItem[]>([]);
-  const [sirenMuted, setSirenMuted] = useState<boolean>(false);
+  const [sirenMuted, setSirenMuted] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem('resqtrack.platform.settings');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { audioChimesEnabled?: boolean };
+        if (parsed.audioChimesEnabled === false) return true;
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return false;
+  });
   const [searchQuery, setSearchQuery] = useState<string>('');
   const { isCollapsed } = useDrawerSidebar();
   const { isMobile } = useFluidResposiveness();
@@ -729,18 +853,60 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   const bellWrapperRef = useRef<HTMLDivElement | null>(null);
   const alertsPanelRef = useRef<HTMLElement | null>(null);
   const liveEventsRef = useRef<ResponderNotificationItem[]>([]);
+  const hasSyncedOnceRef = useRef<boolean>(false);
+  const prevUnreadCountRef = useRef<number | null>(null);
+  const hasUserGestureRef = useRef<boolean>(false);
+  const audioContextRef = useRef<AudioContext | null>(null);
 
   const sessionScope = useMemo(() => resolveActiveSessionScope(user), [user]);
   const scopeMeta = useMemo(() => getScopeDisplayMeta(sessionScope), [sessionScope]);
 
+  const readStorageKey = useMemo(() => getScopedReadStorageKey(sessionScope), [sessionScope]);
+
   const getLocallyReadIds = useCallback((): string[] => {
     try {
-      const raw = window.localStorage.getItem(LOCAL_STORAGE_READ_KEY);
+      const raw = window.localStorage.getItem(readStorageKey);
       return raw ? (JSON.parse(raw) as string[]) : [];
     } catch {
       return [];
     }
-  }, []);
+  }, [readStorageKey]);
+
+  const playAlertChime = useCallback(() => {
+    if (typeof window === 'undefined' || sirenMuted || !hasUserGestureRef.current) {
+      return;
+    }
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+
+      const ctx = audioContextRef.current ?? new AudioCtx();
+      audioContextRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      if (ctx.state !== 'running') return;
+
+      const now = ctx.currentTime;
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(880, now);
+      oscillator.frequency.setValueAtTime(1046.5, now + 0.08);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.055, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+
+      oscillator.connect(gain);
+      gain.connect(ctx.destination);
+      oscillator.start(now);
+      oscillator.stop(now + 0.23);
+    } catch {
+      // Non-blocking Web Audio fallback
+    }
+  }, [sirenMuted]);
 
   const synchronizeAllNotifications = useCallback(async () => {
     const readIds = getLocallyReadIds();
@@ -757,9 +923,10 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     // 1. Live in-session custom events
     for (const evtItem of liveEventsRef.current) {
       if (isNotificationExclusiveToSession(evtItem, sessionScope)) {
+        const milestoneKey = buildReadMilestoneKey(evtItem.id, evtItem.statusLabel);
         itemMap.set(evtItem.id, {
           ...evtItem,
-          isRead: evtItem.isRead || readIds.includes(evtItem.id)
+          isRead: evtItem.isRead || readIds.includes(milestoneKey)
         });
       }
     }
@@ -780,41 +947,93 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       });
     }
 
-    // 3. Role-exclusive report status feed (Civilians: own reports only; Admin/Responders: exclusive scope)
+    // 3. Role-exclusive report status feed (filter & sort BEFORE slicing top 25)
     if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value)) {
-      reportsRes.value.slice(0, 25).forEach((reportItem, idx) => {
-        const normalized = mapReportToNotification(
-          reportItem,
-          idx,
-          readIds,
-          sessionScope.role,
-          sessionScope.unit,
-          isCivilian
-        );
-        if (!itemMap.has(normalized.id) && isNotificationExclusiveToSession(normalized, sessionScope)) {
-          itemMap.set(normalized.id, normalized);
-        }
+      const scopedReports = reportsRes.value
+        .map((reportItem, idx) =>
+          mapReportToNotification(
+            reportItem,
+            idx,
+            readIds,
+            sessionScope.role,
+            sessionScope.unit,
+            isCivilian
+          )
+        )
+        .filter((normalized) => !itemMap.has(normalized.id) && isNotificationExclusiveToSession(normalized, sessionScope))
+        .sort((a, b) => {
+          const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
+          const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
+          return tsB - tsA;
+        })
+        .slice(0, 25);
+
+      scopedReports.forEach((normalized) => {
+        itemMap.set(normalized.id, normalized);
       });
     }
 
-    // 4. Dispatch requests (Admin & Responders only — never fetched or exposed to Civilians)
+    // 4. Dispatch requests (filter & sort BEFORE slicing top 25)
     if (!isCivilian && dispatchesRes.status === 'fulfilled' && Array.isArray(dispatchesRes.value)) {
-      dispatchesRes.value.slice(0, 25).forEach((dispatchItem, idx) => {
-        const normalized = mapDispatchToNotification(
-          dispatchItem,
-          idx,
-          readIds,
-          sessionScope.role,
-          sessionScope.unit
-        );
-        if (isNotificationExclusiveToSession(normalized, sessionScope)) {
-          itemMap.set(normalized.id, normalized);
-        }
+      const scopedDispatches = dispatchesRes.value
+        .map((dispatchItem, idx) =>
+          mapDispatchToNotification(
+            dispatchItem,
+            idx,
+            readIds,
+            sessionScope.role,
+            sessionScope.unit
+          )
+        )
+        .filter((normalized) => isNotificationExclusiveToSession(normalized, sessionScope))
+        .sort((a, b) => {
+          const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
+          const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
+          return tsB - tsA;
+        })
+        .slice(0, 25);
+
+      scopedDispatches.forEach((normalized) => {
+        itemMap.set(normalized.id, normalized);
       });
     }
 
+    hasSyncedOnceRef.current = true;
     setNotifications(Array.from(itemMap.values()));
   }, [getLocallyReadIds, sessionScope]);
+
+  useEffect(() => {
+    hasSyncedOnceRef.current = false;
+    prevUnreadCountRef.current = null;
+  }, [sessionScope.role, sessionScope.unit, sessionScope.userId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const markUserGesture = () => {
+      hasUserGestureRef.current = true;
+      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+        void audioContextRef.current.resume().catch(() => undefined);
+      }
+    };
+    window.addEventListener('pointerdown', markUserGesture, { passive: true });
+    window.addEventListener('keydown', markUserGesture, { passive: true });
+    const handleSettingsUpdate = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ audioChimesEnabled?: boolean } | undefined>;
+      if (typeof customEv.detail?.audioChimesEnabled === 'boolean') {
+        setSirenMuted(!customEv.detail.audioChimesEnabled);
+      }
+    };
+    window.addEventListener('resqtrack:settings_updated', handleSettingsUpdate);
+    return () => {
+      window.removeEventListener('pointerdown', markUserGesture);
+      window.removeEventListener('keydown', markUserGesture);
+      window.removeEventListener('resqtrack:settings_updated', handleSettingsUpdate);
+      if (audioContextRef.current) {
+        void audioContextRef.current.close().catch(() => undefined);
+        audioContextRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     void synchronizeAllNotifications();
@@ -829,7 +1048,10 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
       if (detail && typeof detail === 'object') {
         const incoming = normalizeRawNotification(
-          detail,
+          {
+            ...detail,
+            sourceKind: detail.sourceKind || 'live'
+          },
           Date.now() % 1000,
           readIds,
           sessionScope.role,
@@ -850,24 +1072,31 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       const detail = customEvent.detail;
       const readIds = getLocallyReadIds();
 
-      if (detail && typeof detail === 'object' && (detail.title || detail.id || detail.referenceCode)) {
-        const incoming = normalizeRawNotification(
-          {
-            ...detail,
-            incidentCategory: detail.incidentCategory || detail.category,
-            notificationType: detail.notificationType || 'INCIDENT HAPPENS ON',
-            title: detail.title || 'New Emergency Incident Alert'
-          },
-          Date.now() % 1000,
-          readIds,
-          sessionScope.role,
-          sessionScope.unit
-        );
-        if (isNotificationExclusiveToSession(incoming, sessionScope)) {
-          liveEventsRef.current = [
-            incoming,
-            ...liveEventsRef.current.filter((item) => item.id !== incoming.id)
-          ].slice(0, 30);
+      if (detail && typeof detail === 'object') {
+        const trimmedTitle = typeof detail.title === 'string' ? detail.title.trim() : '';
+        if (trimmedTitle.length > 0) {
+          const incoming = normalizeRawNotification(
+            {
+              ...detail,
+              title: trimmedTitle,
+              sourceKind: detail.sourceKind || 'live',
+              incidentCategory: detail.incidentCategory || detail.category,
+              notificationType: detail.notificationType || 'INCIDENT HAPPENS ON'
+            },
+            Date.now() % 1000,
+            readIds,
+            sessionScope.role,
+            sessionScope.unit
+          );
+          if (isNotificationExclusiveToSession(incoming, sessionScope)) {
+            liveEventsRef.current = [
+              incoming,
+              ...liveEventsRef.current.filter((item) => item.id !== incoming.id)
+            ].slice(0, 30);
+          }
+        } else if (detail.id || detail.reportId) {
+          const targetId = detail.id || detail.reportId;
+          liveEventsRef.current = liveEventsRef.current.filter((item) => item.id !== targetId);
         }
       }
       void synchronizeAllNotifications();
@@ -927,13 +1156,27 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     [unitScopedNotifications]
   );
 
+  useEffect(() => {
+    if (!hasSyncedOnceRef.current) return;
+    if (prevUnreadCountRef.current === null) {
+      prevUnreadCountRef.current = unreadCount;
+      return;
+    }
+    if (unreadCount > prevUnreadCountRef.current) {
+      playAlertChime();
+    }
+    prevUnreadCountRef.current = unreadCount;
+  }, [playAlertChime, unreadCount]);
+
   const handleMarkSingleRead = async (item: ResponderNotificationItem, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     const readIds = getLocallyReadIds();
-    if (!readIds.includes(item.id)) {
-      const nextReadIds = [...readIds, item.id];
+    const milestoneKey = buildReadMilestoneKey(item.id, item.statusLabel);
+    const additions = [milestoneKey, item.id].filter((entry) => !readIds.includes(entry));
+    if (additions.length > 0) {
+      const nextReadIds = [...readIds, ...additions];
       try {
-        window.localStorage.setItem(LOCAL_STORAGE_READ_KEY, JSON.stringify(nextReadIds));
+        window.localStorage.setItem(readStorageKey, JSON.stringify(nextReadIds));
       } catch {
         // Ignore storage error
       }
@@ -946,24 +1189,46 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       prev.map((n) => (n.id === item.id ? { ...n, isRead: true } : n))
     );
 
-    try {
-      await markAlertRead(item.id);
-    } catch {
-      // Non-blocking backend acknowledge for non-alert dispatch items
+    const isDispatchItem =
+      item.sourceKind === 'dispatch' ||
+      item.category === 'REQUEST DISPATCH DEPLOY' ||
+      item.category === 'ADMIN REQUEST YOU TO DEPLOY';
+    const targetAlertReportId = item.reportId || item.id;
+    const isReportAlert =
+      !isDispatchItem &&
+      Boolean(item.reportId || item.sourceKind === 'alert' || item.sourceKind === 'report') &&
+      UUID_PATTERN.test(targetAlertReportId);
+
+    if (isReportAlert) {
+      try {
+        await markAlertRead(targetAlertReportId);
+      } catch {
+        // Non-blocking backend acknowledge
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('resqtrack:alerts-updated'));
     }
   };
 
   const handleNotificationClick = (item: ResponderNotificationItem) => {
     void handleMarkSingleRead(item);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('resqtrack:alerts-updated'));
+    }
     setIsAlertsOpen(false);
     navigate(item.targetRoute || '/');
   };
 
   const handleMarkAllRead = async () => {
-    const allIds = unitScopedNotifications.map((n) => n.id);
-    const combinedRead = Array.from(new Set([...getLocallyReadIds(), ...allIds]));
+    const allKeys = unitScopedNotifications.flatMap((n) => [
+      buildReadMilestoneKey(n.id, n.statusLabel),
+      n.id
+    ]);
+    const combinedRead = Array.from(new Set([...getLocallyReadIds(), ...allKeys]));
     try {
-      window.localStorage.setItem(LOCAL_STORAGE_READ_KEY, JSON.stringify(combinedRead));
+      window.localStorage.setItem(readStorageKey, JSON.stringify(combinedRead));
     } catch {
       // Ignore storage error
     }
@@ -973,9 +1238,12 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
     try {
       await markAllAlertsRead();
-      window.dispatchEvent(new CustomEvent('resqtrack:alerts-updated'));
     } catch {
       // Non-blocking backend mark-all-read
+    } finally {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('resqtrack:alerts-updated'));
+      }
     }
   };
 

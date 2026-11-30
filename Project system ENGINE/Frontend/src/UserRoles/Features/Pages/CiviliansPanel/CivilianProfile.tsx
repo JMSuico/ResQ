@@ -206,7 +206,7 @@ export const CivilianProfile: React.FC = () => {
     setProfileError(null);
     setIsSubmitting(true);
     try {
-      const res = await updateOwnProfile({ avatarDataUrl: null });
+      const res = await updateOwnProfile({ avatarDataUrl: null, clearAvatar: true });
       if (res.user) {
         hydrateFromOwnProfile(res.user);
       } else {
@@ -243,6 +243,7 @@ export const CivilianProfile: React.FC = () => {
         secondaryContactName: profile.secondaryContactName.trim(),
         secondaryContactPhone: profile.secondaryContactPhone.trim(),
         departmentOrBarangay: profile.barangay,
+        barangay: profile.barangay,
         avatarDataUrl: avatarUrl
       });
 

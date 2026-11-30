@@ -105,7 +105,29 @@ export const evaluateCardPresenceGate = (
       // If ocular dipole, nasal bridge, or confidence score >= 0.50 confirms human facial architecture
       if (haarCheck.ocularDipolePassed || haarCheck.bridgeTriplePassed || haarCheck.score >= 0.50) {
         if (!candidateCorners || candidateCorners.length !== 4) {
-          isDominantFace = true;
+          // Do not falsely flag tightly cropped full-frame IDs whose embedded portrait is small or accompanied by card text strokes outside the portrait box.
+          let nonFaceEdgeHits = 0;
+          let nonFaceSamples = 0;
+          const step = 2;
+          for (let py = 0; py < height; py += step) {
+            for (let px = 0; px < width; px += step) {
+              const inFace =
+                px >= detectedFaceBox.x &&
+                px <= detectedFaceBox.x + detectedFaceBox.w &&
+                py >= detectedFaceBox.y &&
+                py <= detectedFaceBox.y + detectedFaceBox.h;
+              if (!inFace) {
+                nonFaceSamples++;
+                if (edges[py * width + px] > 0) nonFaceEdgeHits++;
+              }
+            }
+          }
+          const nonFaceStrokeDensity = nonFaceSamples > 0 ? nonFaceEdgeHits / nonFaceSamples : 0;
+          const looksLikeEmbeddedIdPortrait =
+            faceAreaRatio <= 0.35 && nonFaceStrokeDensity >= 0.008;
+          if (!looksLikeEmbeddedIdPortrait) {
+            isDominantFace = true;
+          }
         } else {
           // If a candidate quad is present, evaluate whether the quad is actually just the user's face (selfie),
           // or if it is a real physical card held by the user or on a desk.

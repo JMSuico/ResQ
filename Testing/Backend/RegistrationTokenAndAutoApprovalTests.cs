@@ -1078,6 +1078,93 @@ public class RegistrationTokenAndAutoApprovalTests
         Assert.Equal(1, stubAiService.ExtractIdOcrCallCount);
     }
 
+    [Fact]
+    public async Task Wave2_IdSwapRejected_UnmeasuredBlurFailsClosed_And_PoseSamplesExtracted()
+    {
+        await WithClearedAiEnvironmentAsync(async () =>
+        {
+            using var db = CreateInMemoryDbContext();
+            var tokenStrategy = CreateTokenCacheStrategy(db);
+
+            var claudeOcrStub = new StubClaudeMessagesClient(
+                isConfigured: true,
+                responder: _ => new ClaudeMessageAttemptResult(
+                    Success: true,
+                    RawText: JsonSerializer.Serialize(new
+                    {
+                        isGenuinePhysicalId = true,
+                        authenticityVerdict = "VERIFIED_GENUINE",
+                        detectedIdType = "drivers",
+                        matchesSelectedIdType = true,
+                        frontSlotDetectedSide = "FRONT",
+                        backSlotDetectedSide = "BACK",
+                        firstName = "JUAN",
+                        surname = "DELA CRUZ",
+                        dateOfBirth = "1994-03-11",
+                        licenseNumber = "J07-22-302560"
+                    }),
+                    ModelUsed: "claude-sonnet-4-6",
+                    ErrorCode: null,
+                    ErrorMessage: null,
+                    HttpStatusCode: 200,
+                    UsedFallbackModel: false));
+
+            var service = new IdentityAiService(
+                new StubHttpClientFactory(),
+                BuildClaudeConfig(),
+                NullLogger<IdentityAiService>.Instance,
+                claudeOcrStub,
+                tokenStrategy);
+
+            byte[] frontA = CreateFrontPngBytes();
+            byte[] backA = CreateBackPngBytes();
+            byte[] swappedFrontB = CreateAltFrontPngBytes();
+
+            var ocrResult = await service.ExtractIdOcrAsync(frontA, "image/png", backA, "image/png", "drivers");
+            Assert.True(ocrResult.Success);
+            Assert.False(string.IsNullOrWhiteSpace(ocrResult.IdVerificationToken));
+
+            // 1. Submitting Front B with IdVerificationToken issued for Front A MUST fail with INVALID_VERIFICATION_TOKEN
+            var swappedRes = await service.AnalyzeFacialGeometryAsync(new FacialGeometryAnalysisRequestDto
+            {
+                FrontIdDataUrl = CreatePngDataUrl(swappedFrontB),
+                CenterFrameDataUrl = CreatePngDataUrl(CreateAltBackPngBytes()),
+                RightFrameDataUrl = CreatePngDataUrl(CreateAltBackPngBytes()),
+                LeftFrameDataUrl = CreatePngDataUrl(backA),
+                BlinkFrameDataUrl = CreatePngDataUrl(frontA),
+                IdVerificationToken = ocrResult.IdVerificationToken,
+                BlurVariance = 120
+            });
+            Assert.False(swappedRes.IsLiveHuman);
+            Assert.Equal("INVALID_VERIFICATION_TOKEN", swappedRes.ErrorCode);
+
+            // 2. Omitting BlurVariance (null) defaults to 0 instead of 100 and fails blurred gate cleanly
+            var unmeasuredBlurRes = await service.AnalyzeFacialGeometryAsync(new FacialGeometryAnalysisRequestDto
+            {
+                FrontIdDataUrl = CreateFrontPngDataUrl(),
+                CenterFrameDataUrl = CreatePngDataUrl(CreateAltBackPngBytes()),
+                RightFrameDataUrl = CreatePngDataUrl(CreateAltBackPngBytes()),
+                LeftFrameDataUrl = CreatePngDataUrl(backA),
+                BlinkFrameDataUrl = CreatePngDataUrl(frontA),
+                IdVerificationToken = ocrResult.IdVerificationToken,
+                BlurVariance = null
+            });
+            Assert.False(unmeasuredBlurRes.IsFaceMatchedToId);
+
+            // 3. BiometricTrainingBackgroundService extracts poseSamples container cleanly
+            string poseJson = JsonSerializer.Serialize(new
+            {
+                poseSamples = new
+                {
+                    CENTER = new[] { CreateFrontPngDataUrl() },
+                    RIGHT = new[] { CreateBackPngDataUrl() }
+                }
+            });
+            var extracted = ResQTrack.Backend.Features.Services.Biometrics.BiometricTrainingBackgroundService.ExtractPoseFrames(poseJson);
+            Assert.Equal(2, extracted.Count);
+        });
+    }
+
     private static IFormFile CreateImageFormFile(byte[] bytes, string fileName, string contentType = "image/png") =>
         new FormFile(new MemoryStream(bytes), 0, bytes.Length, "file", fileName)
         {

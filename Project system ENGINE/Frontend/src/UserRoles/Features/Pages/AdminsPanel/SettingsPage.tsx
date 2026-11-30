@@ -231,7 +231,7 @@ export const SettingsPage: FC = () => {
     try {
       await requestJson<{ message?: string }>('/api/profile', {
         method: 'PUT',
-        body: JSON.stringify({ avatarDataUrl: null })
+        body: JSON.stringify({ avatarDataUrl: null, clearAvatar: true })
       });
       setAvatarUrl('');
       window.dispatchEvent(new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: null } }));
@@ -317,6 +317,11 @@ export const SettingsPage: FC = () => {
         updateSystemSetting('highContrastHud', String(highContrastHud))
       ]);
       window.dispatchEvent(new CustomEvent('resqtrack:settings_updated', { detail: payload }));
+      try {
+        window.localStorage.setItem('resqtrack.platform.settings', JSON.stringify(payload));
+      } catch {
+        // Ignore storage restriction
+      }
       showToast('Settings saved.');
       await loadAuditTrail();
     } catch (err: unknown) {

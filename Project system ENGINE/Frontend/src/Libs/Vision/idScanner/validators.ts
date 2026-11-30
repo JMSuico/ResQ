@@ -846,6 +846,20 @@ export const validateIdNumber = (
       return { isValid: true, normalized: cleaned };
     }
 
+    case 'rhu':
+    case 'doh': {
+      const cleaned = rawClean.toUpperCase().trim();
+      const rhuRegex = /^(?:RHU|DOH)-[A-Z0-9]{2,4}-\d{4}-\d{2,5}$|^(?:PRC-?)?\d{7}$|^[A-Z0-9-]{5,20}$/;
+      if (!rhuRegex.test(cleaned) || !/\d{3,}/.test(cleaned)) {
+        return {
+          isValid: false,
+          normalized: cleaned,
+          error: 'RHU / DOH ID must follow RHU-ZN-YYYY-NNN, DOH, or 7-digit PRC format',
+        };
+      }
+      return { isValid: true, normalized: cleaned };
+    }
+
     case 'sss': {
       const withoutPrefix = rawClean.toUpperCase().replace(/^(?:SSS|CRN)-?/i, '').trim();
       const digitsOnly = repairNumericField(withoutPrefix).replace(/\D/g, '');
@@ -924,6 +938,7 @@ export const validateIdNumber = (
       };
     }
 
+    case 'senior':
     case 'senior_citizen':
     case 'solo_parent':
     case 'barangay': {

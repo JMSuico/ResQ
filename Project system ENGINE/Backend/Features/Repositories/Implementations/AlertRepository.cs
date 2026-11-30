@@ -16,6 +16,11 @@ public class AlertRepository(AppDbContext db) : IAlertRepository
 
     public async Task MarkAsReadAsync(Guid userId, Guid reportId, CancellationToken ct = default)
     {
+        if (userId == Guid.Empty) return;
+
+        bool reportExists = await db.Reports.AnyAsync(r => r.Id == reportId, ct);
+        if (!reportExists) return;
+
         var state = await db.AlertReadStates.FirstOrDefaultAsync(a => a.UserId == userId && a.ReportId == reportId, ct);
         if (state != null)
         {
@@ -25,14 +30,29 @@ public class AlertRepository(AppDbContext db) : IAlertRepository
         }
         else
         {
-            await db.AlertReadStates.AddAsync(new AlertReadState
+            var entry = new AlertReadState
             {
                 UserId = userId,
                 ReportId = reportId,
                 IsRead = true,
                 ReadAt = DateTime.UtcNow
-            }, ct);
-            await db.SaveChangesAsync(ct);
+            };
+            await db.AlertReadStates.AddAsync(entry, ct);
+            try
+            {
+                await db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException)
+            {
+                db.Entry(entry).State = EntityState.Detached;
+                var concurrent = await db.AlertReadStates.FirstOrDefaultAsync(a => a.UserId == userId && a.ReportId == reportId, ct);
+                if (concurrent != null && !concurrent.IsRead)
+                {
+                    concurrent.IsRead = true;
+                    concurrent.ReadAt = DateTime.UtcNow;
+                    await db.SaveChangesAsync(ct);
+                }
+            }
         }
     }
 
@@ -40,7 +60,13 @@ public class AlertRepository(AppDbContext db) : IAlertRepository
     {
         if (userId == Guid.Empty) return 0;
 
-        List<Guid> targetIds = reportIds.Distinct().ToList();
+        List<Guid> requestedIds = reportIds.Distinct().ToList();
+        if (requestedIds.Count == 0) return 0;
+
+        List<Guid> targetIds = await db.Reports
+            .Where(r => requestedIds.Contains(r.Id))
+            .Select(r => r.Id)
+            .ToListAsync(ct);
         if (targetIds.Count == 0) return 0;
 
         DateTime now = DateTime.UtcNow;
@@ -75,7 +101,49 @@ public class AlertRepository(AppDbContext db) : IAlertRepository
             await db.AlertReadStates.AddRangeAsync(newStates, ct);
         }
 
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            foreach (AlertReadState orphan in newStates)
+            {
+                db.Entry(orphan).State = EntityState.Detached;
+            }
+            List<AlertReadState> reloaded = await db.AlertReadStates
+                .Where(a => a.UserId == userId && targetIds.Contains(a.ReportId) && !a.IsRead)
+                .ToListAsync(ct);
+            foreach (AlertReadState row in reloaded)
+            {
+                row.IsRead = true;
+                row.ReadAt = now;
+            }
+            if (reloaded.Count > 0)
+            {
+                await db.SaveChangesAsync(ct);
+            }
+        }
         return targetIds.Count;
+    }
+
+    public async Task ResetReadStatesForReportAsync(Guid reportId, CancellationToken ct = default)
+    {
+        List<AlertReadState> states = await db.AlertReadStates
+            .Where(a => a.ReportId == reportId && a.IsRead)
+            .ToListAsync(ct);
+
+        if (states.Count == 0)
+        {
+            return;
+        }
+
+        foreach (AlertReadState state in states)
+        {
+            state.IsRead = false;
+            state.ReadAt = null;
+        }
+
+        await db.SaveChangesAsync(ct);
     }
 }

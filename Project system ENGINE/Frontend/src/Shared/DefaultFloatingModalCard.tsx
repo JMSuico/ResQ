@@ -32,6 +32,8 @@ const SIZE_MAP: Record<string, string> = {
   '4xl': 'max-w-4xl',
 };
 
+let activeModalScrollLockCount = 0;
+
 export const DefaultFloatingModalCard: FC<DefaultFloatingModalCardProps> = ({
   isOpen,
   onClose,
@@ -51,12 +53,15 @@ export const DefaultFloatingModalCard: FC<DefaultFloatingModalCardProps> = ({
   );
 
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-      window.addEventListener('keydown', handleKeyDown);
-    }
+    if (!isOpen) return;
+    activeModalScrollLockCount += 1;
+    document.body.style.overflow = 'hidden';
+    window.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.body.style.overflow = 'unset';
+      activeModalScrollLockCount = Math.max(0, activeModalScrollLockCount - 1);
+      if (activeModalScrollLockCount === 0) {
+        document.body.style.overflow = '';
+      }
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen, handleKeyDown]);

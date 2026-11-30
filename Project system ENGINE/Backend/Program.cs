@@ -102,26 +102,7 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 
         case "mysql":
         case "mariadb":
-            var mySqlConnection = builder.Configuration.GetConnectionString("MySqlConnection");
-            if (string.IsNullOrWhiteSpace(mySqlConnection))
-            {
-                mySqlConnection = builder.Configuration.GetConnectionString("DefaultConnection");
-            }
-            if (string.IsNullOrWhiteSpace(mySqlConnection))
-            {
-                mySqlConnection = "Server=localhost;Port=3306;Database=ResQTrackDb;User=root;Password=;";
-            }
-            ServerVersion serverVersion;
-            try
-            {
-                serverVersion = ServerVersion.AutoDetect(mySqlConnection);
-            }
-            catch
-            {
-                serverVersion = new MySqlServerVersion(new Version(8, 0, 36));
-            }
-            options.UseMySql(mySqlConnection, serverVersion, my => my.MigrationsAssembly("Backend"));
-            break;
+            throw new NotSupportedException("MySQL/MariaDB is not supported; configure DatabaseProvider to SqlServer or PostgreSql.");
 
         case "sqlserver":
         case "mssql":
@@ -192,7 +173,30 @@ var redisConnection = builder.Configuration.GetConnectionString("RedisConnection
 
 if (!string.IsNullOrWhiteSpace(redisConnection) && !redisConnection.Equals("none", StringComparison.OrdinalIgnoreCase))
 {
+    bool redisReachable = false;
     try
+    {
+        string rawHostPort = redisConnection.Split(',', StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        if (Uri.TryCreate(rawHostPort, UriKind.Absolute, out Uri? redisUri) && !string.IsNullOrWhiteSpace(redisUri.Host))
+        {
+            using var tcp = new System.Net.Sockets.TcpClient();
+            redisReachable = tcp.ConnectAsync(redisUri.Host, redisUri.Port > 0 ? redisUri.Port : 6379).Wait(300);
+        }
+        else
+        {
+            string[] hostParts = rawHostPort.Split(':');
+            string host = hostParts[0];
+            int port = hostParts.Length > 1 && int.TryParse(hostParts[1], out int parsedPort) ? parsedPort : 6379;
+            using var tcp = new System.Net.Sockets.TcpClient();
+            redisReachable = tcp.ConnectAsync(host, port).Wait(300);
+        }
+    }
+    catch
+    {
+        redisReachable = false;
+    }
+
+    if (redisReachable)
     {
         var effectiveRedisConfig =
             !redisConnection.Contains("connectTimeout", StringComparison.OrdinalIgnoreCase)
@@ -207,7 +211,7 @@ if (!string.IsNullOrWhiteSpace(redisConnection) && !redisConnection.Equals("none
             options.InstanceName = "ResQTrack_";
         });
     }
-    catch
+    else
     {
         builder.Services.AddDistributedMemoryCache();
     }

@@ -39,7 +39,7 @@ export const RadioButton: FC<RadioButtonProps> = ({
           {...props}
         />
         <div className="w-4 h-4 rounded-full border border-[#D4B8AA] bg-[#FFFBF7] peer-checked:border-[#670626] peer-checked:bg-[#670626] transition-all duration-150 flex items-center justify-center shadow-sm peer-focus:ring-2 peer-focus:ring-[#A83B4D]/35">
-          <div className="w-1.5 h-1.5 rounded-full bg-[#F7F1EA] opacity-0 peer-checked:opacity-100 transition-opacity" />
+          <div className={`w-1.5 h-1.5 rounded-full bg-[#F7F1EA] transition-opacity ${checked ? 'opacity-100' : 'opacity-0'}`} />
         </div>
       </div>
 

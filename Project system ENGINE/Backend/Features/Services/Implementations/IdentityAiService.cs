@@ -24,6 +24,9 @@ namespace Backend.Features.Services.Implementations;
 
 public class IdentityAiService : IIdentityAiService
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> IdTokenFrontHashBindings =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static readonly string[] DefaultProviderOrder =
         ["claude", "gemini", "openai"];
 
@@ -305,6 +308,10 @@ public class IdentityAiService : IIdentityAiService
                             payloadJson: forensics.RawJson,
                             ct: ct);
                         issuedToken = issued.Token;
+                        if (!string.IsNullOrWhiteSpace(issued.TokenId))
+                        {
+                            IdTokenFrontHashBindings[issued.TokenId] = Convert.ToHexString(SHA256.HashData(frontBytes)).ToLowerInvariant();
+                        }
                     }
 
                     RoboflowWorkflowDetectionResult? fallbackIdDetection = forensics.RoboflowDetection;
@@ -818,6 +825,36 @@ public class IdentityAiService : IIdentityAiService
                     normalized128D: normalized128D,
                     claudeTrainingCacheActive: _claudeClient.IsConfigured);
             }
+
+            if (frontIdBytes is { Length: > 0 } &&
+                IdTokenFrontHashBindings.TryGetValue(idTokenValidation.TokenId, out string? expectedFrontSha))
+            {
+                string submittedFrontSha = Convert.ToHexString(SHA256.HashData(frontIdBytes)).ToLowerInvariant();
+                if (!string.Equals(submittedFrontSha, expectedFrontSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    combinedSignatureJson = BuildGeometricSignatureJson("VerificationTokenGate", patternHash, 0.0, request.SamplingFps);
+                    return BuildFacialFailureResponse(
+                        errorCode: "INVALID_VERIFICATION_TOKEN",
+                        errorMessage: "Submitted Front Government ID image does not match the verified ID token.",
+                        providerUsed: "VerificationTokenGate",
+                        isValidGeometry: false,
+                        isLiveHuman: false,
+                        isFaceMatchedToId: false,
+                        faceToIdSimilarity: 0.0,
+                        requiresPendingManualReview: false,
+                        livenessConfidence: 0.0,
+                        ovalAlignment: ovalAlignment,
+                        rightBytes: rightBytes,
+                        leftBytes: leftBytes,
+                        blinkBytes: blinkBytes,
+                        patternHash: patternHash,
+                        ratiosJson: ratiosJson,
+                        ratiosDict: ratiosDict,
+                        combinedSignatureJson: combinedSignatureJson,
+                        normalized128D: normalized128D,
+                        claudeTrainingCacheActive: _claudeClient.IsConfigured);
+                }
+            }
         }
 
         string? effectivePoseFramesJson = BuildEffectivePoseFramesJson(
@@ -828,7 +865,7 @@ public class IdentityAiService : IIdentityAiService
             blinkBytes);
         int blurVariance = request.BlurVariance
             ?? ExtractBlurVarianceFromJson(request.GeometricSignatureJson)
-            ?? (hasCenter ? 100 : 0);
+            ?? 0;
 
         var matchResult = await _faceToIdMatchStrategy.EvaluateMatchAsync(
             new FaceToGovIdMatchInput(

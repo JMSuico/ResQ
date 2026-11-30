@@ -21,20 +21,37 @@ public class ReportRepository(AppDbContext db) : IReportRepository
     public Task<List<Report>> GetByReporterIdAsync(Guid reporterId, CancellationToken ct = default) =>
         db.Reports.AsNoTracking().Include(r => r.AllocatedUnit).Where(r => r.ReporterId == reporterId).OrderByDescending(r => r.CreatedAt).Take(500).ToListAsync(ct);
 
-    public Task<List<Report>> GetByUnitAgencyAsync(ResponderUnitType agency, CancellationToken ct = default) =>
-        db.Reports
+    public Task<List<Report>> GetByUnitAgencyAsync(ResponderUnitType agency, CancellationToken ct = default)
+    {
+        if (agency == ResponderUnitType.None)
+        {
+            return Task.FromResult(new List<Report>());
+        }
+
+        string agencyUpper = agency.ToString().ToUpperInvariant();
+        return db.Reports
             .AsNoTracking()
             .Include(r => r.AllocatedUnit)
             .Where(r => (r.AllocatedUnit != null && r.AllocatedUnit.Agency == agency) ||
                         (r.AllocatedUnitId == null && r.RecommendedAgencyUnit != null &&
-                         (r.RecommendedAgencyUnit.Contains(agency.ToString()) ||
-                          (agency == ResponderUnitType.RHU && r.RecommendedAgencyUnit.Contains("Medical")) ||
-                          (agency == ResponderUnitType.FIRE && r.RecommendedAgencyUnit.Contains("FIRE")) ||
-                          (agency == ResponderUnitType.PNP && r.RecommendedAgencyUnit.Contains("Police")) ||
-                          r.RecommendedAgencyUnit.Contains("Joint Dispatch"))))
+                         (r.RecommendedAgencyUnit.ToUpper().Contains(agencyUpper) ||
+                          r.RecommendedAgencyUnit.ToUpper().Contains("JOINT DISPATCH") ||
+                          (agency == ResponderUnitType.RHU &&
+                           (r.RecommendedAgencyUnit.ToUpper().Contains("RHU") ||
+                            r.RecommendedAgencyUnit.ToUpper().Contains("MEDIC"))) ||
+                          (agency == ResponderUnitType.FIRE &&
+                           (r.RecommendedAgencyUnit.ToUpper().Contains("FIRE") ||
+                            r.RecommendedAgencyUnit.ToUpper().Contains("BFP"))) ||
+                          ((agency == ResponderUnitType.PNP || agency == ResponderUnitType.Security) &&
+                           (r.RecommendedAgencyUnit.ToUpper().Contains("PNP") ||
+                            r.RecommendedAgencyUnit.ToUpper().Contains("POLICE") ||
+                            r.RecommendedAgencyUnit.ToUpper().Contains("SECURITY"))) ||
+                          (agency == ResponderUnitType.LDRRMO &&
+                           r.RecommendedAgencyUnit.ToUpper().Contains("LDRRMO")))))
             .OrderByDescending(r => r.CreatedAt)
             .Take(500)
             .ToListAsync(ct);
+    }
 
     public async Task AddAsync(Report report, CancellationToken ct = default)
     {

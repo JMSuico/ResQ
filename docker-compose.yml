@@ -118,7 +118,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ROBOFLOW_API_KEY: ${ROBOFLOW_API_KEY:-}
       Claude__Model: ${CLAUDE_MODEL:-claude-sonnet-4-6}
-      Claude__FallbackModel: ${CLAUDE_FALLBACK_MODEL:-claude-sonnet-5-5}
+      Claude__FallbackModel: ${CLAUDE_FALLBACK_MODEL:-claude-haiku-4-5-20251001}
       Claude__IncidentVisionModel: ${CLAUDE_INCIDENT_VISION_MODEL:-claude-haiku-4-5-20251001}
       Claude__Endpoint: ${CLAUDE_ENDPOINT:-https://api.anthropic.com/v1/messages}
       Roboflow__ApiUrl: ${ROBOFLOW_API_URL:-https://serverless.roboflow.com}

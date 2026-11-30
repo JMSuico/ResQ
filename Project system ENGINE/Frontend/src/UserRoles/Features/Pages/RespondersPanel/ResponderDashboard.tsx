@@ -5,7 +5,7 @@
 // Stitch Official Cherry (#670626) / Warm Ivory (#F7F1EA) / Soft Beige (#E9D9D0) / Muted Cherry (#A83B4D) Clay Design System.
 // Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis, ZERO external Unsplash URLs.
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useSession } from '@/Hooks/useSession';
 import {
@@ -33,6 +33,8 @@ import {
 import {
   SatelliteCommandMap,
   MapMarker,
+  IncidentPinData,
+  ResponderMapUnit,
   SearchBar,
   TableCardToggle,
   useTableCardView,
@@ -109,7 +111,7 @@ export interface TacticalRadarPointer {
   imageUrl: string;
   note: string;
   createdAt: string;
-  agency: 'RHU' | 'FIRE' | 'PNP' | 'MDRRMO';
+  agency: 'RHU' | 'FIRE' | 'PNP' | 'MDRRMO' | 'JOINT';
 }
 
 const TWO_MINUTES_MS = 2 * 60 * 1000;
@@ -147,13 +149,50 @@ const classifyIsMedicCategory = (category: unknown, title?: unknown): boolean =>
 
 const resolvePointerAgency = (
   recommendedUnit?: string | null,
-  isMedic?: boolean
-): 'RHU' | 'FIRE' | 'PNP' | 'MDRRMO' => {
-  const norm = String(recommendedUnit ?? '').trim().toUpperCase();
-  if (norm === 'RHU') return 'RHU';
-  if (norm === 'FIRE' || norm === 'BFP') return 'FIRE';
-  if (norm === 'PNP' || norm === 'POLICE') return 'PNP';
-  if (norm === 'MDRRMO' || norm === 'LDRRMO') return 'MDRRMO';
+  isMedic?: boolean,
+  category?: string | null
+): 'RHU' | 'FIRE' | 'PNP' | 'MDRRMO' | 'JOINT' => {
+  const upper = String(recommendedUnit ?? '').trim().toUpperCase();
+  if (upper.includes('JOINT DISPATCH')) return 'JOINT';
+  if (upper.includes('RHU') || upper.includes('MEDIC')) return 'RHU';
+  if (upper.includes('FIRE') || upper.includes('BFP')) return 'FIRE';
+  if (upper.includes('PNP') || upper.includes('POLICE') || upper.includes('SECURITY')) return 'PNP';
+  if (upper.includes('MDRRMO') || upper.includes('LDRRMO')) return 'MDRRMO';
+
+  const catNorm = String(category ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z]/g, '');
+  if (
+    catNorm === 'medicalemergency' ||
+    catNorm.includes('medical') ||
+    catNorm.includes('cardiac') ||
+    catNorm.includes('trauma') ||
+    catNorm.includes('obstetric') ||
+    catNorm.includes('drowning')
+  ) {
+    return 'RHU';
+  }
+  if (
+    catNorm === 'structuralfire' ||
+    catNorm.includes('fire') ||
+    catNorm.includes('arson') ||
+    catNorm.includes('hazmat')
+  ) {
+    return 'FIRE';
+  }
+  if (
+    catNorm === 'crimeorsecurity' ||
+    catNorm === 'vehicularaccident' ||
+    catNorm.includes('crime') ||
+    catNorm.includes('security') ||
+    catNorm.includes('police') ||
+    catNorm.includes('vehicular') ||
+    catNorm.includes('accident')
+  ) {
+    return 'PNP';
+  }
+
   return isMedic ? 'RHU' : 'MDRRMO';
 };
 
@@ -388,7 +427,11 @@ export const ResponderDashboard: React.FC = () => {
           imageUrl: cleanImage,
           note: d.note || 'No field notes.',
           createdAt: d.createdAt,
-          agency: resolvePointerAgency(d.recommendedAgencyUnit, isMedic)
+          agency: resolvePointerAgency(
+            d.recommendedAgencyUnit || d.allocatedUnitCode,
+            isMedic,
+            d.category
+          )
         };
       }),
     [allReports]
@@ -396,6 +439,7 @@ export const ResponderDashboard: React.FC = () => {
 
   const isPointerInUnitScope = useCallback(
     (ptr: TacticalRadarPointer): boolean => {
+      if (ptr.agency === 'JOINT') return true;
       if (activeUnit === 'RHU') return ptr.isMedicAllowed || ptr.agency === 'RHU';
       if (activeUnit === 'FIRE') return ptr.agency === 'FIRE';
       return ptr.agency === 'PNP';
@@ -410,10 +454,30 @@ export const ResponderDashboard: React.FC = () => {
     return allRadarPointers;
   }, [allRadarPointers, radarSortMode, isPointerInUnitScope]);
 
+  const hasAppliedInitialParamsRef = useRef<boolean>(false);
+
   useEffect(() => {
+    hasAppliedInitialParamsRef.current = false;
+  }, [location.search]);
+
+  useEffect(() => {
+    if (hasAppliedInitialParamsRef.current) return;
+
     const params = new URLSearchParams(location.search);
     const expandMapParam = params.get('expandMap');
     const focusIncidentId = params.get('focusIncidentId') || params.get('incidentId');
+
+    if (expandMapParam !== 'true' && !focusIncidentId) {
+      hasAppliedInitialParamsRef.current = true;
+      return;
+    }
+
+    if (focusIncidentId && allRadarPointers.length === 0) {
+      if (expandMapParam === 'true') {
+        setIsExpandMapOpen(true);
+      }
+      return;
+    }
 
     if (expandMapParam === 'true') {
       setIsExpandMapOpen(true);
@@ -432,6 +496,8 @@ export const ResponderDashboard: React.FC = () => {
         setSelectedPointer(target);
       }
     }
+
+    hasAppliedInitialParamsRef.current = true;
   }, [location.search, allRadarPointers]);
 
   // Real-time 1s clock for 2-minute Done fade countdown notice
@@ -489,7 +555,10 @@ export const ResponderDashboard: React.FC = () => {
 
       const eventPayload = {
         type: 'RESPONDER_STATUS_CHANGE',
+        id: myUnit?.id || session?.userId || activeUnit,
+        title: `${responderFullName} unit status: ${nextStatus}`,
         unit: activeUnit,
+        targetUnit: activeUnit,
         responderName: responderFullName,
         rank: session?.rankOrTitle || 'Responder',
         fieldStatus: nextStatus,
@@ -523,7 +592,16 @@ export const ResponderDashboard: React.FC = () => {
     try {
       await verifyReport(item.id, targetStatus, note);
       showStatusFeedback(`Incident ${item.referenceCode} updated to ${targetStatus}.`);
-      dispatchReportEvent({ type: 'REPORT_VERIFIED', reportId: item.id, status: targetStatus });
+      dispatchReportEvent({
+        type: 'REPORT_VERIFIED',
+        id: item.id,
+        reportId: item.id,
+        referenceCode: item.referenceCode,
+        title: item.title,
+        category: item.category,
+        targetUnit: item.recommendedAgencyUnit || activeUnit,
+        status: targetStatus
+      });
       await loadData();
       if (selectedIncident?.id === item.id) {
         setSelectedIncident({
@@ -549,7 +627,17 @@ export const ResponderDashboard: React.FC = () => {
     try {
       await assignUnitToReport(item.id, myUnit.id);
       showStatusFeedback(`Dispatched ${myUnit.unitCode} to ${item.referenceCode}.`);
-      dispatchReportEvent({ type: 'UNIT_DISPATCHED', reportId: item.id, unitCode: myUnit.unitCode });
+      dispatchReportEvent({
+        type: 'UNIT_DISPATCHED',
+        id: item.id,
+        reportId: item.id,
+        referenceCode: item.referenceCode,
+        title: item.title,
+        category: item.category,
+        targetUnit: myUnit.agency || activeUnit,
+        unitCode: myUnit.unitCode,
+        status: 'Allocated'
+      });
       await loadData();
     } catch {
       showStatusFeedback(`Failed to dispatch ${myUnit.unitCode} on server.`);
@@ -885,6 +973,103 @@ export const ResponderDashboard: React.FC = () => {
   const effectiveMapCenterLat = mapCenterOverride?.lat ?? coords.latitude;
   const effectiveMapCenterLng = mapCenterOverride?.lng ?? coords.longitude;
 
+  const mapResponders: ResponderMapUnit[] = useMemo(() => {
+    const units: ResponderMapUnit[] = roster
+      .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
+      .map((u) => ({
+        id: u.id,
+        unitCode: u.unitCode,
+        name: `${u.unitCode} · ${u.unitName}`,
+        lat: u.baseLatitude,
+        lng: u.baseLongitude,
+        status: u.status,
+        agency: u.agency
+      }));
+
+    if (typeof coords.latitude === 'number' && typeof coords.longitude === 'number') {
+      units.unshift({
+        id: 'self-gps',
+        unitCode: activeUnit,
+        name: `${responderFullName} · ${fieldStatus}`,
+        lat: coords.latitude,
+        lng: coords.longitude,
+        status: fieldStatus,
+        agency: activeUnit
+      });
+    }
+
+    return units;
+  }, [roster, coords.latitude, coords.longitude, activeUnit, responderFullName, fieldStatus]);
+
+  const handleCloseMapCallout = useCallback(() => {
+    setSelectedPointer(null);
+  }, []);
+
+  const handleSelectMapIncident = useCallback(
+    (inc: IncidentPinData) => {
+      if (inc.isFixture) {
+        showStatusFeedback(`Read-only infrastructure fixture: ${inc.title || inc.id}`);
+        return;
+      }
+      const ptr = allRadarPointers.find((p) => p.id === inc.id);
+      if (ptr) {
+        setSelectedPointer(ptr);
+      }
+    },
+    [allRadarPointers, showStatusFeedback]
+  );
+
+  const handleOpenMapClosureEvidence = useCallback(
+    (inc: IncidentPinData) => {
+      if (inc.isFixture) {
+        showStatusFeedback('Infrastructure fixtures are read-only and cannot be closed as incident cases.');
+        return;
+      }
+      const matched =
+        allReports.find((r) => r.id === inc.id) ||
+        dispatches.find((r) => r.id === inc.id) ||
+        null;
+      if (matched) {
+        setClosureTargetIncident(matched);
+      } else {
+        showStatusFeedback(`Unable to locate report record ${inc.id} for closure evidence.`);
+      }
+    },
+    [allReports, dispatches, showStatusFeedback]
+  );
+
+  const handleMapRequestDeploy = useCallback(
+    (inc: IncidentPinData) => {
+      if (inc.isFixture) {
+        showStatusFeedback('Infrastructure fixtures are read-only and cannot be dispatched.');
+        return;
+      }
+      const matched =
+        allReports.find((r) => r.id === inc.id) ||
+        dispatches.find((r) => r.id === inc.id);
+      const refCode = matched?.referenceCode || inc.id;
+      showStatusFeedback(`Opening tactical deployment channel for ${refCode}...`);
+      setSelectedPointer(null);
+      setSelectedIncident(null);
+      setIsExpandMapOpen(false);
+      const query = new URLSearchParams({ incidentId: inc.id });
+      if (inc.title) query.set('title', inc.title);
+      if (inc.locationLabel || inc.place) {
+        query.set('location', inc.locationLabel || inc.place);
+      }
+      if (typeof inc.lat === 'number' && typeof inc.lng === 'number') {
+        query.set('coordinates', `${inc.lat.toFixed(4)}° N, ${inc.lng.toFixed(4)}° E`);
+      }
+      if (inc.severity) query.set('severity', inc.severity);
+      navigate(`/responder/request-deploy?${query.toString()}`);
+    },
+    [allReports, dispatches, navigate, showStatusFeedback]
+  );
+
+  const handleToggleMapExpand = useCallback(() => {
+    setIsExpandMapOpen((prev) => !prev);
+  }, []);
+
   return (
     <div className="flex flex-col gap-6 text-[#F7F1EA] select-none pb-8 w-full">
       {statusToast && (
@@ -1216,26 +1401,17 @@ export const ResponderDashboard: React.FC = () => {
             <div className="h-full w-full relative">
               <SatelliteCommandMap
                 markers={markers}
+                responders={mapResponders}
                 centerLat={effectiveMapCenterLat}
                 centerLng={effectiveMapCenterLng}
                 roleFilter={activeUnit}
                 selectedIncidentId={selectedPointer?.id || null}
-                onCloseCallout={() => setSelectedPointer(null)}
-                onSelectIncident={(inc) => {
-                  const ptr = allRadarPointers.find((p) => p.id === inc.id);
-                  if (ptr) setSelectedPointer(ptr);
-                }}
-                onOpenClosureEvidence={(inc) => {
-                  const matched =
-                    allReports.find((r) => r.id === inc.id) ||
-                    dispatches.find((r) => r.id === inc.id) ||
-                    null;
-                  if (matched) {
-                    setClosureTargetIncident(matched);
-                  }
-                }}
+                onCloseCallout={handleCloseMapCallout}
+                onSelectIncident={handleSelectMapIncident}
+                onRequestDeploy={handleMapRequestDeploy}
+                onOpenClosureEvidence={handleOpenMapClosureEvidence}
                 isExpanded={isExpandMapOpen}
-                onToggleExpand={() => setIsExpandMapOpen((prev) => !prev)}
+                onToggleExpand={handleToggleMapExpand}
                 className="h-full w-full"
               />
 
@@ -1243,16 +1419,16 @@ export const ResponderDashboard: React.FC = () => {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setIsExpandMapOpen((prev) => !prev);
+                  handleToggleMapExpand();
                 }}
-                className="absolute top-3 right-3 z-[400] px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] border border-[#F7F1EA]/30 font-mono text-xs font-bold flex items-center gap-1.5 shadow-lg transition-all cursor-pointer"
+                className="absolute top-3 right-3 z-[450] px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] border border-[#F7F1EA]/30 font-mono text-xs font-bold flex items-center gap-1.5 shadow-lg transition-all cursor-pointer"
                 title="Expand Map"
               >
                 <Maximize2 className="w-3.5 h-3.5" />
                 <span>Expand</span>
               </button>
 
-              <div className="absolute bottom-3 right-3 z-[400] pointer-events-none px-3 py-1.5 rounded-lg bg-[#F7F1EA]/95 border border-[#670626]/25 font-mono text-xs font-bold text-[#670626] shadow-md">
+              <div className="absolute bottom-4 left-4 z-[450] pointer-events-none px-3 py-1.5 rounded-lg bg-[#F7F1EA]/95 border border-[#670626]/25 font-mono text-xs font-bold text-[#670626] shadow-md">
                 {formatGpsCoord(effectiveMapCenterLat, effectiveMapCenterLng)}
               </div>
             </div>
@@ -2133,13 +2309,19 @@ export const ResponderDashboard: React.FC = () => {
         incident={closureTargetIncident}
         responderUnit={activeUnit}
         onSubmitted={(result: ClosureEvidenceSubmissionResult) => {
+          const targetReport = result.report || closureTargetIncident;
           showStatusFeedback(
             result.message ||
-              `Updated ${result.report?.referenceCode || 'incident'} (${result.reportStatus})`
+              `Updated ${targetReport?.referenceCode || 'incident'} (${result.reportStatus})`
           );
           dispatchReportEvent({
             type: 'CLOSURE_EVIDENCE_SUBMITTED',
-            reportId: result.report?.id,
+            id: targetReport?.id,
+            reportId: targetReport?.id,
+            referenceCode: targetReport?.referenceCode,
+            title: targetReport?.title,
+            category: targetReport?.category,
+            targetUnit: activeUnit,
             status: result.reportStatus
           });
           if (selectedIncident?.id && result.report?.id === selectedIncident.id) {

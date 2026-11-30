@@ -135,6 +135,21 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
       });
 
       setSubmissionResult(result);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              id: incident.id,
+              reportId: incident.id,
+              referenceCode: incident.referenceCode,
+              title: incident.title,
+              category: incident.category,
+              targetUnit: responderUnit,
+              status: result.reportStatus
+            }
+          })
+        );
+      }
       onSubmitted?.(result);
     } catch (err: unknown) {
       setErrorMessage(

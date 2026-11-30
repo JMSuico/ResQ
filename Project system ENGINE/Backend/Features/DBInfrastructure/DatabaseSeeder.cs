@@ -723,10 +723,11 @@ public static class DatabaseSeeder
             if (!hasEnrollment)
             {
                 float[] demoVector = new float[128];
+                byte[] randomSeedBytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(128 * sizeof(float));
                 for (int i = 0; i < 128; i++)
                 {
-                    int charCode = (int)demoUser.Email[i % demoUser.Email.Length];
-                    demoVector[i] = (float)Math.Sin((i + 1) * (charCode + 1) * 0.17);
+                    uint rawInt = BitConverter.ToUInt32(randomSeedBytes, i * sizeof(float));
+                    demoVector[i] = ((rawInt / (float)uint.MaxValue) * 2.0f) - 1.0f;
                 }
                 float norm = (float)Math.Sqrt(demoVector.Sum(x => x * x));
                 if (norm > 0)
@@ -734,8 +735,9 @@ public static class DatabaseSeeder
                     for (int i = 0; i < 128; i++) demoVector[i] /= norm;
                 }
 
-                byte[] templateBytes = new byte[128 * sizeof(float)];
-                Buffer.BlockCopy(demoVector, 0, templateBytes, 0, templateBytes.Length);
+                byte[] plainTemplateBytes = new byte[128 * sizeof(float)];
+                Buffer.BlockCopy(demoVector, 0, plainTemplateBytes, 0, plainTemplateBytes.Length);
+                byte[] templateBytes = CaptureStorageHelper.EncryptBiometricTemplateBytes(plainTemplateBytes);
 
                 db.BiometricEnrollments.Add(new BiometricEnrollment
                 {

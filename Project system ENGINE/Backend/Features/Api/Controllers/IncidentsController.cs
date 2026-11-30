@@ -3,6 +3,7 @@
 // DO NOT allow non-admin users to verify reports or allocate responder units.
 
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Helpers.Infrastructure;
@@ -41,6 +42,14 @@ public class IncidentsController(ITriageService triageService, IReportService re
         {
             return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
         }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (DbUpdateException)
+        {
+            return BadRequest(new { message = "Incident report could not be saved due to invalid or conflicting data." });
+        }
     }
 
     [HttpPost("incidents/analyze-image")]
@@ -76,20 +85,38 @@ public class IncidentsController(ITriageService triageService, IReportService re
 
     [HttpPost("reports/{id:guid}/allocate")]
     [HttpPost("reports/{id:guid}/assign")]
-    public async Task<IActionResult> AllocateUnitAsync(Guid id, [FromBody] AllocateReportRequest request, CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may allocate duty units." })
-            : (request.UnitId ?? request.ResponderId) is not { } targetId
-                ? BadRequest(new { message = "Target unitId or responderId is required." })
-                : await triageService.AllocateUnitAsync(id, CurrentUserId, targetId, ct) is var (success, error) && success
-                    ? Ok(new { message = "Unit successfully allocated.", reportId = id.ToString(), responderId = targetId.ToString() })
-                    : BadRequest(new { message = error });
+    public async Task<IActionResult> AllocateUnitAsync(Guid id, [FromBody] AllocateReportRequest request, CancellationToken ct)
+    {
+        if (!IsAuthorizedResponderOrAdmin)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may allocate duty units." });
+
+        if ((request.UnitId ?? request.ResponderId) is not { } targetId)
+            return BadRequest(new { message = "Target unitId or responderId is required." });
+
+        try
+        {
+            var (success, error) = await triageService.AllocateUnitAsync(id, CurrentUserId, targetId, ct);
+            return success
+                ? Ok(new { message = "Unit successfully allocated.", reportId = id.ToString(), responderId = targetId.ToString() })
+                : BadRequest(new { message = error });
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
 
     [HttpPut("reports/{id:guid}/severity")]
     public async Task<IActionResult> UpdateSeverityAsync(Guid id, [FromBody] UpdateSeverityRequest request, CancellationToken ct) =>
         !IsAuthorizedResponderOrAdmin
             ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may update incident severity." })
-            : await triageService.UpdateReportSeverityAsync(id, CurrentUserId, request.Severity, ct) is var (success, error) && success
-                ? Ok(new { message = "Severity updated successfully." })
-                : BadRequest(new { message = error });
+            : !Enum.IsDefined(request.Severity)
+                ? BadRequest(new { message = "Invalid incident severity value." })
+                : await triageService.UpdateReportSeverityAsync(id, CurrentUserId, request.Severity, ct) is var (success, error) && success
+                    ? Ok(new { message = "Severity updated successfully." })
+                    : BadRequest(new { message = error });
 }

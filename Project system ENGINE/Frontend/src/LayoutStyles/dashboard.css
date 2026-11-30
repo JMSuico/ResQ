@@ -28,7 +28,7 @@
 }
 .topbar {
   position: relative;
-  z-index: 100000;
+  z-index: 90;
   flex: none;
   display: flex;
   align-items: center;
@@ -378,7 +378,7 @@
 }
 .dash {
   position: relative;
-  z-index: 10;
+  z-index: auto;
   flex: 1 1 auto;
   display: flex;
   min-height: 0;
@@ -1074,21 +1074,18 @@
 }
 
 @media (max-width: 900px) {
-  .app-shell { --side-w: 64px; --brand-w: auto; }
+  .app-shell { --side-w: 220px; --brand-w: auto; }
 
   .brandbar { padding-left: 16px; }
   .brandbar__sub { display: none; }
 
   .search { margin-left: 16px; }
 
-  .nav__item { justify-content: center; padding: 0; }
-  .nav__label { display: none; }
-
   .stats { width: 270px; }
   .coords { gap: 10px; padding: 10px 12px; }
 }
 
-@media (max-width: 700px) {
+@media (max-width: 767px) {
   .app-shell { --side-w: 0px; --brand-w: auto; }
 
   .sidebar { display: none; }
@@ -1137,7 +1134,7 @@
 
 .tabbar { display: none; }
 
-@media (max-width: 700px) {
+@media (max-width: 767px) {
   .tabbar {
     position: fixed;
     left: 0;

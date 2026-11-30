@@ -2,6 +2,8 @@
 // Responsibility: Validates session tokens and enforces per-request database verification of user status.
 // DO NOT trust cached JWT claims without checking active database account status.
 
+using System.Text;
+using System.Text.Json;
 using Backend.Features.Data.Enums;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Interfaces;
@@ -30,11 +32,23 @@ public class SessionVerificationMiddleware(RequestDelegate next)
         "/api/identity/ai-extract",
         "/api/identity/ai-status",
         "/api/standby-ai/status",
-        "/api/standby-ai/auto-approve-gov-id",
-        "/api/standby-ai/auto-dispatch-responder",
         "/api/reports/analyze-image",
         "/api/incidents/analyze-image",
         "/api/analytics/overview"
+    };
+
+    // Exact pre-registration identity endpoints (registration happens before a session exists).
+    // Every other /api/identity* route requires an authenticated session.
+    private static readonly HashSet<string> PublicIdentityPaths = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "/api/identity/ai-status",
+        "/api/identity/ai-extract",
+        "/api/identity/ocr/extract",
+        "/api/identity-documents/analyze",
+        "/api/identity/biometrics/analyze-geometry",
+        "/api/identity/biometrics/training-status",
+        "/api/identity/roboflow/detect-face",
+        "/api/identity/roboflow/detect-id"
     };
 
     private static bool IsAdminPortRequest(HttpRequest request)
@@ -67,8 +81,8 @@ public class SessionVerificationMiddleware(RequestDelegate next)
         string rawPath = context.Request.Path.Value?.ToLowerInvariant() ?? string.Empty;
         string path = rawPath.TrimEnd('/');
 
-        // Skip public routes, health checks, identity extraction endpoints, or distress beacon emergency pings
-        if (path == "/api/health" || path == "/health" || path.StartsWith("/api/health") || !path.StartsWith("/api") || PublicPaths.Contains(path) || path.StartsWith("/api/identity") || path.Contains("/image") || path.EndsWith("/beacon"))
+        // Skip only explicit public routes: health checks, static non-API paths, and pre-registration identity extraction endpoints.
+        if (path == "/api/health" || path == "/health" || path.StartsWith("/api/health") || !path.StartsWith("/api") || PublicPaths.Contains(path) || PublicIdentityPaths.Contains(path))
         {
             await next(context);
             return;
@@ -120,6 +134,22 @@ public class SessionVerificationMiddleware(RequestDelegate next)
             return;
         }
 
+        if (path.StartsWith("/api/standby-ai/auto-approve-gov-id") && user.Role != UserRole.LDRRMO_Admin)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { message = "Only LDRRMO Administrators may trigger Gov-ID auto-approval." });
+            return;
+        }
+
+        if (path == "/api/standby-ai/auto-dispatch-responder" &&
+            user.Role != UserRole.LDRRMO_Admin &&
+            user.Role != UserRole.Responder)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { message = "Only LDRRMO Administrators and Responders may use auto-dispatch." });
+            return;
+        }
+
         // Attach authenticated user identity to HttpContext items
         context.Items["UserId"] = user.Id;
         context.Items["UserRole"] = user.Role;
@@ -128,5 +158,36 @@ public class SessionVerificationMiddleware(RequestDelegate next)
         context.Items["User"] = user;
 
         await next(context);
+    }
+
+    private static async Task<bool> RequestsApplyDispatchAsync(HttpRequest request)
+    {
+        try
+        {
+            request.EnableBuffering();
+            using var reader = new StreamReader(request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+            string body = await reader.ReadToEndAsync();
+            request.Body.Position = 0;
+
+            if (string.IsNullOrWhiteSpace(body))
+                return false;
+
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return false;
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "applyDispatch", StringComparison.OrdinalIgnoreCase))
+                    return prop.Value.ValueKind == JsonValueKind.True;
+            }
+        }
+        catch
+        {
+            if (request.Body.CanSeek)
+                request.Body.Position = 0;
+        }
+
+        return false;
     }
 }

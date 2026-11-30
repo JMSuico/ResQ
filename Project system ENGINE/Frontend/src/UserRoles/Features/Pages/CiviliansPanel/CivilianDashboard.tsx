@@ -9,6 +9,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
+  AlertTriangle,
   CheckCircle2,
   Camera,
   MapPin,
@@ -19,6 +20,7 @@ import {
   Maximize2,
   Clock
 } from 'lucide-react';
+import { ApiError } from '@/Endpoints/apiClient';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
 import { CameraCaptureModal, CameraCaptureMetadata } from '@/Shared/CameraCaptureModal';
@@ -34,6 +36,16 @@ import { CivilianButton } from './Shared/CivilianButton';
 const REFRESH_INTERVAL_MS = 8000;
 const SUCCESS_TOAST_TIMEOUT_MS = 9000;
 const CONTACT_STORAGE_KEY = 'resqtrack_reporter_contact_number';
+
+const VALID_SEVERITIES = ['Critical', 'High', 'Medium', 'Low'] as const;
+type ValidSeverity = (typeof VALID_SEVERITIES)[number];
+
+const resolveValidSeverity = (candidate?: string | null): ValidSeverity => {
+  if (!candidate) return 'Critical';
+  const lower = candidate.trim().toLowerCase();
+  const matched = VALID_SEVERITIES.find((s) => s.toLowerCase() === lower);
+  return matched || 'Critical';
+};
 
 const ACTIVE_INCIDENT_CATEGORIES = new Set<string>([
   'VehicularAccident',
@@ -113,12 +125,15 @@ const formatDashboardStatus = (report: ExtendedReportItem): { label: string; pil
 export const CivilianDashboard: React.FC = () => {
   const navigate = useNavigate();
   const { session } = useSession();
-  const { coords, isHardwareGeolocated, resolvedAddress, refreshGps } = useGpsLocation();
+  const { coords, isHardwareGeolocated, error: gpsError, resolvedAddress, refreshGps, refreshLocation } =
+    useGpsLocation();
 
   const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
   const [myReports, setMyReports] = useState<ExtendedReportItem[]>([]);
   const [isCameraOpen, setIsCameraOpen] = useState<boolean>(false);
   const [reportSuccess, setReportSuccess] = useState<string | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportErrorIs401, setReportErrorIs401] = useState<boolean>(false);
   const [gpsWarning, setGpsWarning] = useState<string | null>(null);
   const [reporterContactNumber, setReporterContactNumber] = useState<string>(() => getStoredContactNumber());
   const [includeContactCheck, setIncludeContactCheck] = useState<boolean>(() => Boolean(getStoredContactNumber()));
@@ -154,8 +169,10 @@ export const CivilianDashboard: React.FC = () => {
         return tb - ta;
       });
       setMyReports(filteredMine);
-    } catch (err) {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to refresh civilian dashboard feeds.';
       console.error('Error refreshing civilian dashboard feeds:', err);
+      setReportError(msg);
       setFixtures([]);
     }
   }, [session?.userId]);
@@ -204,41 +221,47 @@ export const CivilianDashboard: React.FC = () => {
   const handleResyncGps = () => {
     setIsResyncingGps(true);
     setGpsWarning(null);
+    refreshLocation();
     refreshGps();
     setTimeout(() => setIsResyncingGps(false), 1000);
   };
 
   const handleQuickIncidentTrigger = () => {
+    setReportError(null);
+    setReportErrorIs401(false);
     if (!isHardwareGeolocated && coords.isFallback) {
-      refreshGps();
-      setGpsWarning('Enable device GPS/location before opening camera.');
-      return;
+      refreshLocation();
+      setGpsWarning(
+        gpsError ||
+          'Hardware GPS unavailable on this connection. Using municipal fallback coordinates (flagged for manual verification).'
+      );
+    } else {
+      setGpsWarning(null);
     }
-    setGpsWarning(null);
     setIsCameraOpen(true);
   };
 
   const handleQuickReport = async (dataUrl: string, meta?: CameraCaptureMetadata) => {
+    setReportError(null);
+    setReportErrorIs401(false);
     try {
       const trimmedContact = includeContactCheck ? reporterContactNumber.trim() : '';
       const aiPreview = meta?.aiPreview;
       const isGenuine = aiPreview?.isGenuineIncident === true && aiPreview?.detectedCategory !== 'NonIncident';
+      const isFallbackGps = !isHardwareGeolocated || coords.isFallback;
       const payload: CivilianCreateReportPayload = {
         title: 'Incident Reported via One-Tap Incident',
         note: `One-Tap Incident Camera. ${currentStreetAddress}. GPS ±${Math.round(coords.accuracy)}m.`,
         category: resolveActiveCategory(isGenuine ? aiPreview?.detectedCategory : 'VehicularAccident'),
-        severity:
-          isGenuine && aiPreview?.recommendedSeverity
-            ? aiPreview.recommendedSeverity
-            : 'Critical',
+        severity: isGenuine ? resolveValidSeverity(aiPreview?.recommendedSeverity) : 'Critical',
         latitude: coords.latitude,
         longitude: coords.longitude,
         gpsAccuracyMeters: coords.accuracy,
-        isHardwareGeolocated,
+        isHardwareGeolocated: !isFallbackGps,
         isBlurry: meta?.isBlurry ?? false,
-        requiresManualVerification: meta?.requiresManualVerification ?? false,
+        requiresManualVerification: isFallbackGps || (meta?.requiresManualVerification ?? false),
         locationLabel: currentStreetAddress,
-        imageDataUrl: dataUrl,
+        imageDataUrl: meta?.analysisImageDataUrl || dataUrl,
         reporterContactNumber: trimmedContact || undefined,
         roboflowModelId: aiPreview?.roboflowModelId ?? null,
         roboflowPrediction: aiPreview?.roboflowPrediction ?? null,
@@ -278,6 +301,19 @@ export const CivilianDashboard: React.FC = () => {
       );
       setTimeout(() => setReportSuccess(null), SUCCESS_TOAST_TIMEOUT_MS);
     } catch (err: unknown) {
+      const isUnauthorized =
+        (err instanceof ApiError && err.status === 401) ||
+        (err instanceof Error &&
+          (err.message.toLowerCase().includes('401') ||
+            err.message.toLowerCase().includes('unauthorized') ||
+            err.message.toLowerCase().includes('session expired')));
+      const msg = isUnauthorized
+        ? 'Your session has expired (401 Unauthorized). Please sign in again to submit an incident report.'
+        : err instanceof Error
+        ? err.message
+        : 'Failed to submit incident report.';
+      setReportErrorIs401(isUnauthorized);
+      setReportError(msg);
       console.error('Failed to submit incident report:', err);
     }
   };
@@ -356,9 +392,42 @@ export const CivilianDashboard: React.FC = () => {
               isHardwareGeolocated ? 'bg-emerald-400 animate-pulse' : 'bg-[#A83B4D]'
             }`}
           />
-          <span>{isHardwareGeolocated ? 'GPS Active' : 'Locating GPS'}</span>
+          <span>{isHardwareGeolocated ? 'GPS Active' : coords.isFallback ? 'Fallback GPS' : 'Locating GPS'}</span>
         </div>
       </div>
+
+      {/* Submission / Feed Error Alert */}
+      {reportError && (
+        <div
+          role="alert"
+          className="clay-surface p-4 rounded-2xl bg-[#F7F1EA] border-2 border-[#670626] text-[#670626] text-sm font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-[0_12px_28px_rgba(74,4,26,0.28)]"
+        >
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-[#670626] flex-shrink-0" />
+            <span>{reportError}</span>
+          </div>
+          <div className="flex items-center gap-3 self-end sm:self-auto">
+            {reportErrorIs401 && (
+              <Link
+                to="/login"
+                className="px-3 py-1.5 rounded-lg bg-[#670626] text-[#F7F1EA] text-xs font-mono font-bold uppercase whitespace-nowrap"
+              >
+                Sign In Again
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setReportError(null);
+                setReportErrorIs401(false);
+              }}
+              className="text-xs font-mono font-bold text-[#A83B4D] hover:text-[#670626] underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Post-Submit Confirmation Toast */}
       {reportSuccess && (

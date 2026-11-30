@@ -34,7 +34,8 @@ namespace ResQTrack.Backend.Features.Services.Standby
         string? IncidentType = null,
         string? Severity = null,
         string? RequiredAgencyType = null,
-        bool ApplyDispatch = false);
+        bool ApplyDispatch = false,
+        Guid? TargetReportId = null);
 
     public record StandbyCandidateScoreDto(
         int ResponderUnitId,
@@ -48,7 +49,8 @@ namespace ResQTrack.Backend.Features.Services.Standby
         double FairnessRotationScore,
         double WorkloadScore,
         double CompositeScore,
-        string SelectionReason);
+        string SelectionReason,
+        Guid? UnitId = null);
 
     public record StandbyAutoDispatchResult(
         bool Success,

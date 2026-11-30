@@ -54,7 +54,8 @@ import { AdminModalCard } from './Shared/AdminModalCard';
 import {
   CLAY_SURFACE,
   CLAY_WELL,
-  formatIncidentStatusBadge
+  formatIncidentStatusBadge,
+  canVerifyOrReject
 } from './Shared/adminCommandHelpers';
 
 export interface PcrCasualtyItem {
@@ -168,6 +169,7 @@ export const SubmittedReportsPage: FC = () => {
   const [lightboxIndex, setLightboxIndex] = useState<number>(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [aiProcessingId, setAiProcessingId] = useState<string | null>(null);
   const [closureProcessingId, setClosureProcessingId] = useState<string | null>(null);
 
@@ -188,10 +190,13 @@ export const SubmittedReportsPage: FC = () => {
             s === 'resolved' ||
             s === 'completed' ||
             s === 'closed' ||
-            s === 'responded' ||
+            s === 'done' ||
             Boolean(rep.closedAt) ||
             Boolean(rep.resolvedAt);
-          const isVerified = !isRejected && !isClosed && (Boolean(rep.verifiedAt) || s === 'verified');
+          const isVerified =
+            !isRejected &&
+            !isClosed &&
+            (Boolean(rep.verifiedAt) || s === 'verified' || Boolean(rep.isVerified));
           const safePhoto = rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : null;
           const refCode = rep.referenceCode || `RESQ-${rep.id.slice(0, 8).toUpperCase()}`;
           const lat = rep.latitude ?? KATIPUNAN_BASE_COORDS.latitude;
@@ -343,6 +348,7 @@ export const SubmittedReportsPage: FC = () => {
   const handleVerifyOrRejectReport = useCallback(
     async (reportId: string, nextStatus: 'Verified' | 'Rejected') => {
       const actionTimestamp = new Date().toISOString();
+      const targetReport = reports.find((r) => r.id === reportId);
 
       try {
         await verifyReport(
@@ -352,6 +358,7 @@ export const SubmittedReportsPage: FC = () => {
             ? 'Rejected by LDRRMO Administration.'
             : 'Verified by LDRRMO Administration.'
         );
+        setErrorBanner(null);
 
         setReports((prev) =>
           prev.map((r) => {
@@ -369,7 +376,16 @@ export const SubmittedReportsPage: FC = () => {
 
         window.dispatchEvent(
           new CustomEvent('resqtrack:report', {
-            detail: { id: reportId, status: nextStatus, verifiedAt: nextStatus === 'Verified' ? actionTimestamp : null }
+            detail: {
+              id: reportId,
+              reportId,
+              referenceCode: targetReport?.referenceCode,
+              title: targetReport?.title,
+              category: targetReport?.category,
+              targetUnit: targetReport?.allocatedUnitCode || targetReport?.responderUnit,
+              status: nextStatus,
+              verifiedAt: nextStatus === 'Verified' ? actionTimestamp : null
+            }
           })
         );
         setToastMessage(
@@ -381,19 +397,22 @@ export const SubmittedReportsPage: FC = () => {
         await loadSubmittedReports();
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Failed to update report verification.';
+        setErrorBanner(msg);
         setToastMessage(msg);
         setTimeout(() => setToastMessage(null), 4000);
       }
     },
-    [loadSubmittedReports]
+    [loadSubmittedReports, reports]
   );
 
   const handleManualClose = useCallback(
     async (reportId: string) => {
       const closedTimestamp = new Date().toISOString();
+      const targetReport = reports.find((r) => r.id === reportId);
 
       try {
-        await verifyReport(reportId, 'Resolved', 'Incident closed by LDRRMO Administration.');
+        await verifyReport(reportId, 'Closed', 'Incident closed by LDRRMO Administration.');
+        setErrorBanner(null);
 
         setReports((prev) =>
           prev.map((r) => {
@@ -401,7 +420,7 @@ export const SubmittedReportsPage: FC = () => {
             return {
               ...r,
               isClosed: true,
-              status: 'Resolved',
+              status: 'Closed',
               closedAt: closedTimestamp
             };
           })
@@ -409,30 +428,43 @@ export const SubmittedReportsPage: FC = () => {
 
         window.dispatchEvent(
           new CustomEvent('resqtrack:report', {
-            detail: { id: reportId, status: 'Closed', isClosed: true, closedAt: closedTimestamp }
+            detail: {
+              id: reportId,
+              reportId,
+              referenceCode: targetReport?.referenceCode,
+              title: targetReport?.title,
+              category: targetReport?.category,
+              targetUnit: targetReport?.allocatedUnitCode || targetReport?.responderUnit,
+              status: 'Closed',
+              isClosed: true,
+              closedAt: closedTimestamp
+            }
           })
         );
-        setToastMessage('Incident successfully finalized and resolved.');
+        setToastMessage('Incident successfully finalized and closed.');
         setTimeout(() => setToastMessage(null), 4000);
         await loadSubmittedReports();
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Failed to close incident.';
+        setErrorBanner(msg);
         setToastMessage(msg);
         setTimeout(() => setToastMessage(null), 4000);
       }
     },
-    [loadSubmittedReports]
+    [loadSubmittedReports, reports]
   );
 
   const handleApproveClosure = useCallback(
     async (reportId: string, useAi: boolean): Promise<void> => {
       setClosureProcessingId(reportId);
       const closedTimestamp = new Date().toISOString();
+      const targetReport = reports.find((r) => r.id === reportId);
       try {
         const res = await approveReportClosure(
           reportId,
           useAi ? { useAi: true } : { useAi: false, targetStatus: 'Resolved' }
         );
+        setErrorBanner(null);
         const nextStatus = res.reportStatus || res.report?.status || (res.autoApproved || !useAi ? 'Resolved' : 'InProgress');
         const nextLower = nextStatus.toLowerCase();
         const resolvedNow = nextLower === 'resolved' || nextLower === 'closed' || nextLower === 'completed';
@@ -456,6 +488,11 @@ export const SubmittedReportsPage: FC = () => {
           new CustomEvent('resqtrack:report', {
             detail: {
               id: reportId,
+              reportId,
+              referenceCode: res.report?.referenceCode || targetReport?.referenceCode,
+              title: res.report?.title || targetReport?.title,
+              category: res.report?.category || targetReport?.category,
+              targetUnit: res.report?.allocatedUnitCode || targetReport?.allocatedUnitCode || targetReport?.responderUnit,
               status: nextStatus,
               isClosed: resolvedNow,
               closedAt: resolvedNow ? closedTimestamp : null
@@ -471,21 +508,24 @@ export const SubmittedReportsPage: FC = () => {
         await loadSubmittedReports();
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Failed to process closure approval.';
+        setErrorBanner(msg);
         setToastMessage(msg);
       } finally {
         setClosureProcessingId(null);
         setTimeout(() => setToastMessage(null), 4000);
       }
     },
-    [loadSubmittedReports]
+    [loadSubmittedReports, reports]
   );
 
   const handleAiAutoApprove = useCallback(
     async (reportId: string): Promise<void> => {
       setAiProcessingId(reportId);
       const actionTimestamp = new Date().toISOString();
+      const targetReport = reports.find((r) => r.id === reportId);
       try {
         const res = await autoApproveReportWithAi(reportId);
+        setErrorBanner(null);
         const approved = Boolean(res.autoApproved || (res.status || '').toLowerCase() === 'verified');
         const nextStatus = approved ? 'Verified' : (res.status || 'Reported');
         const nextAiStatus =
@@ -512,7 +552,17 @@ export const SubmittedReportsPage: FC = () => {
 
         window.dispatchEvent(
           new CustomEvent('resqtrack:report', {
-            detail: { id: reportId, status: nextStatus, aiAutoApproved: approved, aiVerificationStatus: nextAiStatus }
+            detail: {
+              id: reportId,
+              reportId,
+              referenceCode: res.report?.referenceCode || targetReport?.referenceCode,
+              title: res.report?.title || targetReport?.title,
+              category: res.report?.category || targetReport?.category,
+              targetUnit: res.report?.allocatedUnitCode || targetReport?.allocatedUnitCode || targetReport?.responderUnit,
+              status: nextStatus,
+              aiAutoApproved: approved,
+              aiVerificationStatus: nextAiStatus
+            }
           })
         );
         setToastMessage(
@@ -524,13 +574,14 @@ export const SubmittedReportsPage: FC = () => {
         await loadSubmittedReports();
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'AI Auto-Approve request failed.';
+        setErrorBanner(msg);
         setToastMessage(msg);
       } finally {
         setAiProcessingId(null);
         setTimeout(() => setToastMessage(null), 4000);
       }
     },
-    [loadSubmittedReports]
+    [loadSubmittedReports, reports]
   );
 
   const renderAiStatusPill = (r: SubmittedReportRecord) => {
@@ -726,6 +777,26 @@ export const SubmittedReportsPage: FC = () => {
         </div>
       )}
 
+      {errorBanner && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-700 text-rose-900 text-sm font-mono font-bold flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <XCircle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+            <span>{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-rose-900 cursor-pointer"
+            aria-label="Dismiss error banner"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* 4 Telemetry KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className={`tactical-card ${CLAY_SURFACE} p-4 border-l-4 border-l-[#670626] flex flex-col justify-between`}>
@@ -839,7 +910,7 @@ export const SubmittedReportsPage: FC = () => {
                     r.verifiedAt,
                     r.closedAt
                   );
-                  const canVerifyOrReject = statusBadge.label === 'Submitted';
+                  const isVerifyEligible = canVerifyOrReject(r);
                   const hasClosureEvidencePending =
                     !r.isClosed &&
                     !r.isRejected &&
@@ -973,7 +1044,7 @@ export const SubmittedReportsPage: FC = () => {
 
                       <td className="py-4 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
-                          {canVerifyOrReject && r.evidencePhotos.length > 0 && (
+                          {isVerifyEligible && r.evidencePhotos.length > 0 && (
                             <AdminButton
                               variant="primary"
                               size="xs"
@@ -990,7 +1061,7 @@ export const SubmittedReportsPage: FC = () => {
                               {aiProcessingId === r.id ? 'AI Processing Photo...' : 'AI Auto-Approve'}
                             </AdminButton>
                           )}
-                          {canVerifyOrReject && (
+                          {isVerifyEligible && (
                             <>
                               <AdminButton
                                 variant="success"
@@ -1072,7 +1143,7 @@ export const SubmittedReportsPage: FC = () => {
               r.verifiedAt,
               r.closedAt
             );
-            const canVerifyOrReject = statusBadge.label === 'Submitted';
+            const isVerifyEligible = canVerifyOrReject(r);
             const hasClosureEvidencePending =
               !r.isClosed &&
               !r.isRejected &&
@@ -1187,7 +1258,7 @@ export const SubmittedReportsPage: FC = () => {
                   </span>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {canVerifyOrReject && r.evidencePhotos.length > 0 && (
+                    {isVerifyEligible && r.evidencePhotos.length > 0 && (
                       <AdminButton
                         variant="primary"
                         size="xs"
@@ -1204,7 +1275,7 @@ export const SubmittedReportsPage: FC = () => {
                         {aiProcessingId === r.id ? 'AI Processing Photo...' : 'AI Auto-Approve'}
                       </AdminButton>
                     )}
-                    {canVerifyOrReject && (
+                    {isVerifyEligible && (
                       <>
                         <AdminButton
                           variant="success"
@@ -1508,9 +1579,7 @@ export const SubmittedReportsPage: FC = () => {
               </span>
 
               <div className="flex items-center gap-2 flex-wrap">
-                {!selectedReport.isVerified &&
-                  !selectedReport.isClosed &&
-                  !selectedReport.isRejected &&
+                {canVerifyOrReject(selectedReport) &&
                   selectedReport.evidencePhotos.length > 0 && (
                     <AdminButton
                       variant="primary"
@@ -1528,7 +1597,7 @@ export const SubmittedReportsPage: FC = () => {
                       {aiProcessingId === selectedReport.id ? 'AI Processing Photo...' : 'AI Auto-Approve'}
                     </AdminButton>
                   )}
-                {!selectedReport.isVerified && !selectedReport.isClosed && !selectedReport.isRejected && (
+                {canVerifyOrReject(selectedReport) && (
                   <>
                     <AdminButton
                       variant="success"

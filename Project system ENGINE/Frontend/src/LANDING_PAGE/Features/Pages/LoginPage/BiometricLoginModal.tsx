@@ -13,7 +13,6 @@ import {
   CheckCircle2,
   User,
   ArrowRight,
-  Sparkles,
   Layers,
   ScanFace
 } from 'lucide-react';
@@ -26,8 +25,7 @@ import {
 } from '@/Endpoints/authApi';
 import { trackSkinFace } from '@/Libs/Vision/idScanner/face/skinFaceTracker';
 import {
-  extractBiometricFeatureVector,
-  generateDeterministicBiometricVector
+  extractBiometricFeatureVector
 } from '@/Libs/Cache/biometricFrameCache';
 import {
   claudeFacialBiometricStrategy,
@@ -588,16 +586,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
         try {
           response = await biometricLoginUser(buildPayload(liveEvaluation.liveDescriptorVector, is1To1));
         } catch (firstErr: unknown) {
-          const firstMsg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
-          // If LoginPage autofill carried an un-enrolled demo/legacy email into the 1:1 slot,
-          // seamlessly fall back to 1:N face identification so enrolled users (e.g. SUICO) still match.
-          if (is1To1 && !manualEmailEditRef.current && firstMsg.includes('no active biometric enrollment')) {
-            resolvedOneToOne = false;
-            setEmail('');
-            setStatusMessage(`'${trimmedEmail}' has no face frames — scanning enrolled faces (1:N)…`);
-            setStatusTone('');
-            response = await biometricLoginUser(buildPayload(liveEvaluation.liveDescriptorVector, false));
-          } else if (fallbackVector && fallbackVector.length === 128) {
+          if (fallbackVector && fallbackVector.length === 128) {
             response = await biometricLoginUser(buildPayload(fallbackVector, is1To1));
           } else {
             throw firstErr;
@@ -1073,6 +1062,15 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
       }
     }
 
+    if (!dataUrl) {
+      hasDispatchedRef.current = false;
+      autoScanPausedRef.current = false;
+      setStage('CAMERA_SCAN');
+      setStatusMessage('Live camera frame required. Please allow camera access and align your face inside the oval.');
+      setStatusTone('bad');
+      return;
+    }
+
     autoScanPausedRef.current = true;
     autoRetryCountRef.current = 1;
     hasDispatchedRef.current = true;
@@ -1080,88 +1078,17 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     setScanProgress(100);
     setStage('VERIFYING');
 
-    if (dataUrl) {
-      triggerNonBlockingRoboflowFaceDetect(dataUrl);
-    }
-    const burstFrames = dataUrl ? await captureLiveBurstFrames(video, snapCanvas, dataUrl) : [];
-    const vector = dataUrl
-      ? await extractBiometricFeatureVector(dataUrl)
-      : new Array<number>(128).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+    triggerNonBlockingRoboflowFaceDetect(dataUrl);
+    const burstFrames = await captureLiveBurstFrames(video, snapCanvas, dataUrl);
+    const vector = await extractBiometricFeatureVector(dataUrl);
 
     await executeBiometricLogin(vector, dataUrl, undefined, burstFrames, measuredOptical);
   };
 
-  const handleSyntheticTestScan = async () => {
-    if (stage === 'VERIFYING') return;
-    if (retryTimeoutRef.current !== null) {
-      window.clearTimeout(retryTimeoutRef.current);
-      retryTimeoutRef.current = null;
-    }
-    autoScanPausedRef.current = true;
-    autoRetryCountRef.current = 1;
-    hasDispatchedRef.current = true;
-    scanProgressRef.current = 100;
-    setScanProgress(100);
-    setStage('VERIFYING');
-
-    let dataUrl = '';
-    let liveExtractedVec: number[] | null = null;
-    let measuredOptical: { sharpness: number; contrast: number; alignment: number } | undefined;
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    const snapCanvas = snapshotCanvasRef.current ?? canvas;
-
-    if (video && canvas && video.videoWidth > 0) {
-      canvas.width = 320;
-      canvas.height = 240;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, 320, 240);
-        const imgData = ctx.getImageData(0, 0, 320, 240);
-        const quality = computeFrameSharpnessAndContrast(imgData.data, 320, 240);
-        if (quality.isSharpAndContrasted) {
-          measuredOptical = {
-            sharpness: quality.laplacianVar,
-            contrast: quality.contrastStdDev,
-            alignment: lastOpticalMetricsRef.current.alignment || 0.88
-          };
-          dataUrl = snapCanvas
-            ? capture640FrameFromVideo(video, snapCanvas)
-            : canvas.toDataURL('image/jpeg', 0.88);
-          const extracted = await extractBiometricFeatureVector(dataUrl);
-          if (extracted && extracted.length === 128) {
-            liveExtractedVec = extracted;
-          }
-        }
-      }
-    }
-
-    if (dataUrl) {
-      triggerNonBlockingRoboflowFaceDetect(dataUrl);
-    }
-    const burstFrames = dataUrl ? await captureLiveBurstFrames(video, snapCanvas, dataUrl) : [];
-    const trimmedEmail = email.trim();
-    if (!dataUrl || !liveExtractedVec) {
-      if (!trimmedEmail) {
-        hasDispatchedRef.current = false;
-        autoScanPausedRef.current = false;
-        setScanProgress(0);
-        scanProgressRef.current = 0;
-        setStage('CAMERA_SCAN');
-        setStatusMessage('Enter your account email or enable live camera before running Test Scan.');
-        setStatusTone('bad');
-        return;
-      }
-    }
-    const primaryVec =
-      dataUrl && liveExtractedVec
-        ? liveExtractedVec
-        : generateDeterministicBiometricVector(trimmedEmail);
-
-    await executeBiometricLogin(primaryVec, dataUrl, undefined, burstFrames, measuredOptical);
-  };
-
   if (!isOpen) return null;
+
+  const isAdminLoginPortal =
+    typeof portalOrigin === 'string' && portalOrigin.toLowerCase().includes('admin');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#2B0210]/75 backdrop-blur-md p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-200">
@@ -1204,17 +1131,19 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
               className="block font-mono text-xs sm:text-sm uppercase tracking-wider text-[#670626] font-bold"
               htmlFor="bio-email"
             >
-              Email (Optional for 1:N)
+              {isAdminLoginPortal ? 'Admin Email (Required for 1:1)' : 'Email (Optional for 1:N)'}
             </label>
-            <button
-              type="button"
-              id="btn-direct-1ton-scan"
-              onClick={handleDirect1ToNScan}
-              className="font-mono text-xs sm:text-sm text-[#670626] hover:text-[#4A041A] font-semibold underline cursor-pointer flex items-center gap-1"
-            >
-              <ScanFace className="w-3.5 h-3.5 text-[#A83B4D]" />
-              <span>1:N Scan (No Email)</span>
-            </button>
+            {!isAdminLoginPortal && (
+              <button
+                type="button"
+                id="btn-direct-1ton-scan"
+                onClick={handleDirect1ToNScan}
+                className="font-mono text-xs sm:text-sm text-[#670626] hover:text-[#4A041A] font-semibold underline cursor-pointer flex items-center gap-1"
+              >
+                <ScanFace className="w-3.5 h-3.5 text-[#A83B4D]" />
+                <span>1:N Scan (No Email)</span>
+              </button>
+            )}
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2">
@@ -1289,7 +1218,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
 
         <div className="flex flex-col items-center">
           {/* Live Camera Viewport */}
-          <div className="relative w-full h-36 bg-[#24030D] rounded-2xl overflow-hidden border-2 border-[#670626]/30 flex items-center justify-center shadow-inner">
+          <div className="relative w-full h-48 bg-[#24030D] rounded-2xl overflow-hidden border-2 border-[#670626]/30 flex items-center justify-center shadow-inner">
             <canvas ref={canvasRef} className="hidden" />
             <canvas ref={snapshotCanvasRef} className="hidden" />
             <video
@@ -1581,7 +1510,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             </div>
           )}
 
-          {/* Primary Action & Synthetic Test Scan Buttons */}
+          {/* Primary Action Scan Button */}
           <div className="w-full mt-3 space-y-2">
             <button
               type="button"
@@ -1592,17 +1521,6 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             >
               <Camera className="w-4 h-4 text-[#F7F1EA]" />
               <span>Scan Face</span>
-            </button>
-
-            <button
-              type="button"
-              id="btn-synthetic-test-scan"
-              onClick={handleSyntheticTestScan}
-              disabled={stage === 'VERIFYING'}
-              className="w-full !h-[40px] rounded-xl border border-[#D5BEB3] bg-[#E9D9D0] hover:bg-[#DFC9BE] text-[#670626] font-mono text-xs sm:text-sm font-semibold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-            >
-              <Sparkles className="w-4 h-4 text-[#A83B4D]" />
-              <span>Test Scan (5-Layer)</span>
             </button>
           </div>
 

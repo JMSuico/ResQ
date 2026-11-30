@@ -53,6 +53,16 @@ public class DispatchRequestRecord
     [MaxLength(150)]
     public string? RespondedByName { get; set; }
 
+    public Guid? IncidentId { get; set; }
+
+    [MaxLength(64)]
+    public string? Category { get; set; }
+
+    [MaxLength(500)]
+    public string? EvidenceUrl { get; set; }
+
+    public Guid? AllocatedUnitId { get; set; }
+
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;

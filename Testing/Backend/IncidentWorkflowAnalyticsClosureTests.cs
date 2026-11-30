@@ -15,6 +15,7 @@ using Backend.Features.Services.Implementations;
 using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Backend.Tests;
@@ -835,25 +836,28 @@ public class IncidentWorkflowAnalyticsClosureTests
         Assert.All(adminAlerts, a => Assert.Equal("ADMIN", a.TargetAudience));
 
         List<AlertResponse> medicAlerts = await alertService.GetAlertsAsync(medic.Id);
-        Assert.Equal(2, medicAlerts.Count);
+        Assert.Equal(3, medicAlerts.Count);
         Assert.Contains(medicAlerts, a => a.ReportId == medicReport.Id);
         Assert.Contains(medicAlerts, a => a.ReportId == jointReport.Id);
+        Assert.Contains(medicAlerts, a => a.ReportId == broadcastReport.Id);
         Assert.DoesNotContain(medicAlerts, a => a.ReportId == fireReport.Id);
         Assert.DoesNotContain(medicAlerts, a => a.ReportId == pnpReport.Id);
         Assert.All(medicAlerts, a => Assert.Equal("RESPONDER_RHU", a.TargetAudience));
 
         List<AlertResponse> fireAlerts = await alertService.GetAlertsAsync(fire.Id);
-        Assert.Equal(2, fireAlerts.Count);
+        Assert.Equal(3, fireAlerts.Count);
         Assert.Contains(fireAlerts, a => a.ReportId == fireReport.Id);
         Assert.Contains(fireAlerts, a => a.ReportId == jointReport.Id);
+        Assert.Contains(fireAlerts, a => a.ReportId == broadcastReport.Id);
         Assert.DoesNotContain(fireAlerts, a => a.ReportId == medicReport.Id);
         Assert.DoesNotContain(fireAlerts, a => a.ReportId == pnpReport.Id);
         Assert.All(fireAlerts, a => Assert.Equal("RESPONDER_FIRE", a.TargetAudience));
 
         List<AlertResponse> pnpAlerts = await alertService.GetAlertsAsync(pnp.Id);
-        Assert.Equal(2, pnpAlerts.Count);
+        Assert.Equal(3, pnpAlerts.Count);
         Assert.Contains(pnpAlerts, a => a.ReportId == pnpReport.Id);
         Assert.Contains(pnpAlerts, a => a.ReportId == jointReport.Id);
+        Assert.Contains(pnpAlerts, a => a.ReportId == broadcastReport.Id);
         Assert.DoesNotContain(pnpAlerts, a => a.ReportId == medicReport.Id);
         Assert.DoesNotContain(pnpAlerts, a => a.ReportId == fireReport.Id);
         Assert.All(pnpAlerts, a => Assert.Equal("RESPONDER_PNP", a.TargetAudience));
@@ -868,7 +872,223 @@ public class IncidentWorkflowAnalyticsClosureTests
         Assert.All(civAAlerts, a => Assert.Equal("CIVILIAN", a.TargetAudience));
 
         int markedForMedic = await alertService.MarkAllReadAsync(medic.Id);
-        Assert.Equal(2, markedForMedic);
+        Assert.Equal(3, markedForMedic);
+    }
+
+    [Fact]
+    public async Task Wave3_TriageAllocationValidation_And_DispatchDeclineUnitRelease_And_ReportClamping_WorkEndToEnd()
+    {
+        using var db = CreateInMemoryDbContext();
+        var reporter = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, AccountStatus.Verified, "Citizen Reporter", "civ.wave3@resqtrack.gov.ph", "Resident", "CIV-W3");
+        var admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, AccountStatus.Verified, "Admin Commander", "admin.wave3@resqtrack.gov.ph", "Admin", "ADM-W3");
+        var fireUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.FIRE, AccountStatus.Verified, "Fire Chief", "fire.wave3@resqtrack.gov.ph", "Chief", "BFP-W3");
+
+        var unit = new DutyUnit
+        {
+            UnitCode = "BFP-01",
+            UnitName = "Katipunan Fire Engine 01",
+            Agency = ResponderUnitType.FIRE,
+            Status = DutyStatus.OnDuty,
+            BaseLatitude = 8.5147,
+            BaseLongitude = 123.2842
+        };
+        db.DutyUnits.Add(unit);
+        await db.SaveChangesAsync();
+
+        var reportRepo = new ReportRepository(db);
+        var userRepo = new UserRepository(db);
+        var auditRepo = new AuditLogRepository(db);
+        var unitRepo = new DutyUnitRepository(db);
+        var alertRepo = new AlertRepository(db);
+
+        // 1. ReportService clamps >200 Title & >255 LocationLabel without throwing and rejects invalid image data
+        var visionStub = new DualStageIncidentSceneAiStrategy(
+            new MockRoboflowEmptyDetectionStrategy(),
+            new ClaudeHaikuIncidentVisionStrategy(new MockClaudeMessagesClient(false, null)));
+        var reportService = new ReportService(reportRepo, userRepo, auditRepo, visionStub, alertRepo: alertRepo);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "resq_wave3_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                reportService.CreateReportAsync(
+                    reporter.Id,
+                    new CreateReportRequest(
+                        Title: "Real Title",
+                        Note: "Details",
+                        Category: IncidentCategory.StructuralFire,
+                        Severity: IncidentSeverity.Critical,
+                        Latitude: 8.5147,
+                        Longitude: 123.2842,
+                        GpsAccuracyMeters: 12.0,
+                        IsHardwareGeolocated: true,
+                        IsBlurry: false,
+                        RequiresManualVerification: false,
+                        LocationLabel: "Loc",
+                        ImageDataUrl: "not-a-valid-image"),
+                    tempDir));
+
+            var longReport = await reportService.CreateReportAsync(
+                reporter.Id,
+                new CreateReportRequest(
+                    Title: new string('A', 260),
+                    Note: new string('B', 2200),
+                    Category: IncidentCategory.StructuralFire,
+                    Severity: IncidentSeverity.Critical,
+                    Latitude: 8.5147,
+                    Longitude: 123.2842,
+                    GpsAccuracyMeters: 12.0,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: false,
+                    LocationLabel: new string('L', 300),
+                    ImageDataUrl: null),
+                tempDir);
+
+            Assert.Equal(200, longReport.Title.Length);
+            Assert.Equal(2000, longReport.Note.Length);
+            Assert.Equal(255, longReport.LocationLabel.Length);
+
+            // 2. TriageService refuses unknown unit GUID (never falls back to FirstOrDefault)
+            var triageService = new TriageService(
+                reportRepo,
+                unitRepo,
+                new IncidentFixtureRepository(db),
+                auditRepo,
+                userRepo,
+                alertRepo);
+            await Assert.ThrowsAsync<KeyNotFoundException>(() =>
+                triageService.AllocateUnitAsync(longReport.Id, admin.Id, Guid.NewGuid()));
+
+            var allocRes = await triageService.AllocateUnitAsync(longReport.Id, admin.Id, unit.Id);
+            Assert.True(allocRes.Success);
+
+            DutyUnit? busyUnit = await db.DutyUnits.FindAsync(unit.Id);
+            Assert.Equal(DutyStatus.Dispatched, busyUnit!.Status);
+
+            // 3. DispatchRequestService syncs DECLINED -> unassigns report and releases DutyUnit back to OnDuty
+            var dispatchService = new DispatchRequestService(db, auditRepo, userRepo, reportRepo, unitRepo);
+            DispatchRequestResponse dispatch = await dispatchService.CreateAsync(
+                new CreateDispatchRequest(
+                    Title: "Deploy Fire Engine 01",
+                    Description: "Urgent structural fire",
+                    Direction: "ADMIN_ORDER",
+                    TargetUnit: "FIRE",
+                    OriginUnit: "LDRRMO",
+                    Severity: "Critical",
+                    LocationLabel: "Katipunan Poblacion",
+                    Latitude: 8.5147,
+                    Longitude: 123.2842,
+                    IncidentId: longReport.Id,
+                    Category: "StructuralFire",
+                    AllocatedUnitId: unit.Id),
+                admin.Id,
+                admin.FullName,
+                "127.0.0.1");
+
+            var declineRes = await dispatchService.UpdateStatusAsync(
+                dispatch.Id.ToString(),
+                new UpdateDispatchStatusRequest("DECLINED", fireUser.FullName, "Unit mechanical fault"),
+                fireUser.Id,
+                fireUser.FullName);
+            Assert.True(declineRes.Success);
+
+            DutyUnit? releasedUnit = await db.DutyUnits.FindAsync(unit.Id);
+            Report? updatedReport = await db.Reports.FindAsync(longReport.Id);
+            Assert.Equal(DutyStatus.OnDuty, releasedUnit!.Status);
+            Assert.Null(updatedReport!.AllocatedUnitId);
+            Assert.Null(updatedReport.AllocatedUnitCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task Wave3_RoboflowEmptyPredictions_And_MaroonSyntheticFrame_AreHandledAccurately()
+    {
+        var handler = new InlineEmptyPredictionsHandler();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Roboflow:ApiKey"] = "rf_test_empty_01",
+                ["Roboflow:UsePythonInferenceSdk"] = "false"
+            })
+            .Build();
+
+        var roboflow = new RoboflowServerlessAccidentDetectionStrategy(new HttpClient(handler), config);
+        RoboflowAccidentDetectionResult emptyOnline = await roboflow.DetectAccidentAsync(new RoboflowAccidentDetectionInput(TinyPngDataUrl));
+
+        Assert.Equal("Non-Accident", emptyOnline.Prediction);
+        Assert.Equal(0.0, emptyOnline.Confidence);
+        Assert.True(emptyOnline.NeedsReview);
+        Assert.Equal(RoboflowServerlessAccidentDetectionStrategy.HeaderAuthTransport, emptyOnline.AuthTransport);
+
+        // Synthetic solid maroon fallback frame must NOT fabricate a genuine vehicular accident offline
+        var maroonStrategy = new DualStageIncidentSceneAiStrategy(
+            new RoboflowServerlessAccidentDetectionStrategy(configuration: new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build()),
+            new ClaudeHaikuIncidentVisionStrategy(new MockClaudeMessagesClient(false, null)));
+        string maroonPng = BuildSolidPngDataUrl(64, 64, 0x2B, 0x01, 0x0E);
+        IncidentImageAiAnalysisResponseDto maroonResult = await maroonStrategy.AnalyzeAsync(new AnalyzeIncidentImageRequest(maroonPng));
+        Assert.False(maroonResult.IsGenuineIncident);
+        Assert.Equal("NonIncident", maroonResult.DetectedCategory);
+    }
+
+    private static string BuildSolidPngDataUrl(int width, int height, byte r, byte g, byte b)
+    {
+        byte[] raw = new byte[height * (1 + width * 3)];
+        for (int y = 0; y < height; y++)
+        {
+            int row = y * (1 + width * 3);
+            for (int x = 0; x < width; x++)
+            {
+                raw[row + 1 + x * 3] = r;
+                raw[row + 2 + x * 3] = g;
+                raw[row + 3 + x * 3] = b;
+            }
+        }
+        using var zlibMs = new MemoryStream();
+        using (var zlib = new System.IO.Compression.ZLibStream(zlibMs, System.IO.Compression.CompressionLevel.Optimal, true))
+        {
+            zlib.Write(raw, 0, raw.Length);
+        }
+        using var png = new MemoryStream();
+        png.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        void WriteChunk(string t, byte[] d)
+        {
+            png.Write([(byte)(d.Length >> 24), (byte)(d.Length >> 16), (byte)(d.Length >> 8), (byte)d.Length]);
+            byte[] tb = System.Text.Encoding.ASCII.GetBytes(t);
+            png.Write(tb);
+            png.Write(d);
+            uint crc = 0xFFFFFFFFu;
+            foreach (byte bt in tb.Concat(d))
+            {
+                crc ^= bt;
+                for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+            uint f = ~crc;
+            png.Write([(byte)(f >> 24), (byte)(f >> 16), (byte)(f >> 8), (byte)f]);
+        }
+        WriteChunk("IHDR", [(byte)(width >> 24), (byte)(width >> 16), (byte)(width >> 8), (byte)width, (byte)(height >> 24), (byte)(height >> 16), (byte)(height >> 8), (byte)height, 8, 2, 0, 0, 0]);
+        WriteChunk("IDAT", zlibMs.ToArray());
+        WriteChunk("IEND", []);
+        return "data:image/png;base64," + Convert.ToBase64String(png.ToArray());
+    }
+
+    private sealed class MockRoboflowEmptyDetectionStrategy : IRoboflowAccidentDetectionStrategy
+    {
+        public Task<RoboflowAccidentDetectionResult> DetectAccidentAsync(RoboflowAccidentDetectionInput input, CancellationToken ct = default) =>
+            Task.FromResult(new RoboflowAccidentDetectionResult("accident-and-non-accident-label-image-dataset/14", "Non-Accident", 0.0, true, "Authorization: Bearer (header)", "{\"predictions\":[]}"));
+    }
+
+    private sealed class InlineEmptyPredictionsHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"predictions\":[]}", System.Text.Encoding.UTF8, "application/json")
+            });
     }
 
     private sealed class MockClaudeMessagesClient(

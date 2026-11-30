@@ -4,7 +4,7 @@
 // and role-tailored route navigation to profile/settings page.
 // Universal lambda expressions (=>).
 
-import React, { FC, useEffect, useRef, useCallback } from 'react';
+import React, { FC, useEffect, useRef, useState, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { X, Settings, ShieldCheck, AlertTriangle, User, Mail } from 'lucide-react';
@@ -38,10 +38,28 @@ export const ProfileFloatingModalCard: FC<ProfileFloatingModalCardProps> = ({
   user,
   avatarUrl
 }) => {
-  const { session } = useSession();
+  const { session, refreshSession } = useSession();
   const { isMobile } = useFluidResposiveness();
   const navigate = useNavigate();
   const cardRef = useRef<HTMLDivElement>(null);
+  const [liveOverrides, setLiveOverrides] = useState<{ fullName?: string; email?: string }>({});
+
+  useEffect(() => {
+    const handleProfileUpdated = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ fullName?: string; email?: string } | undefined>;
+      if (customEv.detail) {
+        setLiveOverrides({
+          fullName: customEv.detail.fullName,
+          email: customEv.detail.email
+        });
+      }
+      if (refreshSession) {
+        void refreshSession();
+      }
+    };
+    window.addEventListener('resqtrack:profile_updated', handleProfileUpdated);
+    return () => window.removeEventListener('resqtrack:profile_updated', handleProfileUpdated);
+  }, [refreshSession]);
 
   // Close on Escape key
   const handleKeyDown = useCallback(
@@ -63,14 +81,14 @@ export const ProfileFloatingModalCard: FC<ProfileFloatingModalCardProps> = ({
   if (!isOpen) return null;
 
   // Resolved identity fields
-  const fullName = user?.displayName || user?.fullName || user?.name || session?.displayName || session?.fullName || 'Active Operator';
+  const fullName = liveOverrides.fullName || user?.displayName || user?.fullName || user?.name || session?.displayName || session?.fullName || 'Active Operator';
   const roleRaw = (user?.role || session?.role || 'Responder');
   const roleLower = roleRaw.toLowerCase();
   const unit = (user?.unit && user.unit !== 'None') ? user.unit : (session?.unit && session.unit !== 'None' ? session.unit : null);
   const employeeOrResidentId = user?.id || session?.employeeOrResidentId || session?.employeeId || '-';
-  const email = user?.email || session?.email || 'Unavailable';
+  const email = liveOverrides.email || user?.email || session?.email || 'Unavailable';
 
-  const isVerified = user?.faceVerified ?? session?.faceVerified ?? true;
+  const isVerified = user?.faceVerified ?? session?.faceVerified ?? false;
 
   // Format display role and badge styling
   let roleBadgeLabel = 'Field Responder';

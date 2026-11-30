@@ -50,20 +50,7 @@ public class AppDbContextFactory : IDesignTimeDbContextFactory<AppDbContext>
 
             case "mysql":
             case "mariadb":
-                var mySqlConnection = configuration.GetConnectionString("MySqlConnection")
-                    ?? configuration.GetConnectionString("DefaultConnection")
-                    ?? "Server=localhost;Port=3306;Database=ResQTrackDb;User=root;Password=;";
-                ServerVersion serverVersion;
-                try
-                {
-                    serverVersion = ServerVersion.AutoDetect(mySqlConnection);
-                }
-                catch
-                {
-                    serverVersion = new MySqlServerVersion(new Version(8, 0, 36));
-                }
-                optionsBuilder.UseMySql(mySqlConnection, serverVersion, my => my.MigrationsAssembly("Backend"));
-                break;
+                throw new NotSupportedException("MySQL/MariaDB is not supported; configure DatabaseProvider to SqlServer or PostgreSql.");
 
             case "sqlserver":
             case "mssql":

@@ -13,6 +13,7 @@ export interface UseDraggableOptions {
   readonly initialPosition?: DragPosition;
   readonly disabled?: boolean;
   readonly resetKey?: string | number | null;
+  readonly clampOffset?: (pos: DragPosition) => DragPosition;
   readonly onDragStart?: () => void;
   readonly onDragEnd?: (finalPos: DragPosition) => void;
 }
@@ -37,12 +38,24 @@ export const useDraggable = (options: UseDraggableOptions = {}): UseDraggableRet
     initialPosition = { x: 0, y: 0 },
     disabled = false,
     resetKey = null,
+    clampOffset,
     onDragStart,
     onDragEnd
   } = options;
 
   const [position, setPosition] = useState<DragPosition>(initialPosition);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+
+  const positionRef = useRef<DragPosition>(initialPosition);
+  positionRef.current = position;
+
+  const clampOffsetRef = useRef(clampOffset);
+  clampOffsetRef.current = clampOffset;
+  const onDragStartRef = useRef(onDragStart);
+  onDragStartRef.current = onDragStart;
+  const onDragEndRef = useRef(onDragEnd);
+  onDragEndRef.current = onDragEnd;
+  const activeCleanupRef = useRef<(() => void) | null>(null);
 
   const dragStartRef = useRef<{ pointerX: number; pointerY: number; startX: number; startY: number }>({
     pointerX: 0,
@@ -53,11 +66,22 @@ export const useDraggable = (options: UseDraggableOptions = {}): UseDraggableRet
 
   // Automatically reset position when resetKey changes (e.g. when opening a different incident pin)
   useEffect(() => {
+    activeCleanupRef.current?.();
+    activeCleanupRef.current = null;
+    positionRef.current = initialPosition;
     setPosition(initialPosition);
     setIsDragging(false);
   }, [resetKey]);
 
+  useEffect(() => {
+    return () => {
+      activeCleanupRef.current?.();
+      activeCleanupRef.current = null;
+    };
+  }, []);
+
   const resetPosition = useCallback((): void => {
+    positionRef.current = initialPosition;
     setPosition(initialPosition);
     setIsDragging(false);
   }, [initialPosition]);
@@ -68,14 +92,13 @@ export const useDraggable = (options: UseDraggableOptions = {}): UseDraggableRet
       // Only respond to primary mouse button or touch
       if (e.button !== 0) return;
 
-      const target = e.target as HTMLElement;
+      const rawTarget = e.target as Node | null;
+      const targetElement =
+        rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement ?? null;
       // Do not initiate drag if user clicked an interactive control inside header (e.g., Close button)
       if (
-        target.closest('button') ||
-        target.closest('a') ||
-        target.closest('input') ||
-        target.closest('select') ||
-        target.closest('[role="button"]')
+        targetElement &&
+        (targetElement.closest('button, a, input, select, textarea, [role="button"], [data-no-drag]') !== null)
       ) {
         return;
       }
@@ -83,15 +106,17 @@ export const useDraggable = (options: UseDraggableOptions = {}): UseDraggableRet
       e.preventDefault();
       e.stopPropagation();
 
+      activeCleanupRef.current?.();
+
       dragStartRef.current = {
         pointerX: e.clientX,
         pointerY: e.clientY,
-        startX: position.x,
-        startY: position.y
+        startX: positionRef.current.x,
+        startY: positionRef.current.y
       };
 
       setIsDragging(true);
-      if (onDragStart) onDragStart();
+      if (onDragStartRef.current) onDragStartRef.current();
 
       const pointerId = e.pointerId;
       const currentTarget = e.currentTarget;
@@ -101,45 +126,57 @@ export const useDraggable = (options: UseDraggableOptions = {}): UseDraggableRet
         // Fallback for browsers that do not support pointer capture
       }
 
-      const handlePointerMove = (moveEvent: PointerEvent): void => {
-        const deltaX = moveEvent.clientX - dragStartRef.current.pointerX;
-        const deltaY = moveEvent.clientY - dragStartRef.current.pointerY;
-
-        setPosition({
+      const computeClampedPosition = (clientX: number, clientY: number): DragPosition => {
+        const deltaX = clientX - dragStartRef.current.pointerX;
+        const deltaY = clientY - dragStartRef.current.pointerY;
+        const rawPos: DragPosition = {
           x: Math.round(dragStartRef.current.startX + deltaX),
           y: Math.round(dragStartRef.current.startY + deltaY)
-        });
+        };
+        return clampOffsetRef.current ? clampOffsetRef.current(rawPos) : rawPos;
+      };
+
+      const handlePointerMove = (moveEvent: PointerEvent): void => {
+        const nextPos = computeClampedPosition(moveEvent.clientX, moveEvent.clientY);
+        positionRef.current = nextPos;
+        setPosition(nextPos);
+      };
+
+      const cleanupListeners = (): void => {
+        try {
+          if (currentTarget.hasPointerCapture(pointerId)) {
+            currentTarget.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Safe disposal
+        }
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerUp);
+        window.removeEventListener('pointercancel', handlePointerUp);
+        if (activeCleanupRef.current === cleanupListeners) {
+          activeCleanupRef.current = null;
+        }
       };
 
       const handlePointerUp = (upEvent: PointerEvent): void => {
         setIsDragging(false);
-        try {
-          currentTarget.releasePointerCapture(pointerId);
-        } catch {
-          // Safe disposal
-        }
+        cleanupListeners();
 
-        window.removeEventListener('pointermove', handlePointerMove);
-        window.removeEventListener('pointerup', handlePointerUp);
-        window.removeEventListener('pointercancel', handlePointerUp);
+        const finalPos = computeClampedPosition(upEvent.clientX, upEvent.clientY);
+        positionRef.current = finalPos;
+        setPosition(finalPos);
 
-        const finalX = Math.round(
-          dragStartRef.current.startX + (upEvent.clientX - dragStartRef.current.pointerX)
-        );
-        const finalY = Math.round(
-          dragStartRef.current.startY + (upEvent.clientY - dragStartRef.current.pointerY)
-        );
-
-        if (onDragEnd) {
-          onDragEnd({ x: finalX, y: finalY });
+        if (onDragEndRef.current) {
+          onDragEndRef.current(finalPos);
         }
       };
 
+      activeCleanupRef.current = cleanupListeners;
       window.addEventListener('pointermove', handlePointerMove);
       window.addEventListener('pointerup', handlePointerUp);
       window.addEventListener('pointercancel', handlePointerUp);
     },
-    [disabled, position.x, position.y, onDragStart, onDragEnd]
+    [disabled]
   );
 
   return {

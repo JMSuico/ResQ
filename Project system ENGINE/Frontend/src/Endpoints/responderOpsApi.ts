@@ -215,6 +215,8 @@ export interface DispatchRequestRecord {
   evidenceUrl?: string;
   responderId: string;
   responderName: string;
+  targetUnit?: string;
+  originUnit?: string;
   direction: DispatchRequestDirection;
   status: DispatchRequestStatus;
   requestedAt: string;
@@ -243,6 +245,8 @@ export interface CreateMedicDispatchRequestPayload {
   notes?: string;
 }
 
+export type CreateDispatchPayload = CreateMedicDispatchRequestPayload;
+
 export interface ResponderNotificationPayload {
   title: string;
   message: string;
@@ -257,7 +261,7 @@ export interface ResponderNotificationRecord extends ResponderNotificationPayloa
   isRead: boolean;
 }
 
-interface RawBackendDispatchRequest {
+export interface RawBackendDispatchRequest {
   id?: string;
   incidentId?: string;
   reportId?: string;
@@ -291,6 +295,35 @@ interface RawBackendDispatchRequest {
   description?: string;
 }
 
+export type RawDispatchRecord = RawBackendDispatchRequest;
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const isValidUuid = (value?: string): boolean =>
+  Boolean(value && UUID_REGEX.test(value.trim()));
+
+const resolveSessionUnit = (): string => {
+  if (typeof window === 'undefined') return '';
+  try {
+    const tabRaw =
+      window.sessionStorage.getItem('resqtrack_session') ||
+      window.sessionStorage.getItem('resqtrack_user');
+    if (tabRaw) {
+      const parsed = JSON.parse(tabRaw) as { unit?: string };
+      if (parsed.unit && parsed.unit !== 'None') {
+        return parsed.unit.trim().toUpperCase();
+      }
+    }
+    const tabUnit = (window.sessionStorage.getItem('resqtrack_unit') || '').trim();
+    if (tabUnit && tabUnit.toLowerCase() !== 'none') {
+      return tabUnit.toUpperCase();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+};
+
 const normalizeDispatchStatus = (raw?: string): DispatchRequestStatus => {
   const upper = (raw || 'PENDING').trim().toUpperCase();
   if (
@@ -304,13 +337,13 @@ const normalizeDispatchStatus = (raw?: string): DispatchRequestStatus => {
     return upper;
   }
   if (upper === 'TO_BE_DEPLOYED' || upper === 'APPROVED') return 'TO BE DEPLOYED';
-  if (upper === 'DISPATCHED') return 'DEPLOY';
+  if (upper === 'DISPATCHED' || upper === 'ACCEPTED') return 'DEPLOY';
   return 'PENDING';
 };
 
 const normalizeDispatchDirection = (raw?: string): DispatchRequestDirection => {
   const upper = (raw || 'MEDIC_REQUEST').trim().toUpperCase();
-  return upper === 'ADMIN_ORDER' ? 'ADMIN_ORDER' : 'MEDIC_REQUEST';
+  return upper === 'ADMIN_ORDER' || upper === 'INBOUND' ? 'ADMIN_ORDER' : 'MEDIC_REQUEST';
 };
 
 const parseCoordinatesPair = (
@@ -360,6 +393,8 @@ const mapDispatchRecord = (raw: RawBackendDispatchRequest): DispatchRequestRecor
     evidenceUrl: raw.evidenceUrl,
     responderId: raw.responderId || raw.targetUnit || '',
     responderName: raw.responderName || raw.requestedByName || raw.respondedByName || raw.targetUnit || 'Responder Unit',
+    targetUnit: raw.targetUnit,
+    originUnit: raw.originUnit,
     direction: normalizeDispatchDirection(raw.direction),
     status: normalizeDispatchStatus(raw.status),
     requestedAt: createdAt,
@@ -420,13 +455,23 @@ export const createMedicDispatchRequest = async (
   const coords = parseCoordinatesPair(payload.coordinates, payload.latitude, payload.longitude);
   const direction: DispatchRequestDirection = payload.direction || 'MEDIC_REQUEST';
   const status: DispatchRequestStatus = payload.status || (direction === 'ADMIN_ORDER' ? 'TO BE DEPLOYED' : 'PENDING');
+  const sessionUnit = resolveSessionUnit();
+  const resolvedOriginUnit =
+    payload.originUnit?.trim() ||
+    (direction === 'ADMIN_ORDER' ? 'LDRRMO' : sessionUnit || 'RHU');
+  const resolvedTargetUnit =
+    payload.targetUnit?.trim() ||
+    (direction === 'ADMIN_ORDER'
+      ? payload.responderId?.trim() || sessionUnit || 'RHU'
+      : 'LDRRMO');
+  const validIncidentId = isValidUuid(payload.incidentId) ? payload.incidentId?.trim() : undefined;
 
   const res = await requestJson<
     RawBackendDispatchRequest | { data?: RawBackendDispatchRequest; request?: RawBackendDispatchRequest }
   >('/api/dispatch-requests', {
     method: 'POST',
     body: JSON.stringify({
-      incidentId: payload.incidentId,
+      incidentId: validIncidentId,
       requestCode: payload.incidentCode,
       incidentCode: payload.incidentCode,
       title: payload.incidentTitle,
@@ -441,8 +486,8 @@ export const createMedicDispatchRequest = async (
       ipAddress: payload.ipAddress,
       evidenceUrl: payload.evidenceUrl,
       responderId: payload.responderId,
-      targetUnit: payload.targetUnit || payload.responderId || 'RHU',
-      originUnit: payload.originUnit || (direction === 'ADMIN_ORDER' ? 'LDRRMO' : 'RHU'),
+      targetUnit: resolvedTargetUnit,
+      originUnit: resolvedOriginUnit,
       responderName: payload.responderName,
       requestedByName: payload.responderName,
       direction,

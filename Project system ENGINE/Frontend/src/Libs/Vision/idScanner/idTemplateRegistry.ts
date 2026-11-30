@@ -746,7 +746,7 @@ export const ID_TEMPLATE_CATALOGUE: readonly IdTemplate[] = [
     fields: [
       {
         key: 'idNumber',
-        label: 'Passport No. / পাসপোর্ট নম্বর',
+        label: 'Passport No. / Numero ng Pasaporte',
         normalizedRegions: [{ x: 0.56, y: 0.15, width: 0.36, height: 0.08 }],
         labelAnchors: ['Passport No', 'Uri ng Dokumento'],
         stopAnchors: ['Apelyido', 'Surname'],

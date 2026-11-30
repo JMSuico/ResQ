@@ -13,6 +13,7 @@ using System.Text.Json;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
+using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Services.Verification;
 using Backend.Features.Services.Vision;
 using Microsoft.EntityFrameworkCore;
@@ -198,6 +199,8 @@ public class MultiLayerBiometricLoginStrategy(
                     b.UserId == targetUser.Id &&
                     b.RevokedAtUtc == null &&
                     b.EnrollmentStatus == "ACTIVE" &&
+                    b.TrainingStatus != "LEARNING" &&
+                    b.TrainingStatus != "FAILED" &&
                     (b.EncryptedTemplateData.Length >= 4 || (b.PoseFramesJson != null && b.PoseFramesJson != "")))
                 .OrderByDescending(b => b.EnrolledAtUtc)
                 .Take(5)
@@ -226,9 +229,11 @@ public class MultiLayerBiometricLoginStrategy(
                 .Where(b =>
                     b.RevokedAtUtc == null &&
                     b.EnrollmentStatus == "ACTIVE" &&
+                    b.TrainingStatus != "LEARNING" &&
+                    b.TrainingStatus != "FAILED" &&
                     b.User != null &&
                     !b.User.IsDeleted &&
-                    b.User.Status != AccountStatus.Suspended &&
+                    b.User.Status == AccountStatus.Verified &&
                     (b.EncryptedTemplateData.Length >= 4 || (b.PoseFramesJson != null && b.PoseFramesJson != "")))
                 .OrderByDescending(b => b.EnrolledAtUtc)
                 .Select(b => new
@@ -994,10 +999,11 @@ public class MultiLayerBiometricLoginStrategy(
             }
         }
 
-        if (enrollment.EncryptedTemplateData is { Length: >= sizeof(float) })
+        byte[] decryptedBytes = CaptureStorageHelper.TryDecryptBiometricTemplateBytes(enrollment.EncryptedTemplateData);
+        if (decryptedBytes is { Length: >= sizeof(float) })
         {
-            var stored = new float[enrollment.EncryptedTemplateData.Length / sizeof(float)];
-            Buffer.BlockCopy(enrollment.EncryptedTemplateData, 0, stored, 0, stored.Length * sizeof(float));
+            var stored = new float[decryptedBytes.Length / sizeof(float)];
+            Buffer.BlockCopy(decryptedBytes, 0, stored, 0, stored.Length * sizeof(float));
             return stored;
         }
 

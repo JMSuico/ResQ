@@ -1659,18 +1659,16 @@ export const calculateGeometricHeadPose = (
   const deltaYaw = Number((yawDeg - yaw0).toFixed(1));
   const deltaPitch = Number((pitchDeg - pitch0).toFixed(1));
 
-  // Classify target orientation with clear angular boundaries:
-  // LEFT: deltaYaw <= -13 degrees
-  // RIGHT: deltaYaw >= +13 degrees
-  // UP: deltaPitch >= +10 degrees
-  // CENTER: within +/- 12 degrees
+  // Classify target orientation with contiguous angular boundaries (zero deadband):
+  // LEFT: deltaYaw <= -12.5 degrees
+  // RIGHT: deltaYaw >= +12.5 degrees
+  // UP: Math.abs(deltaPitch) >= 10.0 degrees
+  // CENTER: within +/- 12.5 degrees
   let poseClass: BiometricPoseClass = 'CENTER';
-  if (Math.abs(deltaYaw) >= 13.0) {
-    poseClass = deltaYaw <= -13.0 ? 'LEFT' : 'RIGHT';
-  } else if (deltaPitch >= 10.0) {
+  if (Math.abs(deltaYaw) >= 12.5) {
+    poseClass = deltaYaw <= -12.5 ? 'LEFT' : 'RIGHT';
+  } else if (deltaPitch >= 10.0 || deltaPitch <= -10.0) {
     poseClass = 'UP';
-  } else if (Math.abs(deltaYaw) <= 12.0 && Math.abs(deltaPitch) <= 12.0) {
-    poseClass = 'CENTER';
   }
 
   return {

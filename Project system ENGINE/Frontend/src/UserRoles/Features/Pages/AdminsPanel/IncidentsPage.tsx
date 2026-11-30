@@ -59,7 +59,8 @@ import {
   CLAY_SURFACE,
   CLAY_WELL,
   formatIncidentStatusBadge,
-  getStandbyAutoDispatch,
+  canVerifyOrReject,
+  runStandbyAutoDispatch,
   type StandbyAutoDispatchOutput
 } from './Shared/adminCommandHelpers';
 
@@ -95,6 +96,7 @@ export const IncidentsPage: FC = () => {
   const [isSubmittingDispatch, setIsSubmittingDispatch] = useState<boolean>(false);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   // Responder Dispatch Requests Queue state
   const [dispatchRequests, setDispatchRequests] = useState<DispatchRequestRecord[]>([]);
@@ -177,8 +179,10 @@ export const IncidentsPage: FC = () => {
     let cancelled = false;
 
     const runRanking = async () => {
-      const res = await getStandbyAutoDispatch(
+      const res = await runStandbyAutoDispatch(
         {
+          incidentId: 0,
+          targetReportId: focusedIncident.id,
           incidentLat: Number(focusedIncident.currentLatitude ?? focusedIncident.latitude ?? KATIPUNAN_BASE_COORDS.latitude),
           incidentLng: Number(focusedIncident.currentLongitude ?? focusedIncident.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
           incidentType: focusedIncident.category,
@@ -222,14 +226,18 @@ export const IncidentsPage: FC = () => {
           nextSeverity
         );
       }
+      setErrorBanner(null);
       setReports((prev) =>
         prev.map((r) => (r.id === incidentId ? { ...r, severity: nextSeverity } : r))
       );
       showToast(`Severity escalated to ${nextSeverity} for ${target.referenceCode || target.title}.`);
       await loadData();
     } catch (backendErr: unknown) {
+      const errMsg =
+        backendErr instanceof Error ? backendErr.message : 'Failed to persist severity escalation.';
       console.warn('[DispatchManager] Failed to persist severity escalation:', backendErr);
-      showToast('Failed to persist severity escalation.');
+      setErrorBanner(errMsg);
+      showToast(errMsg);
     }
   };
 
@@ -245,21 +253,30 @@ export const IncidentsPage: FC = () => {
 
     try {
       await verifyReport(incident.id, status, note);
+      setErrorBanner(null);
       showToast(`Incident "${incident.referenceCode || incident.title}" updated to ${status}.`);
-      try {
-        window.dispatchEvent(new CustomEvent('resqtrack:report'));
-      } catch {}
-      await loadData();
-    } catch (err) {
-      console.error('[DispatchManager] Verification error:', err);
-      setReports((prev) =>
-        prev.map((r) =>
-          r.id === incident.id
-            ? { ...r, status, verifiedAt: status === 'Verified' ? new Date().toISOString() : r.verifiedAt }
-            : r
-        )
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: {
+            id: incident.id,
+            reportId: incident.id,
+            referenceCode: incident.referenceCode,
+            title: incident.title,
+            category: incident.category,
+            targetUnit: incident.allocatedUnitCode || incident.recommendedAgencyUnit || undefined,
+            status
+          }
+        })
       );
-      showToast(`Incident status updated locally to ${status}.`);
+      await loadData();
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : `Failed to update incident "${incident.referenceCode || incident.title}" to ${status}.`;
+      console.error('[DispatchManager] Verification error:', err);
+      setErrorBanner(errMsg);
+      showToast(errMsg);
     }
   };
 
@@ -267,11 +284,13 @@ export const IncidentsPage: FC = () => {
   const handleOneClickAutoDispatch = async (
     incident: ExtendedReportItem,
     preferredUnitCode?: string
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     setIsAutoDispatchingId(incident.id);
     try {
-      const plan = await getStandbyAutoDispatch(
+      const plan = await runStandbyAutoDispatch(
         {
+          incidentId: 0,
+          targetReportId: incident.id,
           incidentLat: Number(incident.currentLatitude ?? incident.latitude ?? KATIPUNAN_BASE_COORDS.latitude),
           incidentLng: Number(incident.currentLongitude ?? incident.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
           incidentType: incident.category,
@@ -287,11 +306,14 @@ export const IncidentsPage: FC = () => {
         : plan.selectedUnit;
 
       if (!chosen) {
-        showToast('No available units in GPS range for auto-dispatch.');
-        return;
+        const noUnitMsg = 'No available units in GPS range for auto-dispatch.';
+        setErrorBanner(noUnitMsg);
+        showToast(noUnitMsg);
+        return false;
       }
 
-      await allocateReportUnit(incident.id, chosen.unit.id).catch(() => undefined);
+      await allocateReportUnit(incident.id, chosen.unit.id);
+      setErrorBanner(null);
       setReports((prev) =>
         prev.map((r) =>
           r.id === incident.id
@@ -304,13 +326,33 @@ export const IncidentsPage: FC = () => {
             : r
         )
       );
-      try {
-        window.dispatchEvent(new CustomEvent('resqtrack:report'));
-      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: {
+            id: incident.id,
+            reportId: incident.id,
+            referenceCode: incident.referenceCode,
+            title: incident.title,
+            category: incident.category,
+            targetUnit: chosen.unit.unitCode,
+            status: 'Allocated'
+          }
+        })
+      );
       showToast(
         `Auto-Dispatched ${chosen.unit.unitCode} (${chosen.distanceKm} km, ~${chosen.etaMinutes}m ETA) to ${incident.referenceCode || incident.title}.`
       );
       await loadData();
+      return true;
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : `Failed to auto-dispatch unit to ${incident.referenceCode || incident.title}.`;
+      console.error('[DispatchManager] Auto-dispatch error:', err);
+      setErrorBanner(errMsg);
+      showToast(errMsg);
+      return false;
     } finally {
       setIsAutoDispatchingId(null);
     }
@@ -327,16 +369,29 @@ export const IncidentsPage: FC = () => {
     setIsSubmittingDispatch(true);
     try {
       await allocateReportUnit(activeDispatchIncident.id, unitTargetId);
+      setErrorBanner(null);
       showToast(`Unit "${chosen?.unitName || chosen?.unitCode || unitTargetId}" allocated to ${activeDispatchIncident.title}.`);
-      try {
-        window.dispatchEvent(new CustomEvent('resqtrack:report'));
-      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: {
+            id: activeDispatchIncident.id,
+            reportId: activeDispatchIncident.id,
+            referenceCode: activeDispatchIncident.referenceCode,
+            title: activeDispatchIncident.title,
+            category: activeDispatchIncident.category,
+            targetUnit: chosen?.unitCode || unitTargetId,
+            status: 'Allocated'
+          }
+        })
+      );
       setActiveDispatchIncident(null);
       setSelectedResponderId('');
       await loadData();
-    } catch (err) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Failed to allocate unit to incident.';
       console.error('[DispatchManager] Allocation error:', err);
-      showToast('Failed to allocate unit to incident.');
+      setErrorBanner(errMsg);
+      showToast(errMsg);
     } finally {
       setIsSubmittingDispatch(false);
     }
@@ -450,12 +505,15 @@ export const IncidentsPage: FC = () => {
       setIsProcessingRequestId(req.id);
       const updated = await approveMedicRequestByAdmin(req.id);
       if (updated) {
+        setErrorBanner(null);
         setDispatchRequests((prev) => prev.map((item) => (item.id === req.id ? updated : item)));
         showToast(`Approved dispatch request for ${req.responderName}. Target: ${req.incidentCode}.`);
       }
-    } catch (err) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Error approving dispatch request.';
       console.error('[DispatchManager] Failed to approve request:', err);
-      showToast('Error approving dispatch request.');
+      setErrorBanner(errMsg);
+      showToast(errMsg);
     } finally {
       setIsProcessingRequestId(null);
     }
@@ -466,12 +524,15 @@ export const IncidentsPage: FC = () => {
       setIsProcessingRequestId(req.id);
       const updated = await respondToAdminDeployOrder(req.id, 'DECLINE');
       if (updated) {
+        setErrorBanner(null);
         setDispatchRequests((prev) => prev.map((item) => (item.id === req.id ? updated : item)));
         showToast(`Declined dispatch request from ${req.responderName}.`);
       }
-    } catch (err) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Error declining dispatch request.';
       console.error('[DispatchManager] Failed to decline request:', err);
-      showToast('Error declining dispatch request.');
+      setErrorBanner(errMsg);
+      showToast(errMsg);
     } finally {
       setIsProcessingRequestId(null);
     }
@@ -519,6 +580,27 @@ export const IncidentsPage: FC = () => {
         <div className="fixed top-20 right-6 z-50 p-3.5 rounded-2xl bg-[#F7F1EA] border-2 border-[#670626] text-[#670626] text-sm font-mono font-bold shadow-[0_14px_34px_rgba(74,4,26,0.35)] flex items-center gap-2">
           <Activity className="w-4 h-4 text-[#670626]" />
           <span>{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Explicit API Error Banner */}
+      {errorBanner && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-700 text-rose-900 text-sm font-mono font-bold flex items-center justify-between gap-3 shadow-sm"
+        >
+          <div className="flex items-center gap-2">
+            <XCircle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+            <span>{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="p-1 rounded-lg hover:bg-rose-200/70 text-rose-900 cursor-pointer"
+            aria-label="Dismiss error banner"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
@@ -783,9 +865,10 @@ export const IncidentsPage: FC = () => {
                     inc.status,
                     inc.allocatedUnitCode,
                     inc.verifiedAt,
-                    inc.resolvedAt
+                    inc.resolvedAt,
+                    inc.closedAt
                   );
-                  const canVerifyOrReject = statusBadge.label === 'Submitted';
+                  const canTriageVerify = canVerifyOrReject(inc);
                   const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
 
                   return (
@@ -906,7 +989,7 @@ export const IncidentsPage: FC = () => {
 
                       <td className="py-3.5 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {canVerifyOrReject && (
+                          {canTriageVerify && (
                             <>
                               <AdminButton
                                 variant="success"
@@ -980,9 +1063,10 @@ export const IncidentsPage: FC = () => {
               inc.status,
               inc.allocatedUnitCode,
               inc.verifiedAt,
-              inc.resolvedAt
+              inc.resolvedAt,
+              inc.closedAt
             );
-            const canVerifyOrReject = statusBadge.label === 'Submitted';
+            const canTriageVerify = canVerifyOrReject(inc);
             const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
 
             return (
@@ -1079,7 +1163,7 @@ export const IncidentsPage: FC = () => {
                     {statusBadge.label}
                   </span>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {canVerifyOrReject && (
+                    {canTriageVerify && (
                       <>
                         <AdminButton
                           variant="success"
@@ -1195,9 +1279,11 @@ export const IncidentsPage: FC = () => {
                 size="sm"
                 isLoading={isAutoDispatchingId === activeDispatchIncident.id}
                 onClick={() => {
-                  void handleOneClickAutoDispatch(activeDispatchIncident).then(() =>
-                    setActiveDispatchIncident(null)
-                  );
+                  void handleOneClickAutoDispatch(activeDispatchIncident).then((ok) => {
+                    if (ok) {
+                      setActiveDispatchIncident(null);
+                    }
+                  });
                 }}
                 icon={<Zap className="w-3.5 h-3.5" />}
               >

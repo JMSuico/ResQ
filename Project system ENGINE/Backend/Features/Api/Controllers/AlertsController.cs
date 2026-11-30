@@ -4,6 +4,7 @@
 
 using Microsoft.AspNetCore.Mvc;
 using Backend.Features.Api.DTOs;
+using Backend.Features.Data.Enums;
 using Backend.Features.Services.Interfaces;
 
 namespace Backend.Features.Api.Controllers;
@@ -14,16 +15,24 @@ public class AlertsController(IAlertService alertService) : ControllerBase
 {
     [HttpGet]
     public async Task<IActionResult> GetAlertsAsync(CancellationToken ct) =>
-        Ok(await alertService.GetAlertsAsync(HttpContext.Items["UserId"] is Guid uid ? uid : Guid.Empty, ct));
+        HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty
+            ? Unauthorized(new { message = "Authentication required to retrieve alerts." })
+            : Ok(await alertService.GetAlertsAsync(uid, ct));
 
     [HttpPost("broadcast")]
     public async Task<IActionResult> CreateBroadcastAsync([FromBody] CreateAlertBroadcastRequest request, CancellationToken ct) =>
-        Ok(await alertService.CreateBroadcastAsync(HttpContext.Items["UserId"] is Guid uid ? uid : Guid.Empty, request, ct));
+        HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty
+            ? Unauthorized(new { message = "Authentication required to dispatch broadcasts." })
+            : HttpContext.Items["UserRole"] is not UserRole role || role != UserRole.LDRRMO_Admin
+                ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may dispatch broadcasts." })
+                : Ok(await alertService.CreateBroadcastAsync(uid, request, ct));
 
     [HttpPost("{reportId}/read")]
     public async Task<IActionResult> MarkReadAsync(string reportId, CancellationToken ct)
     {
-        await alertService.MarkReadAsync(HttpContext.Items["UserId"] is Guid uid ? uid : Guid.Empty, reportId, ct);
+        if (HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty)
+            return Unauthorized(new { message = "Authentication required to mark alerts as read." });
+        await alertService.MarkReadAsync(uid, reportId, ct);
         return Ok(new { message = "Alert marked as read." });
     }
 

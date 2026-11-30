@@ -662,8 +662,11 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
-            string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
             await proc.WaitForExitAsync(timeoutCts.Token);
+            string stdout = await stdoutTask;
+            _ = await stderrTask;
             if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
             {
                 return null;

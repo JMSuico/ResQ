@@ -7,9 +7,11 @@ using Backend.Features.Repositories.Implementations;
 using Backend.Features.Services.Implementations;
 using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
+using Backend.Features.Services.Verification;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Helpers.Infrastructure;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Options;
 using ResQTrack.Backend.Features.Services.Biometrics;
 
 namespace Backend.Tests;
@@ -83,7 +85,8 @@ public class SecurityAndPersistenceTests
                 Barangay: "Langatian",
                 StreetOrPurok: "Purok 2",
                 Weight: "84",
-                Height: "1.70"
+                Height: "1.70",
+                ConsentAccepted: true
             );
 
             var (success, error, user) = await authService.RegisterAsync(request, tempFolder);
@@ -175,7 +178,8 @@ public class SecurityAndPersistenceTests
                 FaceCaptureDataUrl: dummyPng,
                 IdBackCaptureDataUrl: dummyPng,
                 ConsentNoticeVersion: "v1.2-katipunan",
-                BiometricDescriptorVector: sample128DVector
+                BiometricDescriptorVector: sample128DVector,
+                ConsentAccepted: true
             );
 
             var (success, error, user) = await authService.RegisterAsync(request, tempFolder);
@@ -188,10 +192,11 @@ public class SecurityAndPersistenceTests
             Assert.Equal("v1.2-katipunan", savedConsent.NoticeVersion);
             Assert.Equal("EXPLICIT_OPT_IN", savedConsent.UserAction);
 
-            // Verify BiometricEnrollment was saved in database with template data
+            // Verify BiometricEnrollment was saved in database with AES-256-GCM encrypted template data
             var savedEnrollment = await db.BiometricEnrollments.FirstOrDefaultAsync(b => b.UserId == user.Id);
             Assert.NotNull(savedEnrollment);
-            Assert.Equal(128 * 4, savedEnrollment.EncryptedTemplateData.Length);
+            Assert.True(savedEnrollment.EncryptedTemplateData.Length > 128 * 4);
+            Assert.Equal(128 * 4, CaptureStorageHelper.TryDecryptBiometricTemplateBytes(savedEnrollment.EncryptedTemplateData).Length);
             Assert.Equal("128D_FLOAT32_NORMALIZED", savedEnrollment.TemplateFormat);
             Assert.True(savedEnrollment.IsActive);
 
@@ -1217,6 +1222,90 @@ public class SecurityAndPersistenceTests
             Assert.True(persistedEntity.RequiresManualVerification);
             Assert.Equal("car-crash", persistedEntity.PointerIconType);
             Assert.False(string.IsNullOrWhiteSpace(persistedEntity.AiAnalysisJson));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task Wave1_AuthService_RejectsOmittedConsent_BackdoorPasswords_And_PreservesTokensOnPendingOrMismatch()
+    {
+        using var db = CreateInMemoryDbContext();
+        var userRepo = new UserRepository(db);
+        var sessionRepo = new SessionRepository(db);
+        var auditRepo = new AuditLogRepository(db);
+        var tokenCache = new HmacVerificationTokenCacheStrategy(
+            Options.Create(new VerificationTokenOptions { HmacSecret = "UnitTestSecretKeyForWave1SecurityCheck12345", TtlMinutes = -5 }),
+            null,
+            db);
+
+        var authService = new AuthService(userRepo, sessionRepo, auditRepo, db, tokenCacheStrategy: tokenCache);
+        string tempDir = Path.Combine(Path.GetTempPath(), $"resq_wave1_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string dummyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+            // 1. Omitted ConsentAccepted (null) MUST fail instead of defaulting to true
+            var noConsentReq = new RegisterRequest(
+                Email: "noconsent.wave1@resqtrack.gov.ph",
+                Password: "SecurePassword123!@#",
+                FullName: "DELA CRUZ, MARIA CLARA",
+                PhoneNumber: "+639171112222",
+                EmployeeOrResidentId: "RES-ZN-2026",
+                ValidIdType: "drivers",
+                Role: UserRole.Civilian,
+                Unit: ResponderUnitType.None,
+                DepartmentOrBarangay: "Uno",
+                RankOrTitle: "Resident",
+                IdCaptureDataUrl: dummyPng,
+                FaceCaptureDataUrl: dummyPng,
+                ConsentAccepted: null);
+
+            var regResult = await authService.RegisterWithDetailsAsync(noConsentReq, tempDir);
+            Assert.False(regResult.Success);
+            Assert.Equal(400, regResult.StatusCode);
+
+            // 2. Hardcoded admin backdoor passwords MUST fail against rotated scrypt password
+            var (hash, salt) = ScryptPasswordHelper.HashPassword("RotatedSuperStrongPass!999");
+            db.Users.Add(new User
+            {
+                Email = "ldrrmo.admin@resqtrack.gov.ph",
+                FullName = "LDRRMO Commander",
+                PasswordHash = hash,
+                PasswordSalt = salt,
+                Role = UserRole.LDRRMO_Admin,
+                Unit = ResponderUnitType.LDRRMO,
+                Status = AccountStatus.Verified
+            });
+            await db.SaveChangesAsync();
+
+            var backdoor1 = await authService.LoginAsync(new LoginRequest("ldrrmo.admin@resqtrack.gov.ph", "LdrrmoCommand@2026!", "Admin", "AdminPortal"), "127.0.0.1", "Test");
+            var backdoor2 = await authService.LoginAsync(new LoginRequest("ldrrmo.admin@resqtrack.gov.ph", "AdminPassword123!", "Admin", "AdminPortal"), "127.0.0.1", "Test");
+            Assert.False(backdoor1.Success);
+            Assert.False(backdoor2.Success);
+
+            // 3. Negative TtlMinutes falls back to 30m, and disabled auto-approve releases tokens instead of burning them
+            byte[] bytes = Convert.FromBase64String(dummyPng.Split(',')[1]);
+            string sha = tokenCache.ComputeImagePairSha256(bytes, bytes);
+            var idTok = await tokenCache.IssueIdTokenAsync(sha, "VERIFIED_GENUINE", "Claude", "claude-sonnet-4-6", "{}");
+            var faceTok = await tokenCache.IssueFacialTokenAsync(sha, idTok.Token, 0.90, "Claude", "claude-sonnet-4-6", "{}");
+            Assert.True(idTok.ExpiresAtUtc > DateTime.UtcNow.AddMinutes(20));
+
+            var manualModeStrategy = new TokenVerifiedAutoApprovalStrategy(
+                tokenCache,
+                Options.Create(new VerificationTokenOptions { HmacSecret = "UnitTestSecretKeyForWave1SecurityCheck12345", AllowAutoApproveInManualMode = false }));
+
+            var pendingDecision = await manualModeStrategy.EvaluateRegistrationAsync(
+                UserRole.Civilian, ResponderUnitType.None, idTok.Token, faceTok.Token, bytes, bytes, Guid.NewGuid());
+            Assert.False(pendingDecision.ShouldAutoApprove);
+
+            // Tokens must still be unconsumed after manual-mode evaluation
+            var replayCheck = await tokenCache.ValidateAndConsumePairAsync(idTok.Token, faceTok.Token, sha, Guid.NewGuid());
+            Assert.True(replayCheck.Success, replayCheck.ErrorMessage);
         }
         finally
         {

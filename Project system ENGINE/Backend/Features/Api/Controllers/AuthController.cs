@@ -88,7 +88,7 @@ public class AuthController(
             return StatusCode(isForbidden ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized, new { message = error });
         }
 
-        SessionCookieHelper.AppendSessionCookie(Response, rawToken, DateTime.UtcNow.AddDays(7));
+        SessionCookieHelper.AppendSessionCookie(Response, rawToken, DateTime.UtcNow.AddDays(7), Request.IsHttps);
         return Ok(new { token = rawToken, session, redirectUrl = session.TargetDashboardUrl });
     }
 
@@ -111,7 +111,7 @@ public class AuthController(
             return StatusCode(isForbidden ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized, new { message = error });
         }
 
-        SessionCookieHelper.AppendSessionCookie(Response, rawToken, DateTime.UtcNow.AddDays(7));
+        SessionCookieHelper.AppendSessionCookie(Response, rawToken, DateTime.UtcNow.AddDays(7), Request.IsHttps);
         return Ok(new
         {
             token = rawToken,
@@ -139,7 +139,7 @@ public class AuthController(
         string? token = SessionCookieHelper.ExtractToken(Request);
         if (!string.IsNullOrWhiteSpace(token)) await authService.RevokeSessionAsync(token, ct);
 
-        SessionCookieHelper.ExpireSessionCookie(Response);
+        SessionCookieHelper.ExpireSessionCookie(Response, Request.IsHttps);
         return Ok(new { message = "Successfully logged out." });
     }
 }

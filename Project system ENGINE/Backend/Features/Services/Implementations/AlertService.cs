@@ -52,28 +52,40 @@ public class AlertService(
 
         return reports
             .Where(r => IsReportVisibleInRoleAlerts(r, activeUser))
+            .Select(r => (Report: r, LatestTimestamp: ResolveLatestMilestoneTimestamp(r)))
+            .OrderByDescending(x => x.LatestTimestamp)
             .Take(25)
-            .Select(r =>
+            .Select(x =>
             {
+                Report r = x.Report;
                 var (audience, targetUnit) = ResolveAlertTargetScope(r, activeUser);
+                ReportStatus safeStatus = Enum.IsDefined(r.Status) ? r.Status : ReportStatus.Reported;
                 return new AlertResponse(
                     r.Id,
                     r.ReferenceCode,
                     r.Title,
                     Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident,
                     Enum.IsDefined(r.Severity) ? r.Severity : IncidentSeverity.Medium,
-                    Enum.IsDefined(r.Status) ? r.Status : ReportStatus.Reported,
-                    r.CreatedAt,
+                    safeStatus,
+                    x.LatestTimestamp,
                     readReportIds.Contains(r.Id),
                     !string.IsNullOrWhiteSpace(r.ImageCapturePath),
                     !string.IsNullOrWhiteSpace(r.ImageCapturePath) ? $"/api/reports/{r.Id}/image" : null,
                     audience,
                     targetUnit,
-                    r.ReporterId
+                    r.ReporterId,
+                    safeStatus.ToString()
                 );
             })
             .ToList();
     }
+
+    private static DateTime ResolveLatestMilestoneTimestamp(Report r) =>
+        new DateTime?[] { r.CreatedAt, r.VerifiedAt, r.ResolvedAt, r.ClosedAt }
+            .Where(d => d.HasValue)
+            .Select(d => d!.Value)
+            .DefaultIfEmpty(r.CreatedAt)
+            .Max();
 
     private static bool IsMunicipalBroadcast(Report report) =>
         report.ReferenceCode.StartsWith("BRD-", StringComparison.OrdinalIgnoreCase);
@@ -84,32 +96,50 @@ public class AlertService(
             ResponderUnitType.RHU => "RHU",
             ResponderUnitType.FIRE => "FIRE",
             ResponderUnitType.PNP or ResponderUnitType.Security => "PNP",
+            ResponderUnitType.LDRRMO => "LDRRMO",
             _ => string.Empty
         };
 
     private static string NormalizeUnitCodeText(string? rawUnit)
     {
         string upper = (rawUnit ?? string.Empty).Trim().ToUpperInvariant();
-        if (upper.Contains("RHU", StringComparison.Ordinal) || upper.Contains("MEDIC", StringComparison.Ordinal))
+        if (upper.Contains("RHU", StringComparison.Ordinal) ||
+            upper.Contains("MEDIC", StringComparison.Ordinal) ||
+            upper.Contains("EMS", StringComparison.Ordinal) ||
+            upper.Contains("AMB", StringComparison.Ordinal))
         {
             return "RHU";
         }
-        if (upper.Contains("FIRE", StringComparison.Ordinal) || upper.Contains("BFP", StringComparison.Ordinal))
+        if (upper.Contains("FIRE", StringComparison.Ordinal) ||
+            upper.Contains("BFP", StringComparison.Ordinal) ||
+            upper.Contains("ENG", StringComparison.Ordinal))
         {
             return "FIRE";
         }
-        if (upper.Contains("PNP", StringComparison.Ordinal) || upper.Contains("POLICE", StringComparison.Ordinal) || upper.Contains("SECURITY", StringComparison.Ordinal))
+        if (upper.Contains("PNP", StringComparison.Ordinal) ||
+            upper.Contains("POLICE", StringComparison.Ordinal) ||
+            upper.Contains("SECURITY", StringComparison.Ordinal) ||
+            upper.Contains("PATROL", StringComparison.Ordinal))
         {
             return "PNP";
+        }
+        if (upper.Contains("LDRRMO", StringComparison.Ordinal))
+        {
+            return "LDRRMO";
         }
         return string.Empty;
     }
 
     private static bool MatchesResponderUnit(Report report, string unitCode)
     {
-        if (string.IsNullOrEmpty(unitCode) || IsMunicipalBroadcast(report))
+        if (string.IsNullOrEmpty(unitCode))
         {
             return false;
+        }
+
+        if (IsMunicipalBroadcast(report))
+        {
+            return unitCode is "RHU" or "FIRE" or "PNP" or "LDRRMO";
         }
 
         // If explicitly allocated to a unit, restrict strictly to that allocated unit.
@@ -129,7 +159,7 @@ public class AlertService(
             }
             if (rec.Contains("JOINT DISPATCH", StringComparison.Ordinal))
             {
-                return unitCode is "RHU" or "FIRE" or "PNP";
+                return unitCode is "RHU" or "FIRE" or "PNP" or "LDRRMO";
             }
 
             string recUnit = NormalizeUnitCodeText(rec);
@@ -141,9 +171,10 @@ public class AlertService(
 
         return unitCode switch
         {
-            "RHU" => report.Category == IncidentCategory.MedicalEmergency,
+            "RHU" => report.Category is IncidentCategory.MedicalEmergency or IncidentCategory.VehicularAccident,
             "FIRE" => report.Category == IncidentCategory.StructuralFire,
             "PNP" => report.Category is IncidentCategory.CrimeOrSecurity or IncidentCategory.VehicularAccident,
+            "LDRRMO" => true,
             _ => false
         };
     }
@@ -189,7 +220,11 @@ public class AlertService(
         {
             adminUser = (await userRepo.SearchUsersAsync(null, UserRole.LDRRMO_Admin, null, null, 1, 1, ct)).FirstOrDefault()
                         ?? (await userRepo.GetAllAsync(ct)).FirstOrDefault();
-            adminId = adminUser?.Id ?? Guid.NewGuid();
+            if (adminUser == null)
+            {
+                throw new InvalidOperationException("No persisted user account is available to author municipal broadcasts.");
+            }
+            adminId = adminUser.Id;
         }
 
         var reportId = Guid.NewGuid();

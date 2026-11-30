@@ -263,11 +263,24 @@ export const RegisterPage: React.FC = () => {
     visibleGovernmentIdOptions.find((opt) => opt.value === idType)?.label ||
     (idType.trim() ? idType.toUpperCase() : '');
 
+  // Normalize YYYY/MM/DD or YYYY.MM.DD into ISO YYYY-MM-DD so <input type="date"> and ASP.NET Core DateTime? always parse cleanly
+  const normalizeIsoDobForInput = (dob?: string): string | undefined => {
+    if (!dob) return undefined;
+    const match = dob.trim().match(/^(\d{4})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])$/);
+    if (!match) return undefined;
+    const yyyy = parseInt(match[1], 10);
+    const mm = parseInt(match[2], 10);
+    const dd = parseInt(match[3], 10);
+    const dt = new Date(yyyy, mm - 1, dd);
+    if (dt.getFullYear() !== yyyy || dt.getMonth() !== mm - 1 || dt.getDate() !== dd) return undefined;
+    return `${String(yyyy)}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+  };
+
   // Helper to compute age from manually entered Date of Birth
   const computeAgeFromDob = (dob?: string): string | null => {
-    if (!dob) return null;
-    const clean = dob.trim();
-    const m = clean.match(/^(\d{4})[-/.](0[1-9]|1[0-2])[-/.](0[1-9]|[12]\d|3[01])$/);
+    const normalized = normalizeIsoDobForInput(dob);
+    if (!normalized) return null;
+    const m = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/);
     if (m) {
       const birthYear = parseInt(m[1], 10);
       const birthMonth = parseInt(m[2], 10) - 1;
@@ -336,7 +349,7 @@ export const RegisterPage: React.FC = () => {
         lastName: sanitized.lastName,
         suffix: sanitized.suffix,
         sex: sanitized.sex ? normalizeVisibleSex(sanitized.sex) : undefined,
-        dateOfBirth: sanitized.dob,
+        dateOfBirth: normalizeIsoDobForInput(sanitized.dob) || sanitized.dob,
         age: incomingAge || undefined,
         licenseNumber: sanitized.licenseNumber,
         barangay: sanitized.barangay,
@@ -361,7 +374,7 @@ export const RegisterPage: React.FC = () => {
     setLastName(merged.lastName);
     setSuffix(merged.suffix);
     setSex(merged.sex);
-    setDateOfBirth(merged.dateOfBirth);
+    setDateOfBirth(normalizeIsoDobForInput(merged.dateOfBirth) ?? merged.dateOfBirth);
     setAge(finalAge);
     setLicenseNumber(merged.licenseNumber);
     setBarangay(merged.barangay);
@@ -1020,9 +1033,7 @@ export const RegisterPage: React.FC = () => {
         idCaptureDataUrl: idFrontShot || undefined,
         idBackCaptureDataUrl: idBackShot || undefined,
         faceCaptureDataUrl: faceShot || undefined,
-        idVerificationToken: isAiAutoApproveReady
-          ? idVerification.idVerificationToken || undefined
-          : undefined,
+        idVerificationToken: idVerification.idVerificationToken || undefined,
         facialVerificationToken: isAiAutoApproveReady
           ? facialVerificationToken || undefined
           : undefined,
@@ -3136,7 +3147,7 @@ export const RegisterPage: React.FC = () => {
                     } ${isSuccess ? '!bg-emerald-700' : ''}`}
                     type="submit"
                     id="submit"
-                    disabled={isLoading}
+                    disabled={isLoading || isSuccess}
                   >
                     <span>
                       {isLoading

@@ -172,6 +172,10 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     }
 
     if (videoRef.current && !isUsingFallback && stream) {
+      if (videoRef.current.readyState < 2 || videoRef.current.videoWidth === 0) {
+        setCameraError('Camera stream is warming up; try capturing again in a moment.');
+        return;
+      }
       ctx.drawImage(videoRef.current, 0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     } else {
       ctx.fillStyle = '#2B010E';
@@ -256,7 +260,9 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       aiPreview.isGenuineIncident === true &&
       !isBlurry &&
       aiPreview.detectedCategory !== 'NonIncident' &&
-      (aiPreview.autoApproveEligible === true || !aiPreview.roboflowNeedsReview)
+      (typeof aiPreview.autoApproveEligible === 'boolean'
+        ? aiPreview.autoApproveEligible
+        : !aiPreview.roboflowNeedsReview)
   );
 
   const handleConfirmAndSend = () => {
@@ -269,7 +275,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     onCapture(capturedUrl, {
       isBlurry,
       requiresManualVerification,
-      varianceScore: blurrinessScore || 100,
+      varianceScore: blurrinessScore ?? 0,
       dynamicThreshold: activeThreshold,
       thresholdReasoning,
       latitude: coords.latitude,
@@ -403,11 +409,18 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
                       : 'Non-incident or no emergency detected — flagged for duty officer triage'}
                   </span>
                 </div>
-                <span className="px-2 py-0.5 rounded bg-white/75 font-bold uppercase">
-                  {isAiAutoApproveReady
-                    ? 'AI Auto-Approve Ready'
-                    : aiPreview.aiVerificationStatus || 'Awaiting Triage'}
-                </span>
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  {aiPreview.claudeRanOnline === false && (
+                    <span className="px-2 py-0.5 rounded bg-amber-200/80 text-amber-950 font-bold uppercase">
+                      Claude Haiku 4.5: Fallback
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded bg-white/75 font-bold uppercase">
+                    {isAiAutoApproveReady
+                      ? 'AI Auto-Approve Ready'
+                      : aiPreview.aiVerificationStatus || 'Awaiting Triage'}
+                  </span>
+                </div>
               </div>
             )}
           </div>
@@ -436,10 +449,11 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
               <Button
                 variant="success"
                 size="md"
+                disabled={isAnalyzingAi}
                 onClick={handleConfirmAndSend}
                 icon={<Check className="w-5 h-5" />}
               >
-                Accept Evidence
+                {isAnalyzingAi ? 'Analyzing...' : 'Accept Evidence'}
               </Button>
             )}
           </div>

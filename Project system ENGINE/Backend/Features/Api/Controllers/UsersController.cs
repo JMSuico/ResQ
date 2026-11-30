@@ -49,17 +49,21 @@ public class UsersController(
     public async Task<IActionResult> CreateUserAsync([FromBody] CreateUserRequest request, CancellationToken ct) =>
         !IsAdmin
             ? ForbiddenNonAdmin("Only LDRRMO Administrators may register or provision users.")
-            : await governanceService.CreateUserAsync(request, AdminId, ct) is var (success, error, user) && success
-                ? StatusCode(StatusCodes.Status201Created, user)
-                : BadRequest(new { message = error });
+            : !Enum.IsDefined(request.Role) || !Enum.IsDefined(request.Unit)
+                ? BadRequest(new { message = "Invalid user role or responder unit value." })
+                : await governanceService.CreateUserAsync(request, AdminId, ct) is var (success, error, user) && success
+                    ? StatusCode(StatusCodes.Status201Created, user)
+                    : BadRequest(new { message = error });
 
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> UpdateUserAsync(Guid id, [FromBody] UpdateUserRequest request, CancellationToken ct) =>
         !IsAdmin
             ? ForbiddenNonAdmin("Only LDRRMO Administrators may update user profiles.")
-            : await governanceService.UpdateUserAsync(id, request, AdminId, ct) is var (success, error) && success
-                ? Ok(new { message = "User updated successfully." })
-                : BadRequest(new { message = error });
+            : !Enum.IsDefined(request.Role) || !Enum.IsDefined(request.Unit) || !Enum.IsDefined(request.Status)
+                ? BadRequest(new { message = "Invalid user role, unit, or status value." })
+                : await governanceService.UpdateUserAsync(id, request, AdminId, ct) is var (success, error) && success
+                    ? Ok(new { message = "User updated successfully." })
+                    : BadRequest(new { message = error });
 
     [HttpGet("/api/profile")]
     public async Task<IActionResult> GetSelfProfileAsync(CancellationToken ct) =>
@@ -89,9 +93,11 @@ public class UsersController(
     public async Task<IActionResult> UpdateUserStatusAsync(Guid id, [FromBody] UpdateUserStatusRequest request, CancellationToken ct) =>
         !IsAdmin
             ? ForbiddenNonAdmin("Only LDRRMO Administrators may update account status.")
-            : await governanceService.UpdateUserStatusAsync(id, AdminId, request.Status, ct) is var (success, error) && success
-                ? Ok(new { message = $"User status updated to {request.Status}." })
-                : BadRequest(new { message = error });
+            : !Enum.IsDefined(request.Status)
+                ? BadRequest(new { message = "Invalid account status value." })
+                : await governanceService.UpdateUserStatusAsync(id, AdminId, request.Status, ct) is var (success, error) && success
+                    ? Ok(new { message = $"User status updated to {request.Status}." })
+                    : BadRequest(new { message = error });
 
     [HttpGet("{id:guid}/captures/{kind}")]
     public async Task<IActionResult> GetCaptureAsync(Guid id, string kind, CancellationToken ct) =>
@@ -109,6 +115,12 @@ public class UsersController(
     private async Task<IActionResult> ServeCaptureFileAsync(Guid id, CaptureKind kind, CancellationToken ct)
     {
         string? path = await governanceService.GetUserCapturePathAsync(id, kind, ct);
+        if (string.IsNullOrWhiteSpace(path) ||
+            !CaptureStorageHelper.IsPathWithinAllowedRoots(path) ||
+            !System.IO.File.Exists(path))
+        {
+            return NotFound(new { message = "Capture file not found." });
+        }
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(path, ct);
         return MediaStreamResponseHelper.CreateBytesOrRangeResponse(HttpContext, bytes, contentType);
     }
@@ -116,6 +128,12 @@ public class UsersController(
     private async Task<IActionResult> ServeAvatarFileAsync(Guid id, CancellationToken ct)
     {
         string? path = await governanceService.GetUserAvatarCapturePathAsync(id, ct);
+        if (string.IsNullOrWhiteSpace(path) ||
+            !CaptureStorageHelper.IsPathWithinAllowedRoots(path) ||
+            !System.IO.File.Exists(path))
+        {
+            return NotFound(new { message = "Avatar file not found." });
+        }
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(path, ct);
         return MediaStreamResponseHelper.CreateBytesOrRangeResponse(HttpContext, bytes, contentType);
     }
