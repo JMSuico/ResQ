@@ -417,26 +417,19 @@ public class IncidentAutoApprovalTests
     }
 
     [Fact]
-    public async Task RoboflowServerlessAccidentDetectionStrategy_RetriesWithQueryKey_WhenHeaderOnlyReturns401()
+    public async Task RoboflowServerlessAccidentDetectionStrategy_UsesStrictBearerHeaderOnly_AndFallsBackWithoutQueryKeyOn401()
     {
         int callCount = 0;
-        string? secondCallUri = null;
         var handler = new InlineHttpMessageHandler(req =>
         {
             callCount++;
-            if (callCount == 1)
+            Assert.Equal("https://serverless.roboflow.com/accident-and-non-accident-label-image-dataset/14", req.RequestUri?.ToString());
+            Assert.DoesNotContain("api_key=", req.RequestUri?.Query ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("Bearer", req.Headers.Authorization?.Scheme);
+            Assert.Equal("rf_retry_key_01", req.Headers.Authorization?.Parameter);
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized)
             {
-                Assert.DoesNotContain("api_key=", req.RequestUri?.Query ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
-                {
-                    Content = new StringContent("{\"error\":\"Unauthorized header-only\"}")
-                };
-            }
-
-            secondCallUri = req.RequestUri?.ToString();
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"predictions\":[{\"class\":\"Accident\",\"confidence\":0.92}]}", System.Text.Encoding.UTF8, "application/json")
+                Content = new StringContent("{\"error\":\"Unauthorized header-only\"}")
             };
         });
 
@@ -450,12 +443,253 @@ public class IncidentAutoApprovalTests
         var strategy = new RoboflowServerlessAccidentDetectionStrategy(new HttpClient(handler), config);
         var result = await strategy.DetectAccidentAsync(new RoboflowAccidentDetectionInput(TinyPngDataUrl));
 
-        Assert.Equal(2, callCount);
-        Assert.NotNull(secondCallUri);
-        Assert.Contains("api_key=rf_retry_key_01", secondCallUri!, StringComparison.Ordinal);
-        Assert.Equal("Accident", result.Prediction);
-        Assert.Equal(0.92, result.Confidence);
-        Assert.False(result.NeedsReview);
+        Assert.Equal(1, callCount);
+        Assert.Equal("LOCAL_FALLBACK_PROVIDER_UNAVAILABLE", result.AuthTransport);
+        Assert.Equal("Non-Accident", result.Prediction);
+        Assert.True(result.NeedsReview);
+    }
+
+    [Fact]
+    public void MapCategoryToPointerIcon_And_ResolveAccuratePointerIcon_PairRoadRageAndKeywordsAccurately()
+    {
+        Assert.Equal("fire", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Structural Fire"));
+        Assert.Equal("medical", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Medical Emergency"));
+        Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Crime or Security"));
+        Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Road Rage"));
+        Assert.Equal("car-crash", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("NonIncident"));
+
+        Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "VehicularAccident",
+            "Road Rage",
+            "Two drivers engaged in violent altercation at crossing",
+            null));
+
+        Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "VehicularAccident",
+            "Road Rage",
+            "Red brake lights visible at sunset",
+            "fire"));
+
+        Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "StructuralFire",
+            "Road Rage",
+            "Weapon threat near checkpoint",
+            "fire"));
+
+        Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "VehicularAccident",
+            "Gunfire and carnap report",
+            "Suspect spotted with firearm",
+            "fire"));
+
+        Assert.Equal("medical", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "VehicularAccident",
+            "Heart attack inside parked car",
+            "Patient unconscious, ambulance needed",
+            "car-crash"));
+
+        Assert.Equal("fire", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "VehicularAccident",
+            "Arson blaze",
+            "Building burning with heavy smoke",
+            "car-crash"));
+
+        Assert.Equal("fire", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "StructuralFire",
+            "Roadway Collision",
+            "Vehicle crash captured on live incident camera",
+            "fire"));
+    }
+
+    [Fact]
+    public async Task DualStageIncidentSceneAiStrategy_FallbackDoesNotOverrideRoadRageWithFlameSignature()
+    {
+        var emptyConfig = new ConfigurationBuilder().Build();
+        var originalKey = Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY");
+        Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", null);
+        try
+        {
+            var dualStrategy = new DualStageIncidentSceneAiStrategy(
+                new RoboflowServerlessAccidentDetectionStrategy(configuration: emptyConfig),
+                new ClaudeHaikuIncidentVisionStrategy(new OfflineClaudeMessagesClient(), emptyConfig),
+                new ClaudeIncidentAutoApprovalStrategy());
+
+            // Red/orange pixels simulating brake lights / sunset with dark asphalt
+            string brakeLightsPng = BuildTestPngDataUrl(64, 64, (x, y) =>
+            {
+                if (x >= 20 && x <= 44 && y >= 20 && y <= 44)
+                {
+                    return (245, 115, 20);
+                }
+                if (x >= 16 && x <= 48 && y < 20)
+                {
+                    return (38, 40, 42);
+                }
+                byte v = (byte)(95 + ((x * 7 + y * 13) % 55));
+                return (v, (byte)(v + 15), v);
+            });
+
+            var roadRageAnalysis = await dualStrategy.AnalyzeAsync(new AnalyzeIncidentImageRequest(
+                ImageDataUrl: brakeLightsPng,
+                TitleHint: "Road Rage",
+                NoteHint: "Altercation and confrontation between drivers with threat",
+                CategoryHint: "VehicularAccident"));
+
+            Assert.True(roadRageAnalysis.IsGenuineIncident);
+            Assert.Equal("CrimeOrSecurity", roadRageAnalysis.DetectedCategory);
+            Assert.Equal("crime", roadRageAnalysis.PointerIconType);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", originalKey);
+        }
+    }
+
+    [Fact]
+    public async Task ReportService_CreateReportAsync_And_MapToResponse_PairRoadRageWithCrimeWithoutImageOrOffline()
+    {
+        using var db = CreateInMemoryDbContext();
+        var reporter = await SeedUserAsync(db, UserRole.Civilian, "roadrage.civ@resqtrack.gov.ph");
+        var emptyConfig = new ConfigurationBuilder().Build();
+        var originalKey = Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY");
+        Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", null);
+
+        var offlineDual = new DualStageIncidentSceneAiStrategy(
+            new StubRoboflowStrategy(new RoboflowAccidentDetectionResult(
+                RoboflowServerlessAccidentDetectionStrategy.DefaultModelId, "Needs-Manual-Review", 0.40, true, "LOCAL_FALLBACK_NO_API_KEY", "{}")),
+            new ClaudeHaikuIncidentVisionStrategy(new OfflineClaudeMessagesClient(), emptyConfig));
+
+        var service = new ReportService(
+            new ReportRepository(db),
+            new UserRepository(db),
+            new AuditLogRepository(db),
+            offlineDual);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "resq_roadrage_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // 1. Without image (image absent) and generic VehicularAccident category
+            var noImageCreated = await service.CreateReportAsync(
+                reporter.Id,
+                new CreateReportRequest(
+                    Title: "Road Rage",
+                    Note: "Altercation and weapon threat at intersection",
+                    Category: IncidentCategory.VehicularAccident,
+                    Severity: IncidentSeverity.High,
+                    Latitude: 8.5147,
+                    Longitude: 123.2842,
+                    GpsAccuracyMeters: 5.0,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: true,
+                    LocationLabel: "Katipunan Crossing",
+                    ImageDataUrl: null),
+                tempDir);
+
+            Assert.Equal("crime", noImageCreated.PointerIconType);
+
+            // 2. Offline with red/orange brake-light image
+            string brakeLightsPng = BuildTestPngDataUrl(64, 64, (x, y) =>
+            {
+                if (x >= 20 && x <= 44 && y >= 20 && y <= 44) return (245, 115, 20);
+                if (x >= 16 && x <= 48 && y < 20) return (38, 40, 42);
+                byte v = (byte)(95 + ((x * 7 + y * 13) % 55));
+                return (v, (byte)(v + 15), v);
+            });
+
+            var offlineImageCreated = await service.CreateReportAsync(
+                reporter.Id,
+                new CreateReportRequest(
+                    Title: "Road Rage Incident",
+                    Note: "Confrontation near traffic checkpoint",
+                    Category: IncidentCategory.VehicularAccident,
+                    Severity: IncidentSeverity.High,
+                    Latitude: 8.5147,
+                    Longitude: 123.2842,
+                    GpsAccuracyMeters: 5.0,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: true,
+                    LocationLabel: "Katipunan Highway",
+                    ImageDataUrl: brakeLightsPng),
+                tempDir);
+
+            Assert.Equal("crime", offlineImageCreated.PointerIconType);
+            Assert.Equal("CrimeOrSecurity", offlineImageCreated.ClaudeIncidentCategory);
+
+            // 3. MapToResponse self-heals a stale persisted PointerIconType="fire" on a Road Rage record
+            var staleReport = await db.Reports.FirstAsync(r => r.Id == noImageCreated.Id);
+            staleReport.PointerIconType = "fire";
+            staleReport.ClaudeIncidentCategory = "StructuralFire";
+            await db.SaveChangesAsync();
+
+            var allReports = await service.GetAllReportsAsync();
+            var reloaded = Assert.Single(allReports, r => r.Id == noImageCreated.Id);
+            Assert.Equal("crime", reloaded.PointerIconType);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", originalKey);
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task ReportsController_AiAutoApproveReportAsync_Returns403ForResponderAndCivilian_AndAllowsAdmin()
+    {
+        using var db = CreateInMemoryDbContext();
+        var reporter = await SeedUserAsync(db, UserRole.Civilian, "civ.aiapprove@resqtrack.gov.ph");
+        var responder = await SeedUserAsync(db, UserRole.Responder, "resp.aiapprove@resqtrack.gov.ph");
+        var admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, "admin.aiapprove@resqtrack.gov.ph");
+        string tempDir = Path.Combine(Path.GetTempPath(), "resq_ai_rbac_" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            var initialService = new ReportService(new ReportRepository(db), new UserRepository(db), new AuditLogRepository(db));
+            var pending = await initialService.CreateReportAsync(reporter.Id, BuildSampleReportRequest(), tempDir);
+
+            var genuineDual = new DualStageIncidentSceneAiStrategy(
+                new StubRoboflowStrategy(new RoboflowAccidentDetectionResult(
+                    RoboflowServerlessAccidentDetectionStrategy.DefaultModelId, "Accident", 0.95, false, "Authorization: Bearer (header)", "{}")),
+                new ClaudeHaikuIncidentVisionStrategy(new StubClaudeMessagesClient(
+                    "claude-haiku-4-5-20251001",
+                    """
+                    {"isGenuineIncident":true,"detectedCategory":"VehicularAccident","recommendedSeverity":"High","pointerIconType":"car-crash","situationDescription":"Collision confirmed.","visibleHazards":"Debris","uncertaintyNotes":"None."}
+                    """)));
+
+            var reportService = new ReportService(
+                new ReportRepository(db),
+                new UserRepository(db),
+                new AuditLogRepository(db),
+                genuineDual,
+                new ClaudeIncidentAutoApprovalStrategy());
+
+            var controller = new ReportsController(reportService, new DummyWebHostEnvironment(tempDir))
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+
+            controller.HttpContext.Items["UserRole"] = UserRole.Responder;
+            controller.HttpContext.Items["UserId"] = responder.Id;
+            var responderResult = await controller.AiAutoApproveReportAsync(pending.Id, CancellationToken.None);
+            var responderForbidden = Assert.IsType<ObjectResult>(responderResult);
+            Assert.Equal(StatusCodes.Status403Forbidden, responderForbidden.StatusCode);
+
+            controller.HttpContext.Items["UserRole"] = UserRole.Civilian;
+            controller.HttpContext.Items["UserId"] = reporter.Id;
+            var civilianResult = await controller.AiAutoApproveReportAsync(pending.Id, CancellationToken.None);
+            var civilianForbidden = Assert.IsType<ObjectResult>(civilianResult);
+            Assert.Equal(StatusCodes.Status403Forbidden, civilianForbidden.StatusCode);
+
+            controller.HttpContext.Items["UserRole"] = UserRole.LDRRMO_Admin;
+            controller.HttpContext.Items["UserId"] = admin.Id;
+            var adminResult = await controller.AiAutoApproveReportAsync(pending.Id, CancellationToken.None);
+            Assert.IsType<OkObjectResult>(adminResult);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
     }
 
     private static string BuildTestPngDataUrl(int width, int height, Func<int, int, (byte R, byte G, byte B)> pixelFn)

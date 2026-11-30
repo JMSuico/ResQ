@@ -1536,17 +1536,17 @@ export const RegisterPage: React.FC = () => {
                     id="id-upload-locked-notice"
                     role="status"
                     aria-live="polite"
-                    className="id-upload-locked-notice rounded-2xl bg-[#EFE4DD] border border-[#D5BEB3] p-5 flex items-start gap-3.5"
+                    className="id-upload-locked-notice rounded-2xl border border-white/25 p-5 flex items-start gap-3.5 text-white"
                   >
-                    <div className="p-2.5 rounded-xl border border-[#D5BEB3] bg-[#E9D9D0] shrink-0">
-                      <ShieldAlert className="w-5 h-5 text-[#670626]" />
+                    <div className="p-2.5 rounded-xl border border-white/25 bg-white/10 shrink-0">
+                      <ShieldAlert className="w-5 h-5 text-white" />
                     </div>
                     <div className="space-y-1">
-                      <div className="font-mono text-sm font-bold uppercase tracking-wider text-[#670626] flex items-center gap-1.5">
-                        <Lock className="w-4 h-4 text-[#A83B4D] shrink-0" />
+                      <div className="font-mono text-sm font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
+                        <Lock className="w-4 h-4 text-white shrink-0" />
                         <span>ID Upload Locked</span>
                       </div>
-                      <p className="font-sans text-sm text-[#591529] leading-relaxed m-0">
+                      <p className="font-sans text-sm text-white/95 leading-relaxed m-0">
                         Select an ID type above to enable upload.
                       </p>
                     </div>

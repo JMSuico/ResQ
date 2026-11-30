@@ -3,12 +3,14 @@
 // header auth (inference-sdk v1.5.0+ parity), Claude ephemeral dataset training/caching, and canonical class alignment.
 // Invariant: C# .NET 10, xUnit 2.9.3, universal expression-bodied arrow lambdas (=>), zero hardcoded API keys, zero emojis.
 
+using System.IO.Compression;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using Backend.Features.Api.Controllers;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Services.Implementations;
+using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
 using Backend.Features.Services.Verification;
 using Backend.Features.Services.Vision;
@@ -421,6 +423,329 @@ public class RoboflowWorkflowAndClaudeTrainingTests
         Assert.Empty(result.Predictions);
         Assert.DoesNotContain(";", result.RequestedClasses);
         Assert.DoesNotContain("[", result.RequestedClasses);
+    }
+
+    [Fact]
+    public async Task DetectFaceAsync_DefaultsToPersonFaces5Model_WithStrictBearerHeaderAndUrlEncodedFormRetryOn422()
+    {
+        int callCount = 0;
+        var handler = new RecordingHttpHandler(_ =>
+        {
+            callCount++;
+            if (callCount == 1)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+                {
+                    Content = new StringContent("{\"error\":\"Use JSON\"}", Encoding.UTF8, "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"predictions\":[{\"x\":310,\"y\":210,\"width\":165,\"height\":205,\"class\":\"face\",\"confidence\":0.945}]}",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        });
+
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Roboflow:ApiKey"] = "rf_test_face_model_key",
+                ["Roboflow:ApiUrl"] = "https://serverless.roboflow.com"
+            })
+            .Build();
+
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var strategy = new RoboflowServerlessWorkflowStrategy(
+            new HttpClient(handler),
+            config,
+            memoryCache,
+            distributedCache: null,
+            NullLogger<RoboflowServerlessWorkflowStrategy>.Instance);
+
+        Assert.Equal("person-faces/5", RoboflowPretrainedDatasets.FaceModelEndpointPath);
+        Assert.True(strategy.IsConfigured);
+        Assert.True(strategy.IsFaceWorkflowConfigured);
+
+        byte[] img = CreateDistinctImageBytes("person-faces-5-test");
+        string expectedEscapedB64 = Uri.EscapeDataString(Convert.ToBase64String(img));
+        RoboflowWorkflowDetectionResult result = await strategy.DetectFaceAsync(new RoboflowWorkflowImageInput(img));
+
+        Assert.True(result.Success);
+        Assert.Equal("face", result.TopClass);
+        Assert.Equal("SERVERLESS_PRETRAINED_MODEL_HEADER", result.TransportMode);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, call =>
+        {
+            Assert.Equal("https://serverless.roboflow.com/person-faces/5", call.Url);
+            Assert.DoesNotContain("api_key=", call.Url, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("Bearer rf_test_face_model_key", call.AuthorizationHeader);
+        });
+        Assert.Equal(expectedEscapedB64, handler.Requests[0].Body);
+        Assert.Contains("\"type\":\"base64\"", handler.Requests[1].Body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task DetectPhilippineIdAsync_ModelFallback_NeverUsesQueryApiKeyOn401()
+    {
+        var handler = new RecordingHttpHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent("{\"error\":\"Unauthorized\"}", Encoding.UTF8, "application/json")
+            }));
+
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Roboflow:ApiKey"] = "rf_test_id_header_only_key",
+                ["Roboflow:ApiUrl"] = "https://serverless.roboflow.com"
+            })
+            .Build();
+
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var strategy = new RoboflowServerlessWorkflowStrategy(
+            new HttpClient(handler),
+            config,
+            memoryCache,
+            distributedCache: null,
+            NullLogger<RoboflowServerlessWorkflowStrategy>.Instance);
+
+        RoboflowWorkflowDetectionResult result = await strategy.DetectPhilippineIdAsync(
+            new RoboflowWorkflowImageInput(CreateDistinctImageBytes("ph-id-401-header-only")));
+
+        Assert.False(result.Success);
+        Assert.Single(handler.Requests);
+        Assert.Equal("https://serverless.roboflow.com/philippine-ids/1", handler.Requests[0].Url);
+        Assert.DoesNotContain("api_key=", handler.Requests[0].Url, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Bearer rf_test_id_header_only_key", handler.Requests[0].AuthorizationHeader);
+    }
+
+    [Fact]
+    public void ResolvePythonExecutablePath_WalksParentDirectoriesToFindRepoVenv()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string expectedWinVenv = Path.Combine(repoRoot, ".venv", "Scripts", "python.exe");
+        string expectedUnixVenv = Path.Combine(repoRoot, ".venv", "bin", "python");
+
+        var emptyConfig = new ConfigurationBuilder().Build();
+        var workflowStrategy = new RoboflowServerlessWorkflowStrategy(null, emptyConfig);
+        var incidentStrategy = new RoboflowServerlessAccidentDetectionStrategy(null, emptyConfig);
+
+        string workflowPython = workflowStrategy.ResolvePythonExecutablePath();
+        string incidentPython = incidentStrategy.ResolvePythonExecutablePath();
+
+        if (File.Exists(expectedWinVenv))
+        {
+            Assert.Equal(expectedWinVenv, workflowPython);
+            Assert.Equal(expectedWinVenv, incidentPython);
+        }
+        else if (File.Exists(expectedUnixVenv))
+        {
+            Assert.Equal(expectedUnixVenv, workflowPython);
+            Assert.Equal(expectedUnixVenv, incidentPython);
+        }
+        else
+        {
+            Assert.False(string.IsNullOrWhiteSpace(workflowPython));
+            Assert.False(string.IsNullOrWhiteSpace(incidentPython));
+        }
+    }
+
+    [Fact]
+    public void RoboflowServerlessWorkflowStrategy_ResolveApiKey_ChecksEnvVarsAndPrioritizesInMemoryConfig()
+    {
+        string? origUpper = Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY");
+        string? origDouble = Environment.GetEnvironmentVariable("Roboflow__ApiKey");
+        try
+        {
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", null);
+            Environment.SetEnvironmentVariable("Roboflow__ApiKey", "rf_env_double_underscore_key");
+            var emptyConfig = new ConfigurationBuilder().Build();
+            var fromDoubleUnderscore = new RoboflowServerlessWorkflowStrategy(null, emptyConfig);
+            Assert.True(fromDoubleUnderscore.IsConfigured);
+
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", "rf_env_upper_key");
+            var inMemoryOverrideConfig = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Roboflow:ApiKey"] = "rf_memory_priority_key"
+                })
+                .Build();
+            var fromMemory = new RoboflowServerlessWorkflowStrategy(null, inMemoryOverrideConfig);
+            Assert.True(fromMemory.IsConfigured);
+
+            var placeholderConfig = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Roboflow:ApiKey"] = "REPLACE_WITH_YOUR_ROBOFLOW_API_KEY"
+                })
+                .Build();
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", null);
+            Environment.SetEnvironmentVariable("Roboflow__ApiKey", null);
+            var unconfigured = new RoboflowServerlessWorkflowStrategy(null, placeholderConfig);
+            Assert.False(unconfigured.IsConfigured);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", origUpper);
+            Environment.SetEnvironmentVariable("Roboflow__ApiKey", origDouble);
+        }
+    }
+
+    [Fact]
+    public async Task DualStageIncidentSceneAiStrategy_DaytimeCarCrashFallback_NeverReturnsNonIncident()
+    {
+        var emptyConfig = new ConfigurationBuilder().Build();
+        var originalKey = Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY");
+        Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", null);
+        try
+        {
+            var dualStrategy = new DualStageIncidentSceneAiStrategy(
+                new RoboflowServerlessAccidentDetectionStrategy(configuration: emptyConfig),
+                new ClaudeHaikuIncidentVisionStrategy(new InlineOfflineClaudeClient(), emptyConfig),
+                new ClaudeIncidentAutoApprovalStrategy());
+
+            string daytimeCrashPng = BuildDaytimeScenePngDataUrl(64, 64);
+
+            IncidentImageAiAnalysisResponseDto categoryHintResult = await dualStrategy.AnalyzeAsync(
+                new AnalyzeIncidentImageRequest(
+                    ImageDataUrl: daytimeCrashPng,
+                    TitleHint: null,
+                    NoteHint: null,
+                    CategoryHint: "VehicularAccident"));
+
+            Assert.True(categoryHintResult.IsGenuineIncident);
+            Assert.Equal("VehicularAccident", categoryHintResult.DetectedCategory);
+            Assert.Equal("Medium", categoryHintResult.RecommendedSeverity);
+            Assert.Equal("car-crash", categoryHintResult.PointerIconType);
+            Assert.False(categoryHintResult.AutoApproveEligible);
+            Assert.Equal("PENDING_MANUAL_REVIEW", categoryHintResult.AiVerificationStatus);
+            Assert.Equal(
+                "Local vision fallback active; awaiting live AI confirmation or duty officer verification before dispatch.",
+                categoryHintResult.UncertaintyNotes);
+
+            IncidentImageAiAnalysisResponseDto keywordHintResult = await dualStrategy.AnalyzeAsync(
+                new AnalyzeIncidentImageRequest(
+                    ImageDataUrl: daytimeCrashPng,
+                    TitleHint: "Daytime car crash at intersection",
+                    NoteHint: null,
+                    CategoryHint: null));
+
+            Assert.True(keywordHintResult.IsGenuineIncident);
+            Assert.Equal("VehicularAccident", keywordHintResult.DetectedCategory);
+            Assert.Equal("Medium", keywordHintResult.RecommendedSeverity);
+            Assert.False(keywordHintResult.AutoApproveEligible);
+
+            IncidentImageAiAnalysisResponseDto explicitNonIncidentResult = await dualStrategy.AnalyzeAsync(
+                new AnalyzeIncidentImageRequest(
+                    ImageDataUrl: daytimeCrashPng,
+                    TitleHint: "Selfie at desk",
+                    NoteHint: null,
+                    CategoryHint: "VehicularAccident"));
+
+            Assert.False(explicitNonIncidentResult.IsGenuineIncident);
+            Assert.Equal("NonIncident", explicitNonIncidentResult.DetectedCategory);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ROBOFLOW_API_KEY", originalKey);
+        }
+    }
+
+    private static string BuildDaytimeScenePngDataUrl(int width, int height)
+    {
+        byte[] rawRows = new byte[height * (1 + width * 3)];
+        for (int y = 0; y < height; y++)
+        {
+            int rowStart = y * (1 + width * 3);
+            rawRows[rowStart] = 0;
+            for (int x = 0; x < width; x++)
+            {
+                byte luma = y < height / 2
+                    ? (byte)(185 + ((x * 5 + y * 3) % 45))
+                    : (byte)(85 + ((x * 9 + y * 7) % 55));
+                int idx = rowStart + 1 + x * 3;
+                rawRows[idx] = luma;
+                rawRows[idx + 1] = luma;
+                rawRows[idx + 2] = (byte)Math.Min(255, luma + 10);
+            }
+        }
+
+        byte[] idatPayload;
+        using (var compressed = new MemoryStream())
+        {
+            using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                zlib.Write(rawRows, 0, rawRows.Length);
+            }
+            idatPayload = compressed.ToArray();
+        }
+
+        using var png = new MemoryStream();
+        png.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        WritePngChunk(png, "IHDR", [
+            (byte)(width >> 24), (byte)(width >> 16), (byte)(width >> 8), (byte)width,
+            (byte)(height >> 24), (byte)(height >> 16), (byte)(height >> 8), (byte)height,
+            8, 2, 0, 0, 0
+        ]);
+        WritePngChunk(png, "IDAT", idatPayload);
+        WritePngChunk(png, "IEND", []);
+        return "data:image/png;base64," + Convert.ToBase64String(png.ToArray());
+    }
+
+    private static void WritePngChunk(Stream dest, string type, byte[] data)
+    {
+        Span<byte> lenBytes = stackalloc byte[4];
+        lenBytes[0] = (byte)(data.Length >> 24);
+        lenBytes[1] = (byte)(data.Length >> 16);
+        lenBytes[2] = (byte)(data.Length >> 8);
+        lenBytes[3] = (byte)data.Length;
+        dest.Write(lenBytes);
+        byte[] typeBytes = Encoding.ASCII.GetBytes(type);
+        dest.Write(typeBytes);
+        dest.Write(data);
+        uint crc = ComputeCrc32(typeBytes, data);
+        dest.Write([(byte)(crc >> 24), (byte)(crc >> 16), (byte)(crc >> 8), (byte)crc]);
+    }
+
+    private static uint ComputeCrc32(byte[] typeBytes, byte[] data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte b in typeBytes) crc = UpdateCrc(crc, b);
+        foreach (byte b in data) crc = UpdateCrc(crc, b);
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    private static uint UpdateCrc(uint crc, byte b)
+    {
+        crc ^= b;
+        for (int i = 0; i < 8; i++)
+        {
+            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+        }
+        return crc;
+    }
+
+    private sealed class InlineOfflineClaudeClient : IClaudeMessagesClient
+    {
+        public bool IsConfigured => false;
+        public string PrimaryModel => "claude-haiku-4-5-20251001";
+        public string FallbackModel => "claude-haiku-4-5-20251001";
+
+        public Task<ClaudeMessageAttemptResult> SendMessagesAsync(
+            IReadOnlyDictionary<string, object> payloadWithoutModel,
+            CancellationToken ct = default,
+            string? modelOverride = null) =>
+            Task.FromResult(new ClaudeMessageAttemptResult(
+                Success: false,
+                RawText: null,
+                ModelUsed: PrimaryModel,
+                ErrorCode: "OFFLINE",
+                ErrorMessage: "Claude offline",
+                HttpStatusCode: 0,
+                UsedFallbackModel: false));
     }
 
     private sealed record CapturedHttpCall(string Url, string AuthorizationHeader, string Body);

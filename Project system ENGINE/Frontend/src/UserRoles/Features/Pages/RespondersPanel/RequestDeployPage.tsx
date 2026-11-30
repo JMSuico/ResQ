@@ -38,6 +38,7 @@ import {
   useTableCardView,
   Dropdown
 } from '@/Shared';
+import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
 import {
   useDebounce,
   usePagination,
@@ -111,28 +112,11 @@ const classifyDispatchAgency = (record: DispatchRequestWithUnits): AgencyScope =
 
   const combined = `${record.incidentCode} ${record.responderId} ${record.responderName} ${record.category} ${record.incidentTitle}`.toUpperCase();
   if (
-    combined.includes('FIRE') ||
-    combined.includes('BFP') ||
-    combined.includes('STRUCTURAL') ||
-    combined.includes('ARSON') ||
-    combined.includes('HYDRANT') ||
-    combined.includes('HAZMAT')
+    combined.includes('SECURITY / PATROL') ||
+    combined.includes('MUNICIPAL SECURITY') ||
+    /\bGUARD\b/.test(combined) ||
+    /\bPERIMETER\b/.test(combined)
   ) {
-    return 'FIRE';
-  }
-  if (
-    combined.includes('PNP') ||
-    combined.includes('POLICE') ||
-    combined.includes('CRIME') ||
-    combined.includes('ROBBERY') ||
-    combined.includes('CHECKPOINT') ||
-    combined.includes('BLOTTER') ||
-    combined.includes('DISTURBANCE') ||
-    combined.includes('MISSING PERSON')
-  ) {
-    return 'PNP';
-  }
-  if (combined.includes('SECURITY') || combined.includes('GUARD') || combined.includes('PERIMETER')) {
     return 'Security';
   }
   if (
@@ -144,6 +128,32 @@ const classifyDispatchAgency = (record: DispatchRequestWithUnits): AgencyScope =
   ) {
     return 'LDRRMO';
   }
+  if (
+    combined.includes('HYDRANT') ||
+    combined.includes('HAZMAT')
+  ) {
+    return 'FIRE';
+  }
+  if (
+    combined.includes('BLOTTER') ||
+    combined.includes('DISTURBANCE') ||
+    combined.includes('MISSING PERSON')
+  ) {
+    return 'PNP';
+  }
+
+  const iconKey = resolveAccuratePointerIconKey({
+    category: record.category,
+    title: `${record.incidentCode} ${record.incidentTitle}`,
+    description: record.notes
+  });
+  if (iconKey === 'fire') return 'FIRE';
+  if (iconKey === 'crime') return 'PNP';
+
+  if (combined.includes('SECURITY')) {
+    return 'Security';
+  }
+
   if (targetMatch) return targetMatch;
   if (originMatch) return originMatch;
   return 'RHU';

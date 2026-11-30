@@ -139,13 +139,24 @@ public class ReportService(
                 ? aiAnalysis!.UncertaintyNotes
                 : (request.ClaudeUncertaintyNotes ?? aiAnalysis?.UncertaintyNotes),
             600);
-        string pointerIconType = SanitizeOptionalField(
-            preferServerAnalysis
-                ? aiAnalysis!.PointerIconType
-                : (request.PointerIconType
-                   ?? aiAnalysis?.PointerIconType
-                   ?? ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon(claudeIncidentCategory ?? safeCategory.ToString())),
-            40) ?? ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon(safeCategory.ToString());
+        bool isOnlineClaudeAnalysis = aiAnalysis is not null && aiAnalysis.ClaudeRanOnline;
+        string? rawPointerIcon = preferServerAnalysis
+            ? aiAnalysis!.PointerIconType
+            : (request.PointerIconType ?? aiAnalysis?.PointerIconType);
+        string resolvedPointerIcon = isOnlineClaudeAnalysis
+            ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(
+                rawPointerIcon,
+                claudeIncidentCategory ?? safeCategory.ToString())
+            : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                claudeIncidentCategory ?? safeCategory.ToString(),
+                sanitizedTitle,
+                sanitizedNote,
+                rawPointerIcon);
+        string pointerIconType = SanitizeOptionalField(resolvedPointerIcon, 40)
+            ?? ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                safeCategory.ToString(),
+                sanitizedTitle,
+                sanitizedNote);
 
         IncidentAutoApprovalDecision? autoDecision = incidentAutoApprovalStrategy is not null && !string.IsNullOrWhiteSpace(imagePath)
             ? incidentAutoApprovalStrategy.Evaluate(new IncidentAutoApprovalContext(
@@ -360,8 +371,18 @@ public class ReportService(
         report.ClaudeSituationSummary = SanitizeOptionalField(analysis.SituationDescription, 1000);
         report.ClaudeVisibleHazards = SanitizeOptionalField(analysis.VisibleHazards, 600);
         report.ClaudeUncertaintyNotes = SanitizeOptionalField(analysis.UncertaintyNotes, 600);
-        report.PointerIconType = SanitizeOptionalField(analysis.PointerIconType, 40)
-                                 ?? ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon(analysis.DetectedCategory);
+        report.PointerIconType = SanitizeOptionalField(
+            analysis.ClaudeRanOnline
+                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(analysis.PointerIconType, analysis.DetectedCategory)
+                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                    analysis.DetectedCategory,
+                    report.Title,
+                    report.Note,
+                    analysis.PointerIconType),
+            40) ?? ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                analysis.DetectedCategory,
+                report.Title,
+                report.Note);
 
         if (decision.AutoApproved)
         {
@@ -696,11 +717,8 @@ public class ReportService(
         if (report is null)
             return (false, true, false, "Report not found.", null);
 
-        if (!request.UseAi && actorRole != UserRole.LDRRMO_Admin)
-            return (false, false, true, "Only LDRRMO Administrators may manually approve incident closure.", null);
-
-        if (request.UseAi && actorRole != UserRole.LDRRMO_Admin && actorRole != UserRole.Responder)
-            return (false, false, true, "Only Responders and LDRRMO Administrators may trigger AI closure verification.", null);
+        if (actorRole != UserRole.LDRRMO_Admin)
+            return (false, false, true, "Only LDRRMO Administrators may approve incident closure.", null);
 
         ReportEvidenceRecord? latestEvidence = await db.ReportEvidences
             .Where(e => e.ReportId == reportId)
@@ -1263,8 +1281,11 @@ public class ReportService(
             r.ClaudeSituationSummary,
             r.ClaudeVisibleHazards,
             r.ClaudeUncertaintyNotes,
-            r.PointerIconType ?? ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon(
-                (Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident).ToString()),
+            ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                r.ClaudeIncidentCategory ?? (Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident).ToString(),
+                r.Title,
+                r.Note,
+                r.PointerIconType),
             aiAutoApproved,
             aiVerificationStatus,
             feedbackRating,

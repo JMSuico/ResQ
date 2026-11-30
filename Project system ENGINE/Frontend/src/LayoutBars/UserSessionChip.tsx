@@ -5,6 +5,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { User, ChevronDown } from 'lucide-react';
 import { ProfileFloatingModalCard } from '@/Shared/ProfileFloatingModalCard';
+import { useAuthenticatedImageUrl } from '@/Hooks/useAuthenticatedImageUrl';
+import { getOwnProfile } from '@/Endpoints/usersApi';
+import { getAuthToken } from '@/Endpoints/apiClient';
 
 export interface UserSessionChipProps {
   user?: {
@@ -14,6 +17,7 @@ export interface UserSessionChipProps {
     role?: string;
     unit?: string;
     id?: string;
+    userId?: string;
     employeeOrResidentId?: string;
     employeeId?: string;
     email?: string;
@@ -21,6 +25,8 @@ export interface UserSessionChipProps {
     faceVerified?: boolean;
     departmentOrBarangay?: string;
     rankOrTitle?: string;
+    avatarUrl?: string | null;
+    avatarDataUrl?: string | null;
     [key: string]: unknown;
   } | null;
 }
@@ -41,6 +47,20 @@ export const UserSessionChip: React.FC<UserSessionChipProps> = ({ user }) => {
 
   const getStoredAvatar = useCallback((): string | null => {
     try {
+      const rawSession =
+        sessionStorage.getItem('resqtrack_session') ||
+        sessionStorage.getItem('resqtrack_user') ||
+        localStorage.getItem('resqtrack_session') ||
+        localStorage.getItem('resqtrack_user');
+      if (rawSession) {
+        const parsed = JSON.parse(rawSession) as {
+          avatarUrl?: string | null;
+          avatarDataUrl?: string | null;
+        };
+        if (parsed.avatarUrl) return parsed.avatarUrl;
+        if (parsed.avatarDataUrl) return parsed.avatarDataUrl;
+      }
+
       for (const key of AVATAR_LOCAL_STORAGE_KEYS) {
         const val = localStorage.getItem(key);
         if (val) return val;
@@ -51,21 +71,87 @@ export const UserSessionChip: React.FC<UserSessionChipProps> = ({ user }) => {
     }
   }, []);
 
-  const [avatar, setAvatar] = useState<string | null>(getStoredAvatar);
+  const [avatarSourceUrl, setAvatarSourceUrl] = useState<string | null>(
+    () => user?.avatarUrl || user?.avatarDataUrl || getStoredAvatar()
+  );
+  const [avatarVersion, setAvatarVersion] = useState<number>(0);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState<boolean>(false);
+
+  const resolvedAvatarUrl = useAuthenticatedImageUrl(avatarSourceUrl, avatarVersion);
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [resolvedAvatarUrl]);
+
+  useEffect(() => {
+    if (user?.avatarUrl) {
+      setAvatarSourceUrl(user.avatarUrl);
+      return;
+    }
+    if (user?.avatarDataUrl) {
+      setAvatarSourceUrl(user.avatarDataUrl);
+      return;
+    }
+
+    const hasSession = Boolean(user?.userId || user?.id || user?.email || getAuthToken());
+    if (!hasSession) {
+      return;
+    }
+
+    let cancelled = false;
+    void getOwnProfile()
+      .then((profile) => {
+        if (cancelled) return;
+        const nextAvatar = profile.avatarUrl || profile.avatarDataUrl || null;
+        if (nextAvatar) {
+          setAvatarSourceUrl(nextAvatar);
+        }
+      })
+      .catch(() => {
+        // Fallback silently to default icon if profile endpoint is unavailable
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.avatarUrl, user?.avatarDataUrl, user?.userId, user?.id, user?.email]);
 
   useEffect(() => {
     const handleAvatarUpdated = (event: Event) => {
-      const customEvent = event as CustomEvent<{ avatar?: string | null }>;
-      if (customEvent?.detail?.avatar !== undefined) {
-        setAvatar(customEvent.detail.avatar);
+      const customEvent = event as CustomEvent<{
+        avatar?: string | null;
+        version?: number;
+      } | undefined>;
+      setAvatarLoadFailed(false);
+      if (customEvent?.detail && 'avatar' in customEvent.detail) {
+        setAvatarSourceUrl(customEvent.detail.avatar ?? null);
+        if (customEvent.detail.version !== undefined) {
+          setAvatarVersion(customEvent.detail.version);
+        }
       } else {
-        setAvatar(getStoredAvatar());
+        setAvatarSourceUrl(getStoredAvatar());
+        setAvatarVersion(Date.now());
+      }
+    };
+
+    const handleProfileUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent<{
+        avatarUrl?: string | null;
+        avatarDataUrl?: string | null;
+      } | undefined>;
+      const detail = customEvent?.detail;
+      if (detail && ('avatarUrl' in detail || 'avatarDataUrl' in detail)) {
+        setAvatarLoadFailed(false);
+        setAvatarSourceUrl(detail.avatarUrl || detail.avatarDataUrl || null);
+        setAvatarVersion(Date.now());
       }
     };
 
     window.addEventListener('resqtrack:avatar-updated', handleAvatarUpdated);
+    window.addEventListener('resqtrack:profile_updated', handleProfileUpdated);
     return () => {
       window.removeEventListener('resqtrack:avatar-updated', handleAvatarUpdated);
+      window.removeEventListener('resqtrack:profile_updated', handleProfileUpdated);
     };
   }, [getStoredAvatar]);
 
@@ -98,8 +184,13 @@ export const UserSessionChip: React.FC<UserSessionChipProps> = ({ user }) => {
           className="userchip__avatar w-8 h-8 rounded-full overflow-hidden flex items-center justify-center bg-[#F7F1EA] text-[#670626] border border-[#FFD9DD]/60 flex-shrink-0"
           aria-hidden="true"
         >
-          {avatar ? (
-            <img src={avatar} alt={name} className="w-full h-full object-cover rounded-full" />
+          {resolvedAvatarUrl && !avatarLoadFailed ? (
+            <img
+              src={resolvedAvatarUrl}
+              alt={name}
+              onError={() => setAvatarLoadFailed(true)}
+              className="w-full h-full object-cover rounded-full"
+            />
           ) : (
             <User className="w-4 h-4 text-[#670626] transition-colors" aria-hidden="true" />
           )}
@@ -127,7 +218,7 @@ export const UserSessionChip: React.FC<UserSessionChipProps> = ({ user }) => {
           isOpen={isProfileModalOpen}
           onClose={closeProfileModal}
           user={user || undefined}
-          avatarUrl={avatar}
+          avatarUrl={avatarLoadFailed ? null : resolvedAvatarUrl}
         />
       )}
     </div>

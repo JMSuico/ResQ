@@ -43,7 +43,7 @@ public class DispatchRequestsController(IDispatchRequestService dispatchService)
         string requestedStatus = request.Status?.Trim().ToUpperInvariant() ?? string.Empty;
         if (HttpContext?.Items["UserRole"] is UserRole role &&
             role == UserRole.Responder &&
-            requestedStatus is "APPROVED" or "DEPLOY" or "TO BE DEPLOYED")
+            requestedStatus is "APPROVED" or "DEPLOY" or "TO BE DEPLOYED" or "ACCEPTED" or "DISPATCHED" or "CLOSED")
         {
             string trimmedKey = (idOrCode ?? string.Empty).Trim();
             DispatchRequestResponse? target = (await dispatchService.GetAllAsync(ct))

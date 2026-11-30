@@ -25,6 +25,7 @@ import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import { formatRelativeTime } from '@/Libs/Assets/formatters';
+import { getReportStatusProgression } from '@/Utils/reportStatusProgression';
 import { CivilianButton } from './Shared/CivilianButton';
 
 const REFRESH_INTERVAL_MS = 8000;
@@ -33,46 +34,6 @@ type MapLayerFilter = 'ALL' | 'MY_REPORTS' | 'SHELTERS';
 
 type ExtendedReportItem = ReportItem & {
   aiAutoApproved?: boolean;
-};
-
-const resolveMapReportStatus = (report: ExtendedReportItem): { label: string; badgeClass: string } => {
-  const raw = (report.status || 'Reported').trim().toUpperCase();
-  if (raw === 'REJECTED') {
-    return {
-      label: 'Rejected',
-      badgeClass: 'bg-[#670626] text-[#F7F1EA] border-[#670626]'
-    };
-  }
-  if (raw === 'RESOLVED' || raw === 'CLOSED' || Boolean(report.resolvedAt) || Boolean(report.closedAt)) {
-    return {
-      label: 'Mark as Done',
-      badgeClass: 'bg-[#E9D9D0] text-[#670626] border-[#670626]/35'
-    };
-  }
-  if (raw === 'INPROGRESS' || raw === 'IN_PROGRESS' || raw === 'WORKINGPROGRESS') {
-    return {
-      label: 'Working Progress',
-      badgeClass: 'bg-[#A83B4D] text-[#F7F1EA] border-[#A83B4D]'
-    };
-  }
-  if (raw === 'ALLOCATED' || raw === 'ENROUTE' || raw === 'ONSCENE' || raw === 'DISPATCHED' || report.allocatedUnitCode) {
-    return {
-      label: 'Dispatched',
-      badgeClass: 'bg-[#A83B4D] text-[#F7F1EA] border-[#A83B4D]'
-    };
-  }
-  if (raw === 'VERIFIED' || report.verifiedAt || report.aiAutoApproved) {
-    const isAiApproved =
-      Boolean(report.aiAutoApproved) || report.aiVerificationStatus === 'AI_AUTO_APPROVED';
-    return {
-      label: isAiApproved ? 'AI Auto-Approved' : 'Manual Approved',
-      badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300'
-    };
-  }
-  return {
-    label: 'Awaiting Triage',
-    badgeClass: 'bg-[#E9D9D0] text-[#670626] border-[#A83B4D]/45'
-  };
 };
 
 export const CivilianLiveMapPage: React.FC = () => {
@@ -185,6 +146,7 @@ export const CivilianLiveMapPage: React.FC = () => {
           status: r.status || 'Reported',
           type: 'incident' as const,
           category: r.category,
+          pointerIconType: r.pointerIconType ?? undefined,
           severity: r.severity,
           agency: r.recommendedAgencyUnit || undefined,
           locationLabel: resolvedStreet,
@@ -209,18 +171,7 @@ export const CivilianLiveMapPage: React.FC = () => {
       allReports
         .filter((r) => {
           if (myReports.some((m) => m.id === r.id)) return false;
-          const statusUpper = (r.status || '').toUpperCase();
-          return (
-            statusUpper === 'VERIFIED' ||
-            statusUpper === 'ALLOCATED' ||
-            statusUpper === 'DISPATCHED' ||
-            statusUpper === 'ENROUTE' ||
-            statusUpper === 'ONSCENE' ||
-            statusUpper === 'INPROGRESS' ||
-            statusUpper === 'RESOLVED' ||
-            statusUpper === 'CLOSED' ||
-            Boolean(r.verifiedAt)
-          );
+          return getReportStatusProgression(r).currentStage >= 1;
         })
         .forEach((r) => {
           const lat = Number(r.currentLatitude ?? r.latitude);
@@ -234,6 +185,7 @@ export const CivilianLiveMapPage: React.FC = () => {
             status: r.status || 'Verified',
             type: 'incident' as const,
             category: r.category,
+            pointerIconType: r.pointerIconType ?? undefined,
             severity: r.severity,
             agency: r.recommendedAgencyUnit || undefined,
             locationLabel: resolvedStreet,
@@ -410,7 +362,7 @@ export const CivilianLiveMapPage: React.FC = () => {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
             {myReports.map((r) => {
-              const statusInfo = resolveMapReportStatus(r);
+              const statusInfo = getReportStatusProgression(r);
               const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
               return (
                 <button
@@ -424,9 +376,10 @@ export const CivilianLiveMapPage: React.FC = () => {
                       #{r.referenceCode}
                     </span>
                     <span
-                      className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold border ${statusInfo.badgeClass}`}
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold border inline-flex items-center gap-1.5 ${statusInfo.badgeClass}`}
                     >
-                      {statusInfo.label}
+                      <span className={`w-1.5 h-1.5 rounded-full ${statusInfo.dotClass}`} />
+                      <span>{statusInfo.pillLabel}</span>
                     </span>
                   </div>
 

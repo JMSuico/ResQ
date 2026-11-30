@@ -80,6 +80,7 @@ public static class RoboflowPretrainedDatasets
     public const int WorkflowCacheTtlSeconds = WorkflowCacheMinutes * 60;
 
     public const string FaceDatasetSlug = "roboflow-pretrained/face";
+    public const string FaceModelEndpointPath = "person-faces/5";
     public const string DefaultFaceClasses = "face";
 
     public const string PhilippineIdsDatasetSlug = "yolov8-ctdd4/philippine-ids";
@@ -148,8 +149,8 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
 
     public bool IsFaceWorkflowConfigured =>
         IsConfigured &&
-        !string.IsNullOrWhiteSpace(ResolveWorkspaceName()) &&
-        !string.IsNullOrWhiteSpace(ResolveFaceWorkflowId());
+        ((!string.IsNullOrWhiteSpace(ResolveWorkspaceName()) && !string.IsNullOrWhiteSpace(ResolveFaceWorkflowId())) ||
+         !string.IsNullOrWhiteSpace(ResolveFaceModelId()));
 
     public bool IsPhilippineIdWorkflowConfigured =>
         IsConfigured &&
@@ -173,7 +174,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             datasetSlug: RoboflowPretrainedDatasets.FaceDatasetSlug,
             classes: classes,
             workflowId: ResolveFaceWorkflowId(),
-            modelEndpointPath: ResolveConfigValue("Roboflow:FaceModelId", "ROBOFLOW_FACE_MODEL_ID", string.Empty),
+            modelEndpointPath: ResolveFaceModelId(),
             input: input,
             ct: ct);
     }
@@ -503,40 +504,30 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         CancellationToken ct)
     {
         string cleanedPath = modelEndpointPath.Trim().TrimStart('/');
+        string endpointUrl = $"{apiBaseUrl}/{cleanedPath}";
         string base64Image = Convert.ToBase64String(input.ImageBytes);
-        string[] candidateUrls =
-        [
-            $"{apiBaseUrl}/{cleanedPath}",
-            $"{apiBaseUrl}/{cleanedPath}?api_key={Uri.EscapeDataString(apiKey)}",
-            $"https://detect.roboflow.com/{cleanedPath}?api_key={Uri.EscapeDataString(apiKey)}"
-        ];
 
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
 
-            foreach (string endpointUrl in candidateUrls.Distinct(StringComparer.OrdinalIgnoreCase))
+            string? responseJson = await TrySendDatasetModelRequestAsync(endpointUrl, apiKey, base64Image, timeoutCts.Token);
+            if (!string.IsNullOrWhiteSpace(responseJson))
             {
-                string? responseJson = await TrySendDatasetModelRequestAsync(endpointUrl, apiKey, base64Image, timeoutCts.Token);
-                if (!string.IsNullOrWhiteSpace(responseJson))
-                {
-                    List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes);
-                    return BuildOnlineResult(
-                        taskType,
-                        datasetSlug,
-                        classes,
-                        ttlSeconds,
-                        transportMode: endpointUrl.Contains("api_key=", StringComparison.OrdinalIgnoreCase)
-                            ? "SERVERLESS_PRETRAINED_MODEL_HEADER_AND_KEY"
-                            : "SERVERLESS_PRETRAINED_MODEL_HEADER",
-                        predictions,
-                        responseJson);
-                }
+                List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes);
+                return BuildOnlineResult(
+                    taskType,
+                    datasetSlug,
+                    classes,
+                    ttlSeconds,
+                    transportMode: "SERVERLESS_PRETRAINED_MODEL_HEADER",
+                    predictions,
+                    responseJson);
             }
 
             _logger.LogWarning(
-                "Roboflow pretrained dataset model {ModelPath} returned no successful response across serverless/detect endpoints.",
+                "Roboflow pretrained dataset model {ModelPath} returned no successful response via Bearer header serverless endpoint.",
                 cleanedPath);
             return null;
         }
@@ -561,7 +552,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             HttpMethod.Post,
             endpointUrl,
             apiKey,
-            new StringContent(base64Image, Encoding.UTF8, "application/x-www-form-urlencoded"));
+            new StringContent(Uri.EscapeDataString(base64Image), Encoding.UTF8, "application/x-www-form-urlencoded"));
 
         using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
         string responseJson = await response.Content.ReadAsStringAsync(ct);
@@ -570,7 +561,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             return responseJson;
         }
 
-        if ((int)response.StatusCode is 400 or 415)
+        if ((int)response.StatusCode is 400 or 415 or 422)
         {
             using var jsonReq = CreateHeaderAuthRequest(
                 HttpMethod.Post,
@@ -586,8 +577,18 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             {
                 return await jsonResp.Content.ReadAsStringAsync(ct);
             }
+
+            _logger.LogWarning(
+                "Roboflow dataset endpoint {EndpointUrl} JSON retry returned HTTP {StatusCode}.",
+                endpointUrl,
+                (int)jsonResp.StatusCode);
+            return null;
         }
 
+        _logger.LogWarning(
+            "Roboflow dataset endpoint {EndpointUrl} returned HTTP {StatusCode}.",
+            endpointUrl,
+            (int)response.StatusCode);
         return null;
     }
 
@@ -666,9 +667,17 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             Task<string> stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
             await proc.WaitForExitAsync(timeoutCts.Token);
             string stdout = await stdoutTask;
-            _ = await stderrTask;
+            string stderr = await stderrTask;
             if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
             {
+                string safeStdout = TruncateAndRedact(stdout, apiKey, 300);
+                string safeStderr = TruncateAndRedact(stderr, apiKey, 300);
+                _logger.LogWarning(
+                    "Python inference-sdk runner failed for {TaskType} (ExitCode={ExitCode}). StdOut={StdOut}; StdErr={StdErr}",
+                    taskType,
+                    proc.ExitCode,
+                    safeStdout,
+                    safeStderr);
                 return null;
             }
 
@@ -700,7 +709,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         }
     }
 
-    private string ResolvePythonExecutablePath()
+    internal string ResolvePythonExecutablePath()
     {
         string configured = ResolveConfigValue("Roboflow:PythonExecutablePath", "ROBOFLOW_PYTHON_EXE", string.Empty);
         if (!string.IsNullOrWhiteSpace(configured))
@@ -713,7 +722,51 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             return "/opt/roboflow-venv/bin/python";
         }
 
+        foreach (string startDir in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            if (string.IsNullOrWhiteSpace(startDir))
+            {
+                continue;
+            }
+
+            DirectoryInfo? dir = new(startDir);
+            while (dir is not null)
+            {
+                string winVenv = Path.Combine(dir.FullName, ".venv", "Scripts", "python.exe");
+                if (File.Exists(winVenv))
+                {
+                    return winVenv;
+                }
+
+                string unixVenv = Path.Combine(dir.FullName, ".venv", "bin", "python");
+                if (File.Exists(unixVenv))
+                {
+                    return unixVenv;
+                }
+
+                dir = dir.Parent;
+            }
+        }
+
         return OperatingSystem.IsWindows() ? "python" : "python3";
+    }
+
+    private static string TruncateAndRedact(string value, string apiKey, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        string redacted = value.Replace(apiKey, "[REDACTED]", StringComparison.Ordinal);
+        string escapedKey = Uri.EscapeDataString(apiKey);
+        if (!string.IsNullOrEmpty(escapedKey))
+        {
+            redacted = redacted.Replace(escapedKey, "[REDACTED]", StringComparison.Ordinal);
+        }
+
+        redacted = redacted.Trim();
+        return redacted.Length <= maxLength ? redacted : redacted[..maxLength];
     }
 
     private static RoboflowWorkflowDetectionResult BuildOnlineResult(
@@ -948,7 +1001,6 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
     {
         var request = new HttpRequestMessage(method, endpointUrl);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        request.Headers.TryAddWithoutValidation("x-api-key", apiKey);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Content = content;
         return request;
@@ -982,29 +1034,55 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
 
     private string? ResolveApiKey()
     {
+        if (_configuration is IConfigurationRoot configRoot)
+        {
+            foreach (IConfigurationProvider provider in configRoot.Providers.Reverse())
+            {
+                if (provider.GetType().Name.Contains("Memory", StringComparison.Ordinal) &&
+                    provider.TryGet("Roboflow:ApiKey", out string? inMemoryKey) &&
+                    TryNormalizeValidApiKey(inMemoryKey, out string normalizedInMemory))
+                {
+                    return normalizedInMemory;
+                }
+            }
+        }
+
         string?[] candidates =
         [
-            _configuration?["Roboflow:ApiKey"],
-            Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY")
+            Environment.GetEnvironmentVariable("ROBOFLOW_API_KEY"),
+            Environment.GetEnvironmentVariable("Roboflow__ApiKey"),
+            _configuration?["Roboflow:ApiKey"]
         ];
 
         foreach (string? candidate in candidates)
         {
-            if (string.IsNullOrWhiteSpace(candidate))
+            if (TryNormalizeValidApiKey(candidate, out string normalized))
             {
-                continue;
-            }
-
-            string trimmed = candidate.Trim();
-            if (!trimmed.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase) &&
-                !trimmed.StartsWith("REPLACE_WITH_", StringComparison.OrdinalIgnoreCase) &&
-                !(trimmed.StartsWith('<') && trimmed.EndsWith('>')))
-            {
-                return trimmed;
+                return normalized;
             }
         }
 
         return null;
+    }
+
+    private static bool TryNormalizeValidApiKey(string? candidate, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+
+        string trimmed = candidate.Trim();
+        if (trimmed.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("REPLACE_WITH_", StringComparison.OrdinalIgnoreCase) ||
+            (trimmed.StartsWith('<') && trimmed.EndsWith('>')))
+        {
+            return false;
+        }
+
+        normalized = trimmed;
+        return true;
     }
 
     private string ResolveWorkspaceName() =>
@@ -1014,6 +1092,10 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
     private string ResolveFaceWorkflowId() =>
         CleanOptionalPlaceholder(
             ResolveConfigValue("Roboflow:FaceWorkflowId", "ROBOFLOW_FACE_WORKFLOW_ID", string.Empty));
+
+    private string ResolveFaceModelId() =>
+        CleanOptionalPlaceholder(
+            ResolveConfigValue("Roboflow:FaceModelId", "ROBOFLOW_FACE_MODEL_ID", RoboflowPretrainedDatasets.FaceModelEndpointPath));
 
     private string ResolvePhilippineIdWorkflowId() =>
         CleanOptionalPlaceholder(

@@ -4,6 +4,7 @@
 
 using System.Reflection;
 using System.Text.Json;
+using Backend.Features.Api.Controllers;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
@@ -14,8 +15,12 @@ using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Implementations;
 using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Backend.Tests;
@@ -1033,6 +1038,225 @@ public class IncidentWorkflowAnalyticsClosureTests
         IncidentImageAiAnalysisResponseDto maroonResult = await maroonStrategy.AnalyzeAsync(new AnalyzeIncidentImageRequest(maroonPng));
         Assert.False(maroonResult.IsGenuineIncident);
         Assert.Equal("NonIncident", maroonResult.DetectedCategory);
+    }
+
+    [Fact]
+    public async Task Wave2_AdminOnlyRbac_BlocksRespondersOnVerifyAllocateSeverityClosureApproveAndDispatchStatus_WhileAllowingSubmitEvidence()
+    {
+        using var db = CreateInMemoryDbContext();
+        var reporter = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, AccountStatus.Verified, "Civ RBAC", "civ.rbac@resqtrack.gov.ph");
+        var responder = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, AccountStatus.Verified, "PNP RBAC", "pnp.rbac@resqtrack.gov.ph");
+        var admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, AccountStatus.Verified, "Admin RBAC", "admin.rbac@resqtrack.gov.ph");
+
+        var unit = new DutyUnit
+        {
+            UnitCode = "PNP-RBAC-01",
+            UnitName = "Katipunan PNP Patrol",
+            Agency = ResponderUnitType.PNP,
+            Status = DutyStatus.OnDuty,
+            BaseLatitude = 8.5147,
+            BaseLongitude = 123.2842
+        };
+        db.DutyUnits.Add(unit);
+        await db.SaveChangesAsync();
+
+        var report = await SeedReportAsync(db, reporter.Id, status: ReportStatus.Reported, category: IncidentCategory.CrimeOrSecurity);
+        var closureStrategy = new StubIncidentClosureAiStrategy(new IncidentClosureAiEvaluation(
+            Verdict: "ManualReviewRequired",
+            EvidenceCategory: "FieldVerification",
+            AutoApproved: false,
+            Confidence: 0.55,
+            Reasoning: "Awaiting admin sign-off.",
+            ModelUsed: "claude-haiku-4-5-20251001",
+            RanOnline: true));
+
+        IReportService reportService = CreateReportService(db, closureStrategy);
+        ITriageService triageService = CreateTriageService(db);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "resq_rbac_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // 1. IncidentsController RBAC: Verify, Allocate, Severity require LDRRMO_Admin
+            var incidentsController = new IncidentsController(triageService, reportService)
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+
+            foreach (var nonAdmin in new[] { (Role: UserRole.Responder, Id: responder.Id), (Role: UserRole.Civilian, Id: reporter.Id) })
+            {
+                incidentsController.HttpContext.Items["UserRole"] = nonAdmin.Role;
+                incidentsController.HttpContext.Items["UserId"] = nonAdmin.Id;
+
+                var verifyForbid = Assert.IsType<ObjectResult>(await incidentsController.VerifyReportAsync(
+                    report.Id,
+                    new VerifyReportRequest(ReportStatus.Verified),
+                    CancellationToken.None));
+                Assert.Equal(StatusCodes.Status403Forbidden, verifyForbid.StatusCode);
+
+                var rejectForbid = Assert.IsType<ObjectResult>(await incidentsController.VerifyReportAsync(
+                    report.Id,
+                    new VerifyReportRequest(ReportStatus.Rejected, AdminNote: "Attempted reject"),
+                    CancellationToken.None));
+                Assert.Equal(StatusCodes.Status403Forbidden, rejectForbid.StatusCode);
+
+                var allocForbid = Assert.IsType<ObjectResult>(await incidentsController.AllocateUnitAsync(
+                    report.Id,
+                    new AllocateReportRequest(UnitId: unit.Id),
+                    CancellationToken.None));
+                Assert.Equal(StatusCodes.Status403Forbidden, allocForbid.StatusCode);
+
+                var sevForbid = Assert.IsType<ObjectResult>(await incidentsController.UpdateSeverityAsync(
+                    report.Id,
+                    new UpdateSeverityRequest(IncidentSeverity.Critical),
+                    CancellationToken.None));
+                Assert.Equal(StatusCodes.Status403Forbidden, sevForbid.StatusCode);
+            }
+
+            incidentsController.HttpContext.Items["UserRole"] = UserRole.LDRRMO_Admin;
+            incidentsController.HttpContext.Items["UserId"] = admin.Id;
+            Assert.IsType<OkObjectResult>(await incidentsController.VerifyReportAsync(report.Id, new VerifyReportRequest(ReportStatus.Verified), CancellationToken.None));
+            Assert.IsType<OkObjectResult>(await incidentsController.UpdateSeverityAsync(report.Id, new UpdateSeverityRequest(IncidentSeverity.Critical), CancellationToken.None));
+            Assert.IsType<OkObjectResult>(await incidentsController.AllocateUnitAsync(report.Id, new AllocateReportRequest(UnitId: unit.Id), CancellationToken.None));
+
+            // 2. ReportsController + ReportService: SubmitClosureEvidence works for Responder, ApproveClosure (UseAi true & false) is Admin-only
+            var reportsController = new ReportsController(reportService, new InlineWebHostEnvironment(tempDir), new UserRepository(db))
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+
+            reportsController.HttpContext.Items["UserRole"] = UserRole.Responder;
+            reportsController.HttpContext.Items["UserId"] = responder.Id;
+            reportsController.HttpContext.Items["UserUnit"] = ResponderUnitType.PNP;
+
+            var submitEvidenceOk = await reportsController.SubmitClosureEvidenceAsync(
+                report.Id,
+                new SubmitClosureEvidenceRequest(
+                    ImageDataUrl: TinyPngDataUrl,
+                    Notes: "Field patrol scene secured.",
+                    RequestedOutcome: "Done",
+                    TaggedColleagueIds: null,
+                    TriggerAiAutoApprove: false),
+                CancellationToken.None);
+            Assert.IsType<OkObjectResult>(submitEvidenceOk);
+
+            var approveManualForbid = Assert.IsType<ObjectResult>(await reportsController.ApproveClosureAsync(
+                report.Id,
+                new ApproveClosureRequest(UseAi: false, TargetStatus: ReportStatus.Resolved, AdminNote: "Unauthorized"),
+                CancellationToken.None));
+            Assert.Equal(StatusCodes.Status403Forbidden, approveManualForbid.StatusCode);
+
+            var approveAiForbid = Assert.IsType<ObjectResult>(await reportsController.ApproveClosureAsync(
+                report.Id,
+                new ApproveClosureRequest(UseAi: true, TargetStatus: ReportStatus.Resolved, AdminNote: "Unauthorized AI"),
+                CancellationToken.None));
+            Assert.Equal(StatusCodes.Status403Forbidden, approveAiForbid.StatusCode);
+
+            var serviceAiForbid = await reportService.ApproveClosureAsync(
+                report.Id,
+                new ApproveClosureRequest(UseAi: true, TargetStatus: ReportStatus.Resolved, AdminNote: "Direct service call"),
+                responder.Id,
+                UserRole.Responder,
+                responder.FullName);
+            Assert.False(serviceAiForbid.Success);
+            Assert.True(serviceAiForbid.Forbidden);
+
+            reportsController.HttpContext.Items["UserRole"] = UserRole.LDRRMO_Admin;
+            reportsController.HttpContext.Items["UserId"] = admin.Id;
+            reportsController.HttpContext.Items["UserUnit"] = ResponderUnitType.LDRRMO;
+
+            Assert.IsType<OkObjectResult>(await reportsController.ApproveClosureAsync(
+                report.Id,
+                new ApproveClosureRequest(UseAi: true, TargetStatus: ReportStatus.Resolved, AdminNote: "Admin AI check"),
+                CancellationToken.None));
+
+            Assert.IsType<OkObjectResult>(await reportsController.ApproveClosureAsync(
+                report.Id,
+                new ApproveClosureRequest(UseAi: false, TargetStatus: ReportStatus.Resolved, AdminNote: "Admin manual approval"),
+                CancellationToken.None));
+
+            // 3. DispatchRequestsController: Responders blocked from ACCEPTED/DISPATCHED/CLOSED/APPROVED/DEPLOY/TO BE DEPLOYED on non-ADMIN_ORDER
+            var dispatchService = new DispatchRequestService(
+                db,
+                new AuditLogRepository(db),
+                new UserRepository(db),
+                new ReportRepository(db),
+                new DutyUnitRepository(db));
+
+            DispatchRequestResponse responderRequest = await dispatchService.CreateAsync(
+                new CreateDispatchRequest(
+                    Title: "Request Backup Unit",
+                    Description: "Need backup patrol",
+                    Direction: "AGENCY_REQUEST",
+                    TargetUnit: "LDRRMO",
+                    OriginUnit: "PNP",
+                    Severity: "High",
+                    LocationLabel: "Katipunan",
+                    Latitude: 8.5147,
+                    Longitude: 123.2842),
+                responder.Id,
+                responder.FullName,
+                "127.0.0.1");
+
+            DispatchRequestResponse adminOrder = await dispatchService.CreateAsync(
+                new CreateDispatchRequest(
+                    Title: "Deploy Patrol",
+                    Description: "Admin order",
+                    Direction: "ADMIN_ORDER",
+                    TargetUnit: "PNP",
+                    OriginUnit: "LDRRMO",
+                    Severity: "High",
+                    LocationLabel: "Katipunan",
+                    Latitude: 8.5147,
+                    Longitude: 123.2842),
+                admin.Id,
+                admin.FullName,
+                "127.0.0.1");
+
+            var dispatchController = new DispatchRequestsController(dispatchService)
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+            dispatchController.HttpContext.Items["UserRole"] = UserRole.Responder;
+            dispatchController.HttpContext.Items["UserId"] = responder.Id;
+            dispatchController.HttpContext.Items["User"] = responder;
+
+            foreach (string blockedStatus in new[] { "ACCEPTED", "DISPATCHED", "CLOSED", "APPROVED", "DEPLOY", "TO BE DEPLOYED" })
+            {
+                var statusForbid = Assert.IsType<ObjectResult>(await dispatchController.UpdateStatusAsync(
+                    responderRequest.Id.ToString(),
+                    new UpdateDispatchStatusRequest(blockedStatus, responder.FullName),
+                    CancellationToken.None));
+                Assert.Equal(StatusCodes.Status403Forbidden, statusForbid.StatusCode);
+            }
+
+            Assert.IsType<OkObjectResult>(await dispatchController.UpdateStatusAsync(
+                adminOrder.Id.ToString(),
+                new UpdateDispatchStatusRequest("ACCEPTED", responder.FullName),
+                CancellationToken.None));
+
+            dispatchController.HttpContext.Items["UserRole"] = UserRole.LDRRMO_Admin;
+            dispatchController.HttpContext.Items["UserId"] = admin.Id;
+            dispatchController.HttpContext.Items["User"] = admin;
+
+            Assert.IsType<OkObjectResult>(await dispatchController.UpdateStatusAsync(
+                responderRequest.Id.ToString(),
+                new UpdateDispatchStatusRequest("APPROVED", admin.FullName),
+                CancellationToken.None));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    private sealed class InlineWebHostEnvironment(string contentRootPath) : IWebHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "Backend.Tests";
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public string WebRootPath { get; set; } = contentRootPath;
+        public string EnvironmentName { get; set; } = "Testing";
+        public string ContentRootPath { get; set; } = contentRootPath;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
     }
 
     private static string BuildSolidPngDataUrl(int width, int height, byte r, byte g, byte b)

@@ -125,6 +125,7 @@ services:
       Roboflow__ModelId: ${ROBOFLOW_MODEL_ID:-accident-and-non-accident-label-image-dataset/14}
       Roboflow__WorkspaceName: ${ROBOFLOW_WORKSPACE_NAME:-}
       Roboflow__FaceWorkflowId: ${ROBOFLOW_FACE_WORKFLOW_ID:-}
+      Roboflow__FaceModelId: ${ROBOFLOW_FACE_MODEL_ID:-person-faces/5}
       Roboflow__FaceClasses: ${ROBOFLOW_FACE_CLASSES:-face}
       Roboflow__PhilippineIdsWorkflowId: ${ROBOFLOW_ID_WORKFLOW_ID:-}
       Roboflow__PhilippineIdsModelId: ${ROBOFLOW_PHILIPPINE_IDS_MODEL_ID:-philippine-ids/1}

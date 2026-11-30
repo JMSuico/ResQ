@@ -18,8 +18,8 @@ public class IncidentsController(ITriageService triageService, IReportService re
     private string ReportsDirectory =>
         Path.Combine(env?.ContentRootPath ?? AppContext.BaseDirectory, "server-data", "uploads", "reports");
 
-    private bool IsAuthorizedResponderOrAdmin =>
-        HttpContext.Items["UserRole"] is UserRole role && (role == UserRole.LDRRMO_Admin || role == UserRole.Responder);
+    private bool IsAuthorizedAdmin =>
+        HttpContext?.Items["UserRole"] is UserRole role && role == UserRole.LDRRMO_Admin;
 
     private Guid CurrentUserId =>
         HttpContext.Items["UserId"] is Guid uid ? uid : Guid.Empty;
@@ -73,8 +73,8 @@ public class IncidentsController(ITriageService triageService, IReportService re
 
     [HttpPost("reports/{id:guid}/verify")]
     public async Task<IActionResult> VerifyReportAsync(Guid id, [FromBody] VerifyReportRequest request, CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may verify incidents." })
+        !IsAuthorizedAdmin
+            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may verify, reject, or allocate reports." })
             : !Enum.IsDefined(request.Status)
                 ? BadRequest(new { message = "Invalid report status." })
                 : request.Severity.HasValue && !Enum.IsDefined(request.Severity.Value)
@@ -87,8 +87,8 @@ public class IncidentsController(ITriageService triageService, IReportService re
     [HttpPost("reports/{id:guid}/assign")]
     public async Task<IActionResult> AllocateUnitAsync(Guid id, [FromBody] AllocateReportRequest request, CancellationToken ct)
     {
-        if (!IsAuthorizedResponderOrAdmin)
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may allocate duty units." });
+        if (!IsAuthorizedAdmin)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may verify, reject, or allocate reports." });
 
         if ((request.UnitId ?? request.ResponderId) is not { } targetId)
             return BadRequest(new { message = "Target unitId or responderId is required." });
@@ -112,8 +112,8 @@ public class IncidentsController(ITriageService triageService, IReportService re
 
     [HttpPut("reports/{id:guid}/severity")]
     public async Task<IActionResult> UpdateSeverityAsync(Guid id, [FromBody] UpdateSeverityRequest request, CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may update incident severity." })
+        !IsAuthorizedAdmin
+            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may verify, reject, or allocate reports." })
             : !Enum.IsDefined(request.Severity)
                 ? BadRequest(new { message = "Invalid incident severity value." })
                 : await triageService.UpdateReportSeverityAsync(id, CurrentUserId, request.Severity, ct) is var (success, error) && success

@@ -6,6 +6,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Edit2, CheckCircle2, Camera, AlertTriangle } from 'lucide-react';
 import { useSession } from '@/Hooks/useSession';
+import { useAuthenticatedImageUrl } from '@/Hooks/useAuthenticatedImageUrl';
 import {
   getOwnProfile,
   updateOwnProfile,
@@ -104,40 +105,54 @@ export const CivilianProfile: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [saveSuccessToast, setSaveSuccessToast] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarSourceUrl, setAvatarSourceUrl] = useState<string | null>(null);
+  const [avatarVersion, setAvatarVersion] = useState<number>(0);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState<boolean>(false);
 
-  const hydrateFromOwnProfile = useCallback((data: OwnProfileDto) => {
-    setAccountMeta({
-      fullName: data.fullName || '',
-      email: data.email || '',
-      employeeOrResidentId: data.employeeOrResidentId || '',
-      status: data.status || '',
-      faceVerified: Boolean(data.faceVerified),
-      departmentOrBarangay: data.departmentOrBarangay || data.barangay || ''
-    });
+  const resolvedAvatarUrl = useAuthenticatedImageUrl(avatarSourceUrl, avatarVersion);
 
-    setProfile({
-      reporterContactNumber: data.phoneNumber || '',
-      bloodType: data.bloodType || 'O+',
-      allergies: data.allergies || '',
-      medicalConditions: data.medicalConditions || '',
-      isOrganDonor: Boolean(data.isOrganDonor),
-      emergencyContactName: data.emergencyContactName || '',
-      emergencyContactRelation: data.emergencyContactRelationship || 'Spouse',
-      emergencyContactPhone: data.emergencyContactPhone || '',
-      secondaryContactName: data.secondaryContactName || '',
-      secondaryContactPhone: data.secondaryContactPhone || '',
-      barangay: data.barangay || data.departmentOrBarangay || ''
-    });
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [resolvedAvatarUrl]);
 
-    const nextAvatar = data.avatarDataUrl || null;
-    setAvatarUrl(nextAvatar);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: nextAvatar } })
-      );
-    }
-  }, []);
+  const hydrateFromOwnProfile = useCallback(
+    (data: OwnProfileDto, fallbackAvatar?: string, version?: number) => {
+      setAccountMeta({
+        fullName: data.fullName || '',
+        email: data.email || '',
+        employeeOrResidentId: data.employeeOrResidentId || '',
+        status: data.status || '',
+        faceVerified: Boolean(data.faceVerified),
+        departmentOrBarangay: data.departmentOrBarangay || data.barangay || ''
+      });
+
+      setProfile({
+        reporterContactNumber: data.phoneNumber || '',
+        bloodType: data.bloodType || 'O+',
+        allergies: data.allergies || '',
+        medicalConditions: data.medicalConditions || '',
+        isOrganDonor: Boolean(data.isOrganDonor),
+        emergencyContactName: data.emergencyContactName || '',
+        emergencyContactRelation: data.emergencyContactRelationship || 'Spouse',
+        emergencyContactPhone: data.emergencyContactPhone || '',
+        secondaryContactName: data.secondaryContactName || '',
+        secondaryContactPhone: data.secondaryContactPhone || '',
+        barangay: data.barangay || data.departmentOrBarangay || ''
+      });
+
+      const nextAvatar = data.avatarUrl || data.avatarDataUrl || fallbackAvatar || null;
+      setAvatarLoadFailed(false);
+      setAvatarSourceUrl(nextAvatar);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:avatar-updated', {
+            detail: { avatar: nextAvatar, ...(version !== undefined ? { version } : {}) }
+          })
+        );
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let isMounted = true;
@@ -176,22 +191,33 @@ export const CivilianProfile: React.FC = () => {
 
     const reader = new FileReader();
     reader.onload = async () => {
-      const dataUrl = reader.result as string;
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) return;
+      const previousAvatarUrl = avatarSourceUrl;
       setProfileError(null);
+      setAvatarLoadFailed(false);
+      setAvatarSourceUrl(dataUrl);
       setIsSubmitting(true);
       try {
         const res = await updateOwnProfile({ avatarDataUrl: dataUrl });
+        const nextVersion = Date.now();
+        setAvatarVersion(nextVersion);
         if (res.user) {
-          hydrateFromOwnProfile(res.user);
+          hydrateFromOwnProfile(res.user, dataUrl, nextVersion);
         } else {
-          setAvatarUrl(dataUrl);
-          window.dispatchEvent(
-            new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: dataUrl } })
-          );
+          setAvatarSourceUrl(dataUrl);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('resqtrack:avatar-updated', {
+                detail: { avatar: dataUrl, version: nextVersion }
+              })
+            );
+          }
         }
         setSaveSuccessToast('Photo saved.');
         setTimeout(() => setSaveSuccessToast(null), TOAST_NOTIFICATION_MS);
       } catch (err: unknown) {
+        setAvatarSourceUrl(previousAvatarUrl);
         const msg = err instanceof Error ? err.message : 'Failed to save profile photo.';
         setProfileError(msg);
       } finally {
@@ -206,14 +232,25 @@ export const CivilianProfile: React.FC = () => {
     setProfileError(null);
     setIsSubmitting(true);
     try {
+      const nextVersion = Date.now();
+      setAvatarVersion(nextVersion);
+      setAvatarLoadFailed(false);
       const res = await updateOwnProfile({ avatarDataUrl: null, clearAvatar: true });
       if (res.user) {
-        hydrateFromOwnProfile(res.user);
-      } else {
-        setAvatarUrl(null);
-        window.dispatchEvent(
-          new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: null } })
+        hydrateFromOwnProfile(
+          { ...res.user, avatarUrl: null, avatarDataUrl: null },
+          undefined,
+          nextVersion
         );
+      } else {
+        setAvatarSourceUrl(null);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('resqtrack:avatar-updated', {
+              detail: { avatar: null, version: nextVersion }
+            })
+          );
+        }
       }
       setSaveSuccessToast('Photo removed.');
       setTimeout(() => setSaveSuccessToast(null), TOAST_NOTIFICATION_MS);
@@ -231,7 +268,7 @@ export const CivilianProfile: React.FC = () => {
     setProfileError(null);
     setSaveSuccessToast(null);
     try {
-      const res = await updateOwnProfile({
+      const payload: UpdateOwnProfilePayload = {
         phoneNumber: profile.reporterContactNumber.trim(),
         bloodType: profile.bloodType,
         allergies: profile.allergies.trim(),
@@ -244,8 +281,12 @@ export const CivilianProfile: React.FC = () => {
         secondaryContactPhone: profile.secondaryContactPhone.trim(),
         departmentOrBarangay: profile.barangay,
         barangay: profile.barangay,
-        avatarDataUrl: avatarUrl
-      });
+        ...(avatarSourceUrl && avatarSourceUrl.startsWith('data:image/')
+          ? { avatarDataUrl: avatarSourceUrl }
+          : {})
+      };
+
+      const res = await updateOwnProfile(payload);
 
       if (res.user) {
         hydrateFromOwnProfile(res.user);
@@ -312,10 +353,11 @@ export const CivilianProfile: React.FC = () => {
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-6 border-b border-[#670626]/15">
           <div className="flex items-center gap-4">
             <div className="relative group w-20 h-20 rounded-2xl overflow-hidden border-2 border-[#670626]/25 bg-[#E9D9D0] flex items-center justify-center flex-shrink-0">
-              {avatarUrl ? (
+              {resolvedAvatarUrl && !avatarLoadFailed ? (
                 <img
-                  src={avatarUrl}
+                  src={resolvedAvatarUrl}
                   alt={accountMeta.fullName || session?.fullName || 'Resident'}
+                  onError={() => setAvatarLoadFailed(true)}
                   className="w-full h-full object-cover"
                 />
               ) : (
@@ -370,7 +412,7 @@ export const CivilianProfile: React.FC = () => {
                     className="hidden"
                   />
                 </label>
-                {avatarUrl && (
+                {avatarSourceUrl && (
                   <button
                     type="button"
                     onClick={handleResetAvatar}

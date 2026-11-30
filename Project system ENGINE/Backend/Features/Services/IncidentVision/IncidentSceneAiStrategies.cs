@@ -131,42 +131,26 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
 
             try
             {
-                string[] candidateEndpoints =
-                [
-                    $"{apiBaseUrl}/{modelId}",
-                    $"{apiBaseUrl}/{modelId}?api_key={Uri.EscapeDataString(apiKey)}",
-                    $"https://detect.roboflow.com/{modelId}?api_key={Uri.EscapeDataString(apiKey)}"
-                ];
+                string endpointUrl = $"{apiBaseUrl}/{modelId}";
+                using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                attemptCts.CancelAfter(TimeSpan.FromSeconds(8));
 
-                int lastStatusCode = 0;
-                foreach (string candidateUrl in candidateEndpoints.Distinct(StringComparer.OrdinalIgnoreCase))
+                var (parsed, statusCode) = await TrySendRoboflowHttpAttemptAsync(
+                    endpointUrl,
+                    apiKey,
+                    base64Payload,
+                    modelId,
+                    HeaderAuthTransport,
+                    attemptCts.Token);
+
+                if (parsed is not null)
                 {
-                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    attemptCts.CancelAfter(TimeSpan.FromSeconds(8));
-
-                    string transportLabel = candidateUrl.Contains("api_key=", StringComparison.OrdinalIgnoreCase)
-                        ? "Authorization: Bearer + ?api_key="
-                        : HeaderAuthTransport;
-
-                    var (parsed, statusCode) = await TrySendRoboflowHttpAttemptAsync(
-                        candidateUrl,
-                        apiKey,
-                        base64Payload,
-                        modelId,
-                        transportLabel,
-                        attemptCts.Token);
-
-                    if (parsed is not null)
-                    {
-                        return parsed;
-                    }
-
-                    lastStatusCode = statusCode;
+                    return parsed;
                 }
 
                 _logger.LogWarning(
-                    "Roboflow Serverless endpoints returned HTTP {StatusCode} for model {ModelId}; falling back to deterministic Stage 1 classification.",
-                    lastStatusCode,
+                    "Roboflow Serverless endpoint returned HTTP {StatusCode} for model {ModelId}; falling back to deterministic Stage 1 classification.",
+                    statusCode,
                     modelId);
                 return BuildDeterministicFallback(imageBytes, modelId, input.TitleHint, input.NoteHint, input.CategoryHint, "LOCAL_FALLBACK_PROVIDER_UNAVAILABLE");
             }
@@ -300,8 +284,17 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
                 return parsed;
             }
 
-            string safeStdout = IncidentVisionPayloadHelper.Truncate(stdout.Replace(apiKey, "[REDACTED]", StringComparison.Ordinal).Trim(), 300);
-            string safeStderr = IncidentVisionPayloadHelper.Truncate(stderr.Replace(apiKey, "[REDACTED]", StringComparison.Ordinal).Trim(), 300);
+            string escapedApiKey = Uri.EscapeDataString(apiKey);
+            string safeStdout = IncidentVisionPayloadHelper.Truncate(
+                stdout.Replace(apiKey, "[REDACTED]", StringComparison.Ordinal)
+                    .Replace(escapedApiKey, "[REDACTED]", StringComparison.Ordinal)
+                    .Trim(),
+                300);
+            string safeStderr = IncidentVisionPayloadHelper.Truncate(
+                stderr.Replace(apiKey, "[REDACTED]", StringComparison.Ordinal)
+                    .Replace(escapedApiKey, "[REDACTED]", StringComparison.Ordinal)
+                    .Trim(),
+                300);
             _logger.LogWarning(
                 "Python inference-sdk runner did not produce a valid result for model {ModelId} (ExitCode={ExitCode}). StdOut={StdOut}; StdErr={StdErr}",
                 modelId,
@@ -341,7 +334,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
                string.Equals(configured?.Trim(), "1", StringComparison.Ordinal);
     }
 
-    private string ResolvePythonExecutablePath()
+    internal string ResolvePythonExecutablePath()
     {
         string? configured = _configuration?["Roboflow:PythonExecutablePath"] ?? Environment.GetEnvironmentVariable("ROBOFLOW_PYTHON_EXE");
         if (!string.IsNullOrWhiteSpace(configured))
@@ -349,20 +342,34 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
             return configured.Trim();
         }
 
-        string[] candidatePaths =
-        [
-            "/opt/roboflow-venv/bin/python",
-            Path.Combine(Directory.GetCurrentDirectory(), ".venv", "Scripts", "python.exe"),
-            Path.Combine(AppContext.BaseDirectory, ".venv", "Scripts", "python.exe"),
-            Path.Combine(Directory.GetCurrentDirectory(), ".venv", "bin", "python"),
-            Path.Combine(AppContext.BaseDirectory, ".venv", "bin", "python")
-        ];
-
-        foreach (string path in candidatePaths)
+        if (File.Exists("/opt/roboflow-venv/bin/python"))
         {
-            if (File.Exists(path))
+            return "/opt/roboflow-venv/bin/python";
+        }
+
+        foreach (string startDir in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            if (string.IsNullOrWhiteSpace(startDir))
             {
-                return path;
+                continue;
+            }
+
+            DirectoryInfo? dir = new(startDir);
+            while (dir is not null)
+            {
+                string winVenv = Path.Combine(dir.FullName, ".venv", "Scripts", "python.exe");
+                if (File.Exists(winVenv))
+                {
+                    return winVenv;
+                }
+
+                string unixVenv = Path.Combine(dir.FullName, ".venv", "bin", "python");
+                if (File.Exists(unixVenv))
+                {
+                    return unixVenv;
+                }
+
+                dir = dir.Parent;
             }
         }
 
@@ -745,15 +752,26 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
         "crime"
     };
 
-    public static string MapCategoryToPointerIcon(string? category) =>
-        (category ?? string.Empty).Trim() switch
+    public static string MapCategoryToPointerIcon(string? category)
+    {
+        string trimmed = (category ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmed) ||
+            trimmed.Equals("NonIncident", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("Non-Accident", StringComparison.OrdinalIgnoreCase))
         {
-            nameof(IncidentCategory.VehicularAccident) => "car-crash",
-            nameof(IncidentCategory.StructuralFire) => "fire",
-            nameof(IncidentCategory.MedicalEmergency) => "medical",
-            nameof(IncidentCategory.CrimeOrSecurity) => "crime",
-            _ => "car-crash"
+            return "car-crash";
+        }
+
+        string compact = new string(trimmed.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+        return compact switch
+        {
+            "vehicularaccident" or "vehicular" or "carcrash" => "car-crash",
+            "structuralfire" or "fire" => "fire",
+            "medicalemergency" or "medical" => "medical",
+            "crimeorsecurity" or "crime" or "roadrage" => "crime",
+            _ => InferPointerIconFromText(trimmed) ?? "car-crash"
         };
+    }
 
     public static string NormalizePointerIconType(string? pointerIconType, string? fallbackCategory)
     {
@@ -762,6 +780,81 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
             ? trimmed
             : MapCategoryToPointerIcon(fallbackCategory);
     }
+
+    public static string ResolveAccuratePointerIcon(
+        string? category,
+        string? title,
+        string? description,
+        string? explicitPointerIconType = null)
+    {
+        string trimmedCategory = (category ?? string.Empty).Trim();
+        if (trimmedCategory.Equals("NonIncident", StringComparison.OrdinalIgnoreCase) ||
+            trimmedCategory.Equals("Non-Accident", StringComparison.OrdinalIgnoreCase))
+        {
+            return "car-crash";
+        }
+
+        string combinedText = $"{title} {description}".Trim();
+        bool hasCrime = IncidentImagePixelAnalyzer.HasCrimeKeyword(combinedText);
+        bool hasFire = IncidentImagePixelAnalyzer.HasFireKeyword(combinedText);
+        bool hasMedical = IncidentImagePixelAnalyzer.HasMedicalKeyword(combinedText);
+        bool hasVehicular = IncidentImagePixelAnalyzer.HasVehicularKeyword(combinedText);
+
+        bool hasSpecificExplicitCategory =
+            TryParseIncidentCategoryLabel(trimmedCategory, out IncidentCategory parsedCategory) &&
+            parsedCategory != IncidentCategory.VehicularAccident;
+        string categoryIcon = MapCategoryToPointerIcon(trimmedCategory);
+
+        string normalizedExplicit = (explicitPointerIconType ?? string.Empty).Trim().ToLowerInvariant();
+        bool hasValidExplicit = ValidPointerIcons.Contains(normalizedExplicit);
+
+        // Explicit crime contexts (e.g., "road rage", altercation, weapon, shooting) without fire cues
+        // must pair accurately to "crime" rather than defaulting to "car-crash" or false-positive "fire".
+        if (hasCrime && !hasFire)
+        {
+            return "crime";
+        }
+
+        if (hasFire && (!hasSpecificExplicitCategory || parsedCategory == IncidentCategory.StructuralFire || normalizedExplicit == "fire"))
+        {
+            return "fire";
+        }
+
+        if (hasMedical && !hasFire && (!hasSpecificExplicitCategory || parsedCategory == IncidentCategory.MedicalEmergency || normalizedExplicit == "medical"))
+        {
+            return "medical";
+        }
+
+        if (hasVehicular && !hasCrime && !hasFire && !hasMedical)
+        {
+            if (hasSpecificExplicitCategory)
+            {
+                return hasValidExplicit && string.Equals(normalizedExplicit, categoryIcon, StringComparison.Ordinal)
+                    ? normalizedExplicit
+                    : categoryIcon;
+            }
+
+            return "car-crash";
+        }
+
+        if (hasSpecificExplicitCategory)
+        {
+            return hasValidExplicit ? normalizedExplicit : categoryIcon;
+        }
+
+        return hasValidExplicit ? normalizedExplicit : categoryIcon;
+    }
+
+    private static string? InferPointerIconFromText(string text) =>
+        IncidentImagePixelAnalyzer.HasCrimeKeyword(text)
+            ? "crime"
+            : IncidentImagePixelAnalyzer.HasFireKeyword(text)
+                ? "fire"
+                : IncidentImagePixelAnalyzer.HasMedicalKeyword(text)
+                    ? "medical"
+                    : IncidentImagePixelAnalyzer.HasVehicularKeyword(text)
+                        ? "car-crash"
+                        : null;
 
     public static string MapCategoryToRecommendedAgency(string? category, string? severity) =>
         (category ?? string.Empty).Trim() switch
@@ -990,26 +1083,34 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
         IncidentImageVisualSummary visual = IncidentImagePixelAnalyzer.Inspect(imageBytes);
         string combined = $"{input.CategoryHint} {input.TitleHint} {input.NoteHint}".ToLowerInvariant();
         bool explicitNonIncident = IncidentImagePixelAnalyzer.IsExplicitNonIncidentContext(combined);
+        bool hasEmergencyKeyword = IncidentImagePixelAnalyzer.HasEmergencyKeyword(combined);
+        bool hasEmergencyContextFallback = visual.HasSubstantialSceneContent &&
+                                           (hasEmergencyKeyword || HasExplicitEmergencyCategoryHint(input.CategoryHint));
         bool isRoboflowAccident = string.Equals(input.RoboflowStage1.Prediction, "Accident", StringComparison.OrdinalIgnoreCase);
+        bool hasDirectVisualOrRoboflowSignal = isRoboflowAccident || visual.HasFlameAndSmokeSignature || visual.HasNightEmergencyLighting;
 
-        bool isGenuine = !explicitNonIncident && (isRoboflowAccident || visual.HasFlameAndSmokeSignature || visual.HasNightEmergencyLighting);
+        bool isGenuine = !explicitNonIncident && (hasDirectVisualOrRoboflowSignal || hasEmergencyContextFallback);
         string detectedCategory = !isGenuine
             ? "NonIncident"
             : ResolveFallbackIncidentCategory(combined, input.CategoryHint, visual);
 
         string recommendedSeverity = !isGenuine
             ? nameof(IncidentSeverity.Low)
-            : detectedCategory switch
-            {
-                nameof(IncidentCategory.StructuralFire) => nameof(IncidentSeverity.Critical),
-                nameof(IncidentCategory.MedicalEmergency) => nameof(IncidentSeverity.High),
-                nameof(IncidentCategory.VehicularAccident) when visual.HasFlameAndSmokeSignature || visual.HasNightEmergencyLighting || (isRoboflowAccident && input.RoboflowStage1.Confidence >= 0.85) => nameof(IncidentSeverity.Critical),
-                nameof(IncidentCategory.VehicularAccident) => nameof(IncidentSeverity.High),
-                nameof(IncidentCategory.CrimeOrSecurity) => nameof(IncidentSeverity.High),
-                _ => nameof(IncidentSeverity.Medium)
-            };
+            : !hasDirectVisualOrRoboflowSignal
+                ? nameof(IncidentSeverity.Medium)
+                : detectedCategory switch
+                {
+                    nameof(IncidentCategory.StructuralFire) => nameof(IncidentSeverity.Critical),
+                    nameof(IncidentCategory.MedicalEmergency) => nameof(IncidentSeverity.High),
+                    nameof(IncidentCategory.VehicularAccident) when visual.HasFlameAndSmokeSignature || visual.HasNightEmergencyLighting || (isRoboflowAccident && input.RoboflowStage1.Confidence >= 0.85) => nameof(IncidentSeverity.Critical),
+                    nameof(IncidentCategory.VehicularAccident) => nameof(IncidentSeverity.High),
+                    nameof(IncidentCategory.CrimeOrSecurity) => nameof(IncidentSeverity.High),
+                    _ => nameof(IncidentSeverity.Medium)
+                };
 
-        string pointerIcon = MapCategoryToPointerIcon(detectedCategory);
+        string pointerIcon = isGenuine
+            ? ResolveAccuratePointerIcon(detectedCategory, input.TitleHint, input.NoteHint)
+            : "car-crash";
         string recommendedAgency = MapCategoryToRecommendedAgency(detectedCategory, recommendedSeverity);
 
         string situation = !isGenuine
@@ -1030,7 +1131,7 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
                 _ => "Roadway collision debris, traffic obstruction, potential vehicle fluid leak"
             };
 
-        string uncertainty = input.RoboflowStage1.NeedsReview
+        string uncertainty = input.RoboflowStage1.NeedsReview || !hasDirectVisualOrRoboflowSignal
             ? "Local vision fallback active; awaiting live AI confirmation or duty officer verification before dispatch."
             : "Awaiting authorized LDRRMO Admin or Responder verification before unit allocation.";
 
@@ -1046,15 +1147,66 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
             RecommendedAgencyUnit: recommendedAgency);
     }
 
+    private static bool HasExplicitEmergencyCategoryHint(string? categoryHint) =>
+        TryParseIncidentCategoryLabel(categoryHint, out _);
+
+    private static bool IsGenericVehicularCategory(string? categoryHint) =>
+        TryParseIncidentCategoryLabel(categoryHint, out IncidentCategory parsed) &&
+        parsed == IncidentCategory.VehicularAccident;
+
+    private static bool TryParseIncidentCategoryLabel(string? raw, out IncidentCategory category)
+    {
+        category = IncidentCategory.VehicularAccident;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string trimmed = raw.Trim();
+        if (Enum.TryParse(trimmed, ignoreCase: true, out category) && Enum.IsDefined(category))
+        {
+            return true;
+        }
+
+        string compact = new string(trimmed.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+        switch (compact)
+        {
+            case "vehicularaccident":
+                category = IncidentCategory.VehicularAccident;
+                return true;
+            case "structuralfire":
+                category = IncidentCategory.StructuralFire;
+                return true;
+            case "medicalemergency":
+                category = IncidentCategory.MedicalEmergency;
+                return true;
+            case "crimeorsecurity":
+                category = IncidentCategory.CrimeOrSecurity;
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private static string ResolveFallbackIncidentCategory(
         string combinedLower,
         string? explicitCategoryHint,
         IncidentImageVisualSummary visual)
     {
+        bool hasFireCue = IncidentImagePixelAnalyzer.HasFireKeyword(combinedLower);
+        bool hasCrimeCue = IncidentImagePixelAnalyzer.HasCrimeKeyword(combinedLower);
+        bool hasMedicalCue = IncidentImagePixelAnalyzer.HasMedicalKeyword(combinedLower);
+        bool hasVehicularCue = IncidentImagePixelAnalyzer.HasVehicularKeyword(combinedLower);
+
+        bool hintAllowsFlameFallback =
+            string.IsNullOrWhiteSpace(explicitCategoryHint) ||
+            IsGenericVehicularCategory(explicitCategoryHint) ||
+            (TryParseIncidentCategoryLabel(explicitCategoryHint, out IncidentCategory hintCategory) &&
+             hintCategory == IncidentCategory.StructuralFire);
+
         if (visual.HasFlameAndSmokeSignature &&
-            (string.IsNullOrWhiteSpace(explicitCategoryHint) ||
-             string.Equals(explicitCategoryHint.Trim(), nameof(IncidentCategory.VehicularAccident), StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(explicitCategoryHint.Trim(), nameof(IncidentCategory.StructuralFire), StringComparison.OrdinalIgnoreCase)))
+            hintAllowsFlameFallback &&
+            (hasFireCue || (!hasCrimeCue && !hasMedicalCue && !hasVehicularCue)))
         {
             return nameof(IncidentCategory.StructuralFire);
         }
@@ -1064,29 +1216,35 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
 
     private static string InferCategoryFromContext(string combinedLower, string? explicitCategoryHint)
     {
-        if (!string.IsNullOrWhiteSpace(explicitCategoryHint) &&
-            Enum.TryParse<IncidentCategory>(explicitCategoryHint.Trim(), ignoreCase: true, out var parsedEnum) &&
-            Enum.IsDefined(parsedEnum))
+        bool hasExplicitCategory = TryParseIncidentCategoryLabel(explicitCategoryHint, out IncidentCategory parsedEnum);
+        if (hasExplicitCategory && parsedEnum != IncidentCategory.VehicularAccident)
         {
             return parsedEnum.ToString();
         }
 
-        if (combinedLower.Contains("fire") || combinedLower.Contains("smoke") || combinedLower.Contains("flame") || combinedLower.Contains("explosion"))
-        {
-            return nameof(IncidentCategory.StructuralFire);
-        }
-
-        if (combinedLower.Contains("medical") || combinedLower.Contains("injury") || combinedLower.Contains("unconscious") || combinedLower.Contains("bleeding") || combinedLower.Contains("ambulance"))
-        {
-            return nameof(IncidentCategory.MedicalEmergency);
-        }
-
-        if (combinedLower.Contains("crime") || combinedLower.Contains("robbery") || combinedLower.Contains("assault") || combinedLower.Contains("security"))
+        if (IncidentImagePixelAnalyzer.HasCrimeKeyword(combinedLower))
         {
             return nameof(IncidentCategory.CrimeOrSecurity);
         }
 
-        return nameof(IncidentCategory.VehicularAccident);
+        if (IncidentImagePixelAnalyzer.HasFireKeyword(combinedLower))
+        {
+            return nameof(IncidentCategory.StructuralFire);
+        }
+
+        if (IncidentImagePixelAnalyzer.HasMedicalKeyword(combinedLower))
+        {
+            return nameof(IncidentCategory.MedicalEmergency);
+        }
+
+        if (IncidentImagePixelAnalyzer.HasVehicularKeyword(combinedLower))
+        {
+            return nameof(IncidentCategory.VehicularAccident);
+        }
+
+        return hasExplicitCategory
+            ? parsedEnum.ToString()
+            : nameof(IncidentCategory.VehicularAccident);
     }
 
     private static string NormalizeCategoryName(string raw)
@@ -1171,7 +1329,13 @@ public class DualStageIncidentSceneAiStrategy(
         string detectedCategory = ResolveAuthoritativeCategory(isGenuineIncident, stage2.DetectedCategory, request.CategoryHint);
         string recommendedSeverity = isGenuineIncident ? stage2.RecommendedSeverity : nameof(IncidentSeverity.Low);
         string pointerIconType = isGenuineIncident
-            ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(stage2.PointerIconType, detectedCategory)
+            ? (stage2.RanOnline
+                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(stage2.PointerIconType, detectedCategory)
+                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                    detectedCategory,
+                    request.TitleHint,
+                    request.NoteHint,
+                    stage2.PointerIconType))
             : "car-crash";
         string recommendedAgency = isGenuineIncident
             ? (string.IsNullOrWhiteSpace(stage2.RecommendedAgencyUnit)
@@ -1429,27 +1593,98 @@ internal static class IncidentImagePixelAnalyzer
         "blank frame"
     ];
 
+    private static readonly Regex CrimeKeywordRegex = new(
+        @"\b(?:road[\s-]+rage|altercations?|confrontations?|threats?|threaten(?:ed|ing|s)?|weapons?|knif(?:e|ing)|knives|pistols?|guns?|gunshots?|gunfire|gunm[ae]n|firearms?|shootings?|assault(?:s|ed|ing)?|robber(?:y|ies)?|carnap(?:ping|ped)?|motornap(?:ping|ped)?|checkpoints?|crimes?|security|violen(?:ce|t)|fights?|fighting)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex FireKeywordRegex = new(
+        @"\b(?:fires?|flames?|smok(?:e|es|ed|ing)|arson|burn(?:s|t|ed|ing)?|blaz(?:e|es|ed|ing)|explosions?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex MedicalKeywordRegex = new(
+        @"\b(?:medical|injur(?:y|ies|ed)|unconscious|bleed(?:ing)?|ambulances?|cardiac|strokes?|seizures?|heart[\s-]+attacks?|patients?|fractures?|fractured|drown(?:ing|ed)?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex VehicularKeywordRegex = new(
+        @"(?<!\bnon-)(?<!\bno\s)\b(?:accidents?|crash(?:es|ed|ing)?|collisions?|pile[\s-]?ups?|motorcycles?|trucks?|vehicular|traffic)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex EmergencyKeywordRegex = new(
+        @"(?<!\bnon-)(?<!\bno\s)\bemergenc(?:y|ies)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
     private static readonly string[] EmergencyMarkers =
     [
-        "accident",
-        "collision",
-        "crash",
+        "road rage",
+        "altercation",
+        "confrontation",
+        "threat",
+        "weapon",
+        "knife",
+        "pistol",
+        "gun",
+        "shooting",
+        "assault",
+        "robbery",
+        "carnap",
+        "motornap",
+        "checkpoint",
+        "crime",
+        "security",
+        "violence",
+        "fight",
         "fire",
-        "smoke",
         "flame",
+        "smoke",
+        "arson",
+        "burn",
+        "burning",
+        "blaze",
+        "explosion",
         "medical",
         "injury",
+        "unconscious",
         "bleeding",
-        "crime",
-        "robbery",
+        "ambulance",
+        "cardiac",
+        "stroke",
+        "seizure",
+        "heart attack",
+        "patient",
+        "fracture",
+        "drowning",
+        "accident",
+        "crash",
+        "collision",
+        "pileup",
+        "motorcycle",
+        "truck",
+        "vehicular",
+        "traffic",
         "emergency"
     ];
 
     public static bool IsExplicitNonIncidentContext(string combinedLower) =>
         NonIncidentMarkers.Any(marker => combinedLower.Contains(marker, StringComparison.Ordinal));
 
+    public static bool HasCrimeKeyword(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && CrimeKeywordRegex.IsMatch(text);
+
+    public static bool HasFireKeyword(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && FireKeywordRegex.IsMatch(text);
+
+    public static bool HasMedicalKeyword(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && MedicalKeywordRegex.IsMatch(text);
+
+    public static bool HasVehicularKeyword(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && VehicularKeywordRegex.IsMatch(text);
+
     public static bool HasEmergencyKeyword(string combinedLower) =>
-        EmergencyMarkers.Any(marker => combinedLower.Contains(marker, StringComparison.Ordinal));
+        HasCrimeKeyword(combinedLower) ||
+        HasFireKeyword(combinedLower) ||
+        HasMedicalKeyword(combinedLower) ||
+        HasVehicularKeyword(combinedLower) ||
+        (!string.IsNullOrWhiteSpace(combinedLower) && EmergencyKeywordRegex.IsMatch(combinedLower));
 
     public static IncidentImageVisualSummary Inspect(byte[] imageBytes)
     {
