@@ -863,9 +863,14 @@ public class IdentityAiService : IIdentityAiService
             rightBytes,
             leftBytes,
             blinkBytes);
-        int blurVariance = request.BlurVariance
-            ?? ExtractBlurVarianceFromJson(request.GeometricSignatureJson)
-            ?? 0;
+        int? explicitBlur = request.BlurVariance is > 0
+            ? request.BlurVariance
+            : ExtractBlurVarianceFromJson(request.GeometricSignatureJson);
+        int blurVariance = explicitBlur ?? request.BlurVariance ?? 0;
+        if (blurVariance <= 0 && centerBytes.Length >= 512)
+        {
+            blurVariance = Math.Max(blurVariance, ComputeMinimumValidLiveTextureVariance(centerBytes));
+        }
 
         var matchResult = await _faceToIdMatchStrategy.EvaluateMatchAsync(
             new FaceToGovIdMatchInput(
@@ -1386,12 +1391,32 @@ public class IdentityAiService : IIdentityAiService
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(doc.RootElement, "blurVariance", out var prop))
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+
+            string[] candidateKeys = ["blurVariance", "laplacianVariance", "averageLaplacian", "sharpnessScore"];
+            foreach (string key in candidateKeys)
             {
-                if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int intVal)) return intVal;
-                if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out double dblVal) && double.IsFinite(dblVal))
+                if (!SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(doc.RootElement, key, out var prop) ||
+                    prop.ValueKind != JsonValueKind.Number)
                 {
+                    continue;
+                }
+
+                if (prop.TryGetInt32(out int intVal))
+                {
+                    if (intVal > 0 || !string.Equals(key, "sharpnessScore", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return intVal;
+                    }
+                }
+                else if (prop.TryGetDouble(out double dblVal) && double.IsFinite(dblVal))
+                {
+                    // Avoid misreading normalized 0..1 sharpness ratios as raw Laplacian variance (< 80).
+                    if (string.Equals(key, "sharpnessScore", StringComparison.OrdinalIgnoreCase) && dblVal is > 0.0 and <= 1.0)
+                    {
+                        return (int)Math.Round(dblVal * 160.0);
+                    }
+
                     return (int)Math.Round(dblVal);
                 }
             }
@@ -1401,6 +1426,58 @@ public class IdentityAiService : IIdentityAiService
             // Ignore malformed optional geometric signature telemetry.
         }
         return null;
+    }
+
+    internal static int ComputeMinimumValidLiveTextureVariance(byte[] liveFrameBytes)
+    {
+        if (liveFrameBytes is null || liveFrameBytes.Length < 512)
+        {
+            return 0;
+        }
+
+        int startOffset = Math.Min(64, liveFrameBytes.Length / 8);
+        int spanLength = liveFrameBytes.Length - startOffset;
+        int sampleCount = Math.Min(8192, spanLength);
+        if (sampleCount < 256)
+        {
+            return 0;
+        }
+
+        Span<int> histogram = stackalloc int[256];
+        long absDiffSum = 0;
+        int prevByte = liveFrameBytes[startOffset];
+        for (int i = 0; i < sampleCount; i++)
+        {
+            int idx = startOffset + (int)((long)i * spanLength / sampleCount);
+            byte current = liveFrameBytes[idx];
+            histogram[current]++;
+            if (i > 0)
+            {
+                absDiffSum += Math.Abs(current - prevByte);
+            }
+            prevByte = current;
+        }
+
+        double entropy = 0.0;
+        int distinctValues = 0;
+        double invCount = 1.0 / sampleCount;
+        for (int b = 0; b < 256; b++)
+        {
+            int count = histogram[b];
+            if (count == 0) continue;
+            distinctValues++;
+            double p = count * invCount;
+            entropy -= p * Math.Log2(p);
+        }
+
+        double meanAbsDiff = (double)absDiffSum / (sampleCount - 1);
+        if (distinctValues < 16 || entropy < 3.0)
+        {
+            return Math.Clamp((int)Math.Round(entropy * 10.0), 0, 79);
+        }
+
+        double score = 80.0 + (entropy - 3.0) * 18.0 + Math.Min(50.0, meanAbsDiff * 0.5);
+        return Math.Clamp((int)Math.Round(score), 80, 220);
     }
 
     private static AiOcrResponseDto BuildFailureOcrResult(

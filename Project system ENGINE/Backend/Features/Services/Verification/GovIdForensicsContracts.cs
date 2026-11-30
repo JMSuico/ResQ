@@ -250,19 +250,22 @@ public class SharedGovIdForensicsEvaluator(
         }
 
         RoboflowWorkflowDetectionResult? rfDetection = null;
-        try
+        if (_roboflowWorkflowStrategy.IsPhilippineIdWorkflowConfigured)
         {
-            rfDetection = await _roboflowWorkflowStrategy.DetectPhilippineIdAsync(
-                new RoboflowWorkflowImageInput(input.FrontBytes, input.FrontMimeType, input.SelectedIdType),
-                ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Roboflow Philippine ID workflow detection failed; continuing with Claude trained dataset priors.");
+            try
+            {
+                rfDetection = await _roboflowWorkflowStrategy.DetectPhilippineIdAsync(
+                    new RoboflowWorkflowImageInput(input.FrontBytes, input.FrontMimeType, input.SelectedIdType),
+                    ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Roboflow Philippine ID workflow detection failed; continuing with Claude trained dataset priors.");
+            }
         }
 
         string pretrainedDatasetContext = _roboflowWorkflowStrategy.GetPretrainedDatasetPromptContext(
@@ -1615,22 +1618,29 @@ public class ClaudeFaceToGovIdMatchStrategy(
 
         RoboflowWorkflowDetectionResult? rfFaceDetection = null;
         RoboflowWorkflowDetectionResult? rfIdPortraitDetection = null;
-        try
+        if (_roboflowWorkflowStrategy.IsFaceWorkflowConfigured)
         {
-            rfFaceDetection = await _roboflowWorkflowStrategy.DetectFaceAsync(
-                new RoboflowWorkflowImageInput(input.LiveFacialBytes, input.LiveFacialMimeType),
-                ct);
-            rfIdPortraitDetection = await _roboflowWorkflowStrategy.DetectFaceAsync(
-                new RoboflowWorkflowImageInput(input.FrontIdBytes, input.FrontIdMimeType),
-                ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Roboflow face workflow detection failed; continuing with Claude pretrained face dataset priors.");
+            try
+            {
+                Task<RoboflowWorkflowDetectionResult> liveFaceTask = _roboflowWorkflowStrategy.DetectFaceAsync(
+                    new RoboflowWorkflowImageInput(input.LiveFacialBytes, input.LiveFacialMimeType),
+                    ct);
+                Task<RoboflowWorkflowDetectionResult> idFaceTask = _roboflowWorkflowStrategy.DetectFaceAsync(
+                    new RoboflowWorkflowImageInput(input.FrontIdBytes, input.FrontIdMimeType),
+                    ct);
+
+                await Task.WhenAll(liveFaceTask, idFaceTask);
+                rfFaceDetection = await liveFaceTask;
+                rfIdPortraitDetection = await idFaceTask;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Roboflow face workflow detection failed; continuing with Claude pretrained face dataset priors.");
+            }
         }
 
         string faceDatasetContext = _roboflowWorkflowStrategy.GetPretrainedDatasetPromptContext(

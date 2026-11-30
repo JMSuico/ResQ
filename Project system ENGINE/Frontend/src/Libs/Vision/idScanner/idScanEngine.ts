@@ -11,7 +11,11 @@ import { autoCanny, Point2D } from './cannyHough';
 import { rgbaToGrayscale } from './binarize';
 import { findCardQuad } from './contour';
 import { GovernmentIdCategory } from './idSpecs';
-import { evaluateCardPresenceGate, CardPresenceEvaluation } from './cardPresenceGate';
+import {
+  evaluateCardPresenceGate,
+  CardPresenceEvaluation,
+  analyzeOutsideFaceDocumentSignals
+} from './cardPresenceGate';
 import {
   rgbaToYCbCr,
   segmentSkinMask,
@@ -333,15 +337,27 @@ const downsampleRgbaNearest = (
   return { width: dstW, height: dstH, data: out };
 };
 
-const isClearPortraitSelfieWithoutCardStructure = (imageData: ImageData): boolean => {
+interface PortraitSelfieAssessment {
+  readonly isFaceDetectedWithoutCard: boolean;
+  readonly isUnambiguousCloseUpSelfie: boolean;
+}
+
+const assessPortraitSelfieWithoutCardStructure = (
+  imageData: ImageData
+): PortraitSelfieAssessment => {
+  const noSelfie: PortraitSelfieAssessment = {
+    isFaceDetectedWithoutCard: false,
+    isUnambiguousCloseUpSelfie: false
+  };
+
   const { width, height, data } = imageData;
   if (width < 40 || height < 40) {
-    return false;
+    return noSelfie;
   }
 
   const totalPixels = width * height;
   if (data.length < totalPixels * 4) {
-    return false;
+    return noSelfie;
   }
 
   // Pre-screen skin ratio directly in RGBA before allocating YCbCr/Canny/Hough/Haar buffers
@@ -351,7 +367,7 @@ const isClearPortraitSelfieWithoutCardStructure = (imageData: ImageData): boolea
     : Math.max(1, Math.floor(totalPixels / BLANK_CHECK_MAX_SAMPLES));
   const quickSkinRatio = estimateQuickRgbaSkinRatio(data, totalPixels, stride);
   if (quickSkinRatio < (isSmallFrame ? 0.085 : 0.075)) {
-    return false;
+    return noSelfie;
   }
 
   const target = isSmallFrame
@@ -363,7 +379,7 @@ const isClearPortraitSelfieWithoutCardStructure = (imageData: ImageData): boolea
   const moments = computeSpatialMoments(skinMask, target.width, target.height);
   const skinRatio = moments.m00 / Math.max(1, target.width * target.height);
   if (skinRatio < 0.09 || moments.majorAxis < 35) {
-    return false;
+    return noSelfie;
   }
 
   const gray = rgbaToGrayscale(target.data, target.width, target.height);
@@ -385,11 +401,45 @@ const isClearPortraitSelfieWithoutCardStructure = (imageData: ImageData): boolea
     false
   );
 
-  return (
+  const isFaceDetectedWithoutCard =
     cardPresence.status === 'FACE_DETECTED' &&
     cardPresence.isDominantFace &&
-    !cardPresence.hasCardStructure
+    !cardPresence.hasCardStructure;
+
+  if (!isFaceDetectedWithoutCard) {
+    return noSelfie;
+  }
+
+  const outsideSignals = analyzeOutsideFaceDocumentSignals(
+    gray,
+    edges,
+    target.width,
+    target.height,
+    cardPresence.faceBox
   );
+  const hasZeroTextBarcodeBandsOutsideFace =
+    outsideSignals.printedTextBandRows === 0 &&
+    outsideSignals.activeDocumentBlocks === 0;
+
+  const isUnambiguousCloseUpSelfie =
+    quadResult === null &&
+    cardPresence.faceAreaRatio >= 0.34 &&
+    outsideSignals.nonFaceStrokeDensity < 0.006 &&
+    !outsideSignals.hasRectangularDocumentBandSignals &&
+    hasZeroTextBarcodeBandsOutsideFace;
+
+  return {
+    isFaceDetectedWithoutCard,
+    isUnambiguousCloseUpSelfie
+  };
+};
+
+const isClearPortraitSelfieWithoutCardStructure = (
+  imageData: ImageData,
+  precomputed?: PortraitSelfieAssessment
+): boolean => {
+  const assessment = precomputed ?? assessPortraitSelfieWithoutCardStructure(imageData);
+  return assessment.isUnambiguousCloseUpSelfie;
 };
 
 /**
@@ -464,10 +514,16 @@ export const runDualSideRegistrationPreflight = (
     };
   }
 
-  if (
-    isClearPortraitSelfieWithoutCardStructure(frontImageData) ||
-    isClearPortraitSelfieWithoutCardStructure(backImageData)
-  ) {
+  const frontSelfieAssessment = assessPortraitSelfieWithoutCardStructure(frontImageData);
+  const backSelfieAssessment = assessPortraitSelfieWithoutCardStructure(backImageData);
+  const bothSidesAreSelfies =
+    frontSelfieAssessment.isFaceDetectedWithoutCard &&
+    backSelfieAssessment.isFaceDetectedWithoutCard;
+  const singleSideUnambiguousSelfie =
+    isClearPortraitSelfieWithoutCardStructure(frontImageData, frontSelfieAssessment) ||
+    isClearPortraitSelfieWithoutCardStructure(backImageData, backSelfieAssessment);
+
+  if (bothSidesAreSelfies || singleSideUnambiguousSelfie) {
     return {
       passed: false,
       errorCode: 'NON_ID_DOCUMENT',

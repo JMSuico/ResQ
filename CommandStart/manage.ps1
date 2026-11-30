@@ -78,6 +78,148 @@ function Test-NoMergeConflicts {
     return $true
 }
 
+# --- Fresh Clone AI Key Synchronization & Provisioning (Gitignored Local Files Only) ---
+function Test-IsPlaceholderKey {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $true }
+    $t = $Value.Trim()
+    return $t.StartsWith("YOUR_", [System.StringComparison]::OrdinalIgnoreCase) -or
+           $t.StartsWith("REPLACE_WITH_", [System.StringComparison]::OrdinalIgnoreCase) -or
+           ($t.Length -ge 2 -and $t.StartsWith("<") -and $t.EndsWith(">"))
+}
+
+function Read-JsonConfigSafe {
+    param([string]$Path)
+    if (-not (Test-Path $Path -PathType Leaf)) { return @{} }
+    try {
+        $raw = Get-Content -Path $Path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
+        $parsed = $raw | ConvertFrom-Json
+        $out = @{}
+        foreach ($prop in $parsed.PSObject.Properties) {
+            $inner = @{}
+            if ($null -ne $prop.Value -and $prop.Value -is [PSCustomObject]) {
+                foreach ($sub in $prop.Value.PSObject.Properties) {
+                    $inner[$sub.Name] = $sub.Value
+                }
+                $out[$prop.Name] = $inner
+            } else {
+                $out[$prop.Name] = $prop.Value
+            }
+        }
+        return $out
+    } catch {
+        return @{}
+    }
+}
+
+function Sync-AndCheckAiKeys {
+    param([switch]$InteractivePrompt)
+
+    $rootLocalPath = Join-Path $BackendDir "appsettings.Local.json"
+    $dockerLocalPath = Join-Path $BackendDir "LocalConfig\appsettings.Local.json"
+    $envFilePath = Join-Path $RootDir ".env"
+
+    $rootCfg = Read-JsonConfigSafe -Path $rootLocalPath
+    $dockerCfg = Read-JsonConfigSafe -Path $dockerLocalPath
+
+    $envClaude = [Environment]::GetEnvironmentVariable("ANTHROPIC_API_KEY")
+    if (Test-IsPlaceholderKey $envClaude) { $envClaude = [Environment]::GetEnvironmentVariable("Claude__ApiKey") }
+    if (Test-IsPlaceholderKey $envClaude) { $envClaude = [Environment]::GetEnvironmentVariable("CLAUDE_API_KEY") }
+
+    $envRoboflow = [Environment]::GetEnvironmentVariable("ROBOFLOW_API_KEY")
+    if (Test-IsPlaceholderKey $envRoboflow) { $envRoboflow = [Environment]::GetEnvironmentVariable("Roboflow__ApiKey") }
+
+    $dotEnvClaude = ""
+    $dotEnvRoboflow = ""
+    if (Test-Path $envFilePath -PathType Leaf) {
+        foreach ($line in (Get-Content -Path $envFilePath -Encoding UTF8)) {
+            if ($line -match '^\s*ANTHROPIC_API_KEY\s*=\s*(.+)$') { $dotEnvClaude = $Matches[1].Trim().Trim('"').Trim("'") }
+            if ($line -match '^\s*ROBOFLOW_API_KEY\s*=\s*(.+)$') { $dotEnvRoboflow = $Matches[1].Trim().Trim('"').Trim("'") }
+        }
+    }
+
+    $claudeKey = ""
+    foreach ($candidate in @(
+        $envClaude,
+        $dotEnvClaude,
+        $(if ($rootCfg.ContainsKey("Claude") -and $rootCfg["Claude"].ContainsKey("ApiKey")) { [string]$rootCfg["Claude"]["ApiKey"] } else { "" }),
+        $(if ($dockerCfg.ContainsKey("Claude") -and $dockerCfg["Claude"].ContainsKey("ApiKey")) { [string]$dockerCfg["Claude"]["ApiKey"] } else { "" })
+    )) {
+        if (-not (Test-IsPlaceholderKey $candidate)) { $claudeKey = $candidate.Trim(); break }
+    }
+
+    $roboflowKey = ""
+    foreach ($candidate in @(
+        $envRoboflow,
+        $dotEnvRoboflow,
+        $(if ($rootCfg.ContainsKey("Roboflow") -and $rootCfg["Roboflow"].ContainsKey("ApiKey")) { [string]$rootCfg["Roboflow"]["ApiKey"] } else { "" }),
+        $(if ($dockerCfg.ContainsKey("Roboflow") -and $dockerCfg["Roboflow"].ContainsKey("ApiKey")) { [string]$dockerCfg["Roboflow"]["ApiKey"] } else { "" })
+    )) {
+        if (-not (Test-IsPlaceholderKey $candidate)) { $roboflowKey = $candidate.Trim(); break }
+    }
+
+    if ($InteractivePrompt) {
+        Write-Header "AI VISION KEYS SETUP (GITIGNORED LOCAL CONFIG)"
+        if (-not [string]::IsNullOrWhiteSpace($claudeKey)) {
+            Write-Success "Existing Claude API key detected (length $($claudeKey.Length)). Press ENTER to keep it."
+        }
+        $inputClaude = (Read-Host "Enter Anthropic Claude API Key (sk-ant-...) [ENTER to keep/skip]").Trim()
+        if (-not (Test-IsPlaceholderKey $inputClaude)) { $claudeKey = $inputClaude }
+
+        if (-not [string]::IsNullOrWhiteSpace($roboflowKey)) {
+            Write-Success "Existing Roboflow API key detected (length $($roboflowKey.Length)). Press ENTER to keep it."
+        }
+        $inputRoboflow = (Read-Host "Enter Roboflow API Key (optional, for philippine-ids / person-faces/5 / accident CV) [ENTER to skip]").Trim()
+        if (-not (Test-IsPlaceholderKey $inputRoboflow)) { $roboflowKey = $inputRoboflow }
+    }
+
+    # Sync non-empty keys into both Backend\appsettings.Local.json and Backend\LocalConfig\appsettings.Local.json (both gitignored)
+    foreach ($targetPath in @($rootLocalPath, $dockerLocalPath)) {
+        $existing = Read-JsonConfigSafe -Path $targetPath
+        $changed = $false
+        if (-not [string]::IsNullOrWhiteSpace($claudeKey)) {
+            if (-not $existing.ContainsKey("Claude")) { $existing["Claude"] = @{} }
+            if ([string]$existing["Claude"]["ApiKey"] -ne $claudeKey) {
+                $existing["Claude"]["ApiKey"] = $claudeKey
+                $changed = $true
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($roboflowKey)) {
+            if (-not $existing.ContainsKey("Roboflow")) { $existing["Roboflow"] = @{} }
+            if ([string]$existing["Roboflow"]["ApiKey"] -ne $roboflowKey) {
+                $existing["Roboflow"]["ApiKey"] = $roboflowKey
+                $changed = $true
+            }
+        }
+        if ($changed) {
+            $parentDir = Split-Path -Parent $targetPath
+            if (-not (Test-Path $parentDir)) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
+            $existing | ConvertTo-Json -Depth 6 | Set-Content -Path $targetPath -Encoding UTF8
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($claudeKey)) {
+        Write-Warn "Claude API key is NOT configured on this laptop (appsettings.Local.json / .env / ANTHROPIC_API_KEY are gitignored per PC)."
+        Write-Warn "Gov-ID OCR and Facial Verification will fall back to Manual Review until provisioned. Run: .\start.ps1 setup-keys"
+        if ([Environment]::UserInteractive -and -not $InteractivePrompt) {
+            $reply = (Read-Host "Would you like to paste your Claude API key now for this PC? (y/N)").Trim()
+            if ($reply -match '^[yY]') {
+                Sync-AndCheckAiKeys -InteractivePrompt
+                return
+            }
+        }
+    } else {
+        Write-Success "Claude AI key synchronized cleanly across local & Docker configs."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($roboflowKey)) {
+        Write-Warn "Roboflow API key is unset on this laptop; Claude Vision priors remain active, or run '.\start.ps1 setup-keys' to add a Roboflow key."
+    } else {
+        Write-Success "Roboflow API key synchronized cleanly."
+    }
+}
+
 # --- Fresh Clone Dependency & Environment Detection ---
 function Ensure-Prerequisites {
     Write-Info "Checking development runtime prerequisites..."
@@ -194,6 +336,8 @@ function Start-AllEngines {
         return
     }
 
+    Sync-AndCheckAiKeys
+
     # Stop any existing processes first to avoid port collisions
     Stop-PortProcesses
 
@@ -233,6 +377,13 @@ function Start-AllEngines {
 
     Write-Info "Verifying active portal endpoints..."
     Start-Sleep -Seconds 2
+
+    try {
+        $aiStatus = Invoke-RestMethod -Uri "http://127.0.0.1:1999/api/identity/ai-status" -TimeoutSec 5
+        Write-Info "Backend AI Status -> ClaudeConfigured=$($aiStatus.claudeConfigured), RoboflowConfigured=$($aiStatus.roboflowConfigured)"
+    } catch {
+        Write-Warn "Could not verify /api/identity/ai-status yet; check Backend terminal once ready."
+    }
 
     Write-Host "`n================================================================================" -ForegroundColor Cyan
     Write-Host "                ACTIVE ECOSYSTEM RUNTIME PORTALS                              " -ForegroundColor Green
@@ -751,6 +902,8 @@ function Invoke-DockerUpBuild {
         return
     }
 
+    Sync-AndCheckAiKeys
+
     Push-Location $RootDir
     try {
         Write-Info "Building and starting Docker Compose services..."
@@ -1088,6 +1241,9 @@ if ($Action) {
         "dev"                               { Start-AllEngines }
         "-dev"                              { Start-AllEngines }
         "stop"                              { Stop-PortProcesses }
+        "setup-keys"                        { Sync-AndCheckAiKeys -InteractivePrompt }
+        "setupkeys"                         { Sync-AndCheckAiKeys -InteractivePrompt }
+        "keys"                              { Sync-AndCheckAiKeys -InteractivePrompt }
         "status"                            { Show-SystemStatus }
         "migrate"                           { Manage-DatabaseMigrations }
         "addmigration"                      { Invoke-AddMigration -MigrationArgs $RemainingArgs }
