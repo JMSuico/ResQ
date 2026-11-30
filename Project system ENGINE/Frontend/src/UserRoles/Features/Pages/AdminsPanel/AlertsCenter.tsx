@@ -30,7 +30,8 @@ import {
   Dropdown,
   TableCardToggle,
   ViewMode,
-  ImageLightboxModal
+  ImageLightboxModal,
+  AuthenticatedImage
 } from '@/Shared';
 import { usePagination, useTableDraggable, useDebounce, useValueRefreshAuto } from '@/Hooks';
 import { AdminButton } from './Shared/AdminButton';
@@ -423,7 +424,7 @@ export const AlertsCenter: FC = () => {
                     <td className="py-3.5 px-4 w-20">
                       <div className="w-14 h-11 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 overflow-hidden relative flex items-center justify-center">
                         {a.imageUrl ? (
-                          <img
+                          <AuthenticatedImage
                             src={a.imageUrl}
                             alt="Alert media"
                             onClick={() => setLightboxImageUrl(a.imageUrl || null)}
@@ -545,7 +546,7 @@ export const AlertsCenter: FC = () => {
 
               {a.imageUrl && (
                 <div className="w-full h-32 rounded-xl overflow-hidden border border-[#670626]/20">
-                  <img
+                  <AuthenticatedImage
                     src={a.imageUrl}
                     alt="Alert"
                     onClick={() => setLightboxImageUrl(a.imageUrl || null)}

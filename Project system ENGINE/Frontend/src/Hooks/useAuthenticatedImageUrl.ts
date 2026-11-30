@@ -11,7 +11,7 @@ interface CachedObjectUrl {
   objectUrl: string;
 }
 
-const getAuthHeaders = (): Record<string, string> => {
+export const getAuthenticatedMediaHeaders = (): Record<string, string> => {
   const token = getAuthToken();
   return token
     ? {
@@ -26,7 +26,7 @@ const isDirectPassthroughUrl = (url: string): boolean =>
   url.startsWith('blob:') ||
   ((url.startsWith('http://') || url.startsWith('https://')) && !url.includes('/api/'));
 
-const buildAuthenticatedFetchUrl = (rawUrl: string, cacheKey?: number | string): string => {
+export const buildAuthenticatedMediaUrl = (rawUrl: string, cacheKey?: number | string): string => {
   const baseUrl = getApiBaseUrl();
   const resolvedBase = rawUrl.startsWith('/') && baseUrl ? `${baseUrl}${rawUrl}` : rawUrl;
   if (cacheKey === undefined || cacheKey === '') {
@@ -57,14 +57,14 @@ export const useAuthenticatedImageUrl = (
 
     const controller = new AbortController();
     let activeObjectUrl: string | null = null;
-    const fetchUrl = buildAuthenticatedFetchUrl(trimmedUrl, cacheKey);
+    const fetchUrl = buildAuthenticatedMediaUrl(trimmedUrl, cacheKey);
 
     const loadAuthenticatedImage = async (): Promise<void> => {
       try {
         const response = await fetch(fetchUrl, {
           method: 'GET',
           credentials: 'include',
-          headers: getAuthHeaders(),
+          headers: getAuthenticatedMediaHeaders(),
           signal: controller.signal
         });
 

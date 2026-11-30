@@ -35,6 +35,7 @@ import {
 } from '@/Endpoints/analyticsApi';
 import { requestJson } from '@/Endpoints/apiClient';
 import { ImageLightboxModal } from '@/Shared/ImageLightboxModal';
+import { AuthenticatedImage } from '@/Shared';
 import { SearchBar } from '@/Shared/SearchBar';
 import { TableCardToggle, useTableCardView } from '@/Shared/TableCardToggle';
 import { BarGraphChart, BarGraphItem, HeatmapChart } from '@/Shared';
@@ -967,8 +968,9 @@ export const MyReportsHistory: React.FC = () => {
                         onClick={() => setLightboxImageUrl(r.imageUrl || null)}
                         className="group relative w-24 h-24 rounded-xl overflow-hidden border border-[#670626]/25 hover:border-[#670626] transition-all shadow-sm block cursor-pointer"
                       >
-                        <img
+                        <AuthenticatedImage
                           src={r.imageUrl}
+                          cacheKey={r.id}
                           alt="Incident scene capture"
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                         />

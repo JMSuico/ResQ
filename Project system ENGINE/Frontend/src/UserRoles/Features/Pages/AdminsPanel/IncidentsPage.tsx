@@ -29,6 +29,7 @@ import {
   XCircle
 } from 'lucide-react';
 import { getAllReports, updateReportSeverity, ReportItem } from '@/Endpoints/reportsApi';
+import { AuthenticatedImage } from '@/Shared';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import {
   getDutyRoster,
@@ -896,8 +897,9 @@ export const IncidentsPage: FC = () => {
                       <td className="py-3.5 px-4 w-20">
                         <div className="w-14 h-11 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 overflow-hidden relative flex items-center justify-center">
                           {mediaSrc ? (
-                            <img
+                            <AuthenticatedImage
                               src={mediaSrc}
+                              cacheKey={inc.id}
                               alt="Incident capture"
                               className="w-full h-full object-cover"
                             />
@@ -1127,7 +1129,7 @@ export const IncidentsPage: FC = () => {
                 <div className={`${CLAY_WELL} p-3 flex items-center gap-3`}>
                   <div className="w-16 h-12 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 flex items-center justify-center font-mono text-xs text-[#A83B4D] overflow-hidden flex-shrink-0">
                     {mediaSrc ? (
-                      <img src={mediaSrc} alt="Capture" className="w-full h-full object-cover" />
+                      <AuthenticatedImage src={mediaSrc} cacheKey={inc.id} alt="Capture" className="w-full h-full object-cover" />
                     ) : (
                       <div className="flex flex-col items-center justify-center text-xs">
                         <Camera className="w-4 h-4 mb-0.5" />

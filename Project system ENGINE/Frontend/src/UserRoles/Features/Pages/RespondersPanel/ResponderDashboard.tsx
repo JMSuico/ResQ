@@ -42,7 +42,8 @@ import {
   Dropdown,
   LinearCurveyChart,
   BarGraphChart,
-  HeatmapChart
+  HeatmapChart,
+  AuthenticatedImage
 } from '@/Shared';
 import {
   useGpsLocation,
@@ -2031,8 +2032,9 @@ export const ResponderDashboard: React.FC = () => {
             <div className="rounded-xl overflow-hidden border border-[#670626]/20 bg-[#4A041A]">
               {selectedIncident.imageUrl &&
               !selectedIncident.imageUrl.toLowerCase().includes('unsplash.com') ? (
-                <img
+                <AuthenticatedImage
                   src={selectedIncident.imageUrl}
+                  cacheKey={selectedIncident.id}
                   alt="Incident Evidence"
                   className="w-full h-48 object-cover"
                 />

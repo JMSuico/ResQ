@@ -34,6 +34,7 @@ import {
   ReportItem,
   TaggedColleagueItem
 } from '@/Endpoints/reportsApi';
+import { AuthenticatedImage } from '@/Shared';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { getPcrRecords, PatientCareRecord } from '@/Endpoints/responderOpsApi';
 import { requestJson } from '@/Endpoints/apiClient';
@@ -1010,7 +1011,7 @@ export const SubmittedReportsPage: FC = () => {
                             }}
                             className="relative rounded-lg overflow-hidden border border-[#670626]/25 hover:border-[#670626] transition-all cursor-pointer"
                           >
-                            <img
+                            <AuthenticatedImage
                               src={r.evidencePhotos[0].url}
                               alt="Evidence"
                               className="w-11 h-11 object-cover"
@@ -1427,7 +1428,7 @@ export const SubmittedReportsPage: FC = () => {
                       onClick={() => openLightbox(selectedReport.evidencePhotos, idx)}
                       className="rounded-xl overflow-hidden border border-[#670626]/20 hover:border-[#670626] cursor-pointer bg-[#E9D9D0]"
                     >
-                      <img
+                      <AuthenticatedImage
                         src={photo.url}
                         alt={`Evidence ${idx + 1}`}
                         className="w-full h-28 object-cover"
