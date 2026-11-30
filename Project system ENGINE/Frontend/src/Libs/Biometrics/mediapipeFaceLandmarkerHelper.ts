@@ -14,13 +14,24 @@ export interface MediaPipeLivePoseMetrics {
   readonly isBlinking: boolean;
 }
 
+const MAX_LOAD_RETRIES = 5;
+const RETRY_COOLDOWN_MS = 2000;
+
 let landmarkerPromise: Promise<FaceLandmarker | null> | null = null;
 let landmarkerInstance: FaceLandmarker | null = null;
 let loadAttempted = false;
+let failedLoadAttempts = 0;
+let lastFailureTimestampMs = 0;
 
 export const ensureMediaPipeFaceLandmarker = async (): Promise<FaceLandmarker | null> => {
   if (landmarkerInstance) return landmarkerInstance;
-  if (typeof window === 'undefined' || loadAttempted) return landmarkerPromise;
+  if (typeof window === 'undefined') return null;
+  if (loadAttempted && landmarkerPromise) return landmarkerPromise;
+  if (failedLoadAttempts >= MAX_LOAD_RETRIES) return null;
+  if (lastFailureTimestampMs > 0 && Date.now() - lastFailureTimestampMs < RETRY_COOLDOWN_MS) {
+    return null;
+  }
+
   loadAttempted = true;
 
   landmarkerPromise = (async (): Promise<FaceLandmarker | null> => {
@@ -40,6 +51,8 @@ export const ensureMediaPipeFaceLandmarker = async (): Promise<FaceLandmarker | 
         outputFacialTransformationMatrixes: true
       });
       landmarkerInstance = instance;
+      failedLoadAttempts = 0;
+      lastFailureTimestampMs = 0;
       return instance;
     } catch {
       try {
@@ -58,8 +71,14 @@ export const ensureMediaPipeFaceLandmarker = async (): Promise<FaceLandmarker | 
           outputFacialTransformationMatrixes: true
         });
         landmarkerInstance = cpuInstance;
+        failedLoadAttempts = 0;
+        lastFailureTimestampMs = 0;
         return cpuInstance;
       } catch {
+        loadAttempted = false;
+        landmarkerPromise = null;
+        failedLoadAttempts += 1;
+        lastFailureTimestampMs = Date.now();
         return null;
       }
     }
@@ -143,7 +162,7 @@ export const evaluateMediaPipeVideoFrame = (
       pitchDeg = Number((((midY - nose.y) / faceHeight) * 70.0).toFixed(1));
     }
 
-    const isBlinking = avgEar < 0.19 || blinkBlend >= 0.45;
+    const isBlinking = avgEar < 0.21 || blinkBlend >= 0.38;
     return {
       detected: true,
       yawDeg: Math.max(-45, Math.min(45, yawDeg)),

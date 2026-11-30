@@ -121,6 +121,7 @@ services:
       Claude__FallbackModel: ${CLAUDE_FALLBACK_MODEL:-claude-haiku-4-5-20251001}
       Claude__IncidentVisionModel: ${CLAUDE_INCIDENT_VISION_MODEL:-claude-haiku-4-5-20251001}
       Claude__Endpoint: ${CLAUDE_ENDPOINT:-https://api.anthropic.com/v1/messages}
+      Claude__TimeoutSeconds: ${CLAUDE_TIMEOUT_SECONDS:-30}
       Roboflow__ApiUrl: ${ROBOFLOW_API_URL:-https://serverless.roboflow.com}
       Roboflow__ModelId: ${ROBOFLOW_MODEL_ID:-accident-and-non-accident-label-image-dataset/14}
       Roboflow__WorkspaceName: ${ROBOFLOW_WORKSPACE_NAME:-}
@@ -132,6 +133,7 @@ services:
       Roboflow__IdClasses: ${ROBOFLOW_ID_CLASSES:-driver, postal, umid}
       Roboflow__UseWorkflowCache: ${ROBOFLOW_USE_CACHE:-true}
       Roboflow__WorkflowCacheTtlMinutes: ${ROBOFLOW_CACHE_TTL_MINUTES:-15}
+      Roboflow__UsePythonInferenceSdk: ${ROBOFLOW_USE_PYTHON_SDK:-false}
       VerificationTokens__HmacSecret: ${VERIFICATION_HMAC_SECRET:-RESQTRACK-V2-TOKEN-HMAC-SHA256-DEV-SIGNING-KEY-2026-KATIPUNAN-7109}
       Cors__AllowedOrigins: ${ALLOWED_ORIGINS:-}
     extra_hosts:
@@ -141,6 +143,12 @@ services:
     volumes:
       - "./Project system ENGINE/Backend/server-data/uploads:/app/server-data/uploads"
       - "./Project system ENGINE/Backend/LocalConfig:/app/LocalConfig:ro"
+    healthcheck:
+      test: ["CMD", "/opt/roboflow-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:1999/api/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+      start_period: 15s
     depends_on:
       resqtrack-db-primary:
         condition: service_healthy
@@ -175,7 +183,8 @@ services:
       - "./Project system ENGINE/Frontend/tailwind.config.cjs:/app/tailwind.config.cjs"
       - "./Project system ENGINE/Frontend/postcss.config.cjs:/app/postcss.config.cjs"
     depends_on:
-      - resqtrack-backend
+      resqtrack-backend:
+        condition: service_healthy
     networks:
       - resqtrack-network
 
@@ -205,7 +214,8 @@ services:
       - "./Project system ENGINE/Frontend/tailwind.config.cjs:/app/tailwind.config.cjs"
       - "./Project system ENGINE/Frontend/postcss.config.cjs:/app/postcss.config.cjs"
     depends_on:
-      - resqtrack-backend
+      resqtrack-backend:
+        condition: service_healthy
     networks:
       - resqtrack-network
 
@@ -235,7 +245,8 @@ services:
       - "./Project system ENGINE/Frontend/tailwind.config.cjs:/app/tailwind.config.cjs"
       - "./Project system ENGINE/Frontend/postcss.config.cjs:/app/postcss.config.cjs"
     depends_on:
-      - resqtrack-backend
+      resqtrack-backend:
+        condition: service_healthy
     networks:
       - resqtrack-network
 

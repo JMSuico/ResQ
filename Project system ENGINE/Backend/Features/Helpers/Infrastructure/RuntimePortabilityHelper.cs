@@ -4,12 +4,84 @@
 
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.Extensions.FileProviders;
 
 namespace Backend.Features.Helpers.Infrastructure;
 
 public static class RuntimePortabilityHelper
 {
     private const string FallbackListenUrl = "http://0.0.0.0:1999";
+
+    private static readonly string[] LocalConfigRelativeCandidates =
+    [
+        "appsettings.Local.json",
+        Path.Combine("LocalConfig", "appsettings.Local.json"),
+        Path.Combine("Project system ENGINE", "Backend", "appsettings.Local.json"),
+        Path.Combine("Project system ENGINE", "Backend", "LocalConfig", "appsettings.Local.json")
+    ];
+
+    /// <summary>
+    /// Discovers optional local configuration JSON files across the provided start paths and up to 5 parent directories,
+    /// deduplicating by full path so local developer overrides load reliably regardless of launch working directory.
+    /// </summary>
+    public static void AddOptionalLocalConfigFiles(IConfigurationBuilder configBuilder, params string[] probeStartPaths)
+    {
+        ArgumentNullException.ThrowIfNull(configBuilder);
+        if (probeStartPaths is null || probeStartPaths.Length == 0)
+        {
+            return;
+        }
+
+        StringComparer pathComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        HashSet<string> addedPaths = new(pathComparer);
+
+        foreach (string startPath in probeStartPaths)
+        {
+            if (string.IsNullOrWhiteSpace(startPath))
+            {
+                continue;
+            }
+
+            List<string> directoryChain = [];
+            string? current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(startPath));
+            for (int depth = 0; depth <= 5 && !string.IsNullOrEmpty(current); depth++)
+            {
+                directoryChain.Add(current);
+                current = Directory.GetParent(current)?.FullName;
+            }
+
+            // Add outer ancestor configs first so closer/more-specific local configs take precedence.
+            for (int i = directoryChain.Count - 1; i >= 0; i--)
+            {
+                string directory = directoryChain[i];
+                foreach (string relativeCandidate in LocalConfigRelativeCandidates)
+                {
+                    string fullPath = Path.GetFullPath(Path.Combine(directory, relativeCandidate));
+                    if (Directory.Exists(fullPath) || !File.Exists(fullPath) || !addedPaths.Add(fullPath))
+                    {
+                        continue;
+                    }
+
+                    string? parentDir = Path.GetDirectoryName(fullPath);
+                    string fileName = Path.GetFileName(fullPath);
+                    if (!string.IsNullOrEmpty(parentDir) && !string.IsNullOrEmpty(fileName))
+                    {
+                        configBuilder.AddJsonFile(
+                            provider: new PhysicalFileProvider(parentDir),
+                            path: fileName,
+                            optional: true,
+                            reloadOnChange: true);
+                    }
+                    else
+                    {
+                        configBuilder.AddJsonFile(fullPath, optional: true, reloadOnChange: true);
+                    }
+                }
+            }
+        }
+    }
 
     /// <summary>
     /// Loads key=value entries from an optional .env file in the current directory or parent workspace directories

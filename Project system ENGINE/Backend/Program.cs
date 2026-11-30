@@ -35,19 +35,11 @@ if (File.Exists(mountedUserSecretsPath))
 {
     builder.Configuration.AddJsonFile(mountedUserSecretsPath, optional: true, reloadOnChange: true);
 }
-string[] localConfigPaths =
-[
-    "appsettings.Local.json",
-    Path.Combine("LocalConfig", "appsettings.Local.json")
-];
-foreach (string localConfigRelativePath in localConfigPaths)
-{
-    string localConfigFullPath = Path.Combine(builder.Environment.ContentRootPath, localConfigRelativePath);
-    if (!Directory.Exists(localConfigFullPath) && File.Exists(localConfigFullPath))
-    {
-        builder.Configuration.AddJsonFile(localConfigRelativePath, optional: true, reloadOnChange: true);
-    }
-}
+RuntimePortabilityHelper.AddOptionalLocalConfigFiles(
+    builder.Configuration,
+    builder.Environment.ContentRootPath,
+    Directory.GetCurrentDirectory(),
+    AppContext.BaseDirectory);
 builder.Configuration.AddEnvironmentVariables();
 
 // Honor explicit --urls / ASPNETCORE_URLS / PORT when set, otherwise bind Kestrel to 0.0.0.0:1999 for localhost + LAN/Docker access
@@ -266,6 +258,12 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     var ddlLogger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    bool claudeConfigured = scope.ServiceProvider.GetRequiredService<IClaudeMessagesClient>().IsConfigured;
+    bool roboflowConfigured = scope.ServiceProvider.GetRequiredService<IRoboflowWorkflowStrategy>().IsConfigured;
+    ddlLogger.LogInformation(
+        "AI Vision configuration status: ClaudeConfigured={ClaudeConfigured}, RoboflowConfigured={RoboflowConfigured}.",
+        claudeConfigured,
+        roboflowConfigured);
     try
     {
         await StartupSchemaReconciler.ReconcileAsync(db, ddlLogger);

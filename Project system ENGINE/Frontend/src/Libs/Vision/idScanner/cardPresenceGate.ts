@@ -27,6 +27,254 @@ export interface CardPresenceEvaluation {
   readonly reason?: string;
 }
 
+export interface OutsideFaceDocumentSignals {
+  readonly nonFaceStrokeDensity: number;
+  readonly printedTextBandRows: number;
+  readonly printedTextBandDensity: number;
+  readonly activeDocumentBlocks: number;
+  readonly totalNonFaceTransitions: number;
+  readonly hasPrintedDocumentBands: boolean;
+  readonly hasRectangularDocumentBandSignals: boolean;
+}
+
+const isSharpLumaContrastStep = (gray: Float32Array, idx: number): boolean => {
+  const diff1 = Math.abs(gray[idx] - gray[idx - 1]);
+  const diff2 = Math.abs(gray[idx] - gray[idx - 2]);
+  return diff1 >= 28 || (diff2 >= 38 && diff1 >= 14);
+};
+
+/**
+ * Checks whether an oversized detected face box actually swallowed a warm-toned ID card
+ * (low contiguous skin fill or dense printed horizontal text/QR rows inside the box).
+ */
+const hasPrintedCardSignalsInsideFaceBox = (
+  gray: Float32Array,
+  edges: Uint8Array,
+  skinMask: Uint8Array,
+  width: number,
+  height: number,
+  faceBox: RoiRect
+): boolean => {
+  const startX = Math.max(0, Math.floor(faceBox.x));
+  const endX = Math.min(width, Math.ceil(faceBox.x + faceBox.w));
+  const startY = Math.max(0, Math.floor(faceBox.y));
+  const endY = Math.min(height, Math.ceil(faceBox.y + faceBox.h));
+  if (endX - startX < 24 || endY - startY < 24) {
+    return false;
+  }
+
+  let boxSamples = 0;
+  let boxSkinHits = 0;
+  let insideHighTransitionRows = 0;
+
+  for (let py = startY; py < endY; py += 2) {
+    const rowOffset = py * width;
+    let rowSamples = 0;
+    let rowEdgeHits = 0;
+    let rowEdgeTransitions = 0;
+    let rowContrastTransitions = 0;
+    let prevEdge = 0;
+    let prevContrastActive = false;
+
+    for (let px = startX; px < endX; px += 1) {
+      const idx = rowOffset + px;
+      boxSamples += 1;
+      rowSamples += 1;
+      if (skinMask[idx] > 0) {
+        boxSkinHits += 1;
+      }
+
+      const edgeVal = edges[idx] > 0 ? 1 : 0;
+      if (edgeVal === 1) {
+        rowEdgeHits += 1;
+        if (prevEdge === 0) {
+          rowEdgeTransitions += 1;
+        }
+      }
+      prevEdge = edgeVal;
+
+      if (px - startX >= 2 && px >= 2) {
+        const contrastActive = isSharpLumaContrastStep(gray, idx);
+        if (contrastActive && !prevContrastActive) {
+          rowContrastTransitions += 1;
+        }
+        prevContrastActive = contrastActive;
+      }
+    }
+
+    if (rowSamples >= 24) {
+      const rowEdgeDensity = rowEdgeHits / rowSamples;
+      const effectiveRowTransitions = Math.max(rowEdgeTransitions, rowContrastTransitions);
+      if (effectiveRowTransitions >= 9 && rowEdgeDensity >= 0.055) {
+        insideHighTransitionRows += 1;
+      }
+    }
+  }
+
+  const skinCoverageInBox = boxSamples > 0 ? boxSkinHits / boxSamples : 1;
+  return skinCoverageInBox < 0.20 || insideHighTransitionRows >= 8;
+};
+
+/**
+ * Measures printed horizontal text, barcode, QR, and rectangular document structure signals
+ * outside an optional detected face bounding box.
+ */
+export const analyzeOutsideFaceDocumentSignals = (
+  gray: Float32Array,
+  edges: Uint8Array,
+  width: number,
+  height: number,
+  faceBox: RoiRect | null
+): OutsideFaceDocumentSignals => {
+  const totalPixels = width * height;
+  if (
+    totalPixels <= 0 ||
+    width < 4 ||
+    height < 4 ||
+    gray.length < totalPixels ||
+    edges.length < totalPixels
+  ) {
+    return {
+      nonFaceStrokeDensity: 0,
+      printedTextBandRows: 0,
+      printedTextBandDensity: 0,
+      activeDocumentBlocks: 0,
+      totalNonFaceTransitions: 0,
+      hasPrintedDocumentBands: false,
+      hasRectangularDocumentBandSignals: false
+    };
+  }
+
+  const gridRows = 6;
+  const gridCols = 6;
+  const blockCount = gridRows * gridCols;
+  const blockSamples = new Int32Array(blockCount);
+  const blockEdgeHits = new Int32Array(blockCount);
+  const blockEdgeTransitions = new Int32Array(blockCount);
+  const blockContrastTransitions = new Int32Array(blockCount);
+
+  let nonFaceSamples = 0;
+  let nonFaceEdgeHits = 0;
+  let totalEdgeTransitions = 0;
+  let totalContrastTransitions = 0;
+  let sampledRows = 0;
+  let printedTextBandRows = 0;
+
+  for (let py = 0; py < height; py += 2) {
+    const rowOffset = py * width;
+    const bRow = Math.min(gridRows - 1, Math.floor((py / height) * gridRows));
+
+    let rowSamples = 0;
+    let rowEdgeHits = 0;
+    let rowEdgeTransitions = 0;
+    let rowContrastTransitions = 0;
+    let prevEdge = 0;
+    let prevContrastActive = false;
+    let nonFaceRun = 0;
+
+    for (let px = 0; px < width; px += 1) {
+      const inFace =
+        faceBox !== null &&
+        px >= faceBox.x &&
+        px <= faceBox.x + faceBox.w &&
+        py >= faceBox.y &&
+        py <= faceBox.y + faceBox.h;
+
+      if (inFace) {
+        prevEdge = 0;
+        prevContrastActive = false;
+        nonFaceRun = 0;
+        continue;
+      }
+
+      nonFaceRun += 1;
+      nonFaceSamples += 1;
+      rowSamples += 1;
+
+      const bCol = Math.min(gridCols - 1, Math.floor((px / width) * gridCols));
+      const bIdx = bRow * gridCols + bCol;
+      blockSamples[bIdx] += 1;
+
+      const idx = rowOffset + px;
+      const edgeVal = edges[idx] > 0 ? 1 : 0;
+      if (edgeVal === 1) {
+        nonFaceEdgeHits += 1;
+        rowEdgeHits += 1;
+        blockEdgeHits[bIdx] += 1;
+        if (prevEdge === 0) {
+          rowEdgeTransitions += 1;
+          blockEdgeTransitions[bIdx] += 1;
+          totalEdgeTransitions += 1;
+        }
+      }
+      prevEdge = edgeVal;
+
+      if (nonFaceRun >= 3 && px >= 2) {
+        const contrastActive = isSharpLumaContrastStep(gray, idx);
+        if (contrastActive && !prevContrastActive) {
+          rowContrastTransitions += 1;
+          blockContrastTransitions[bIdx] += 1;
+          totalContrastTransitions += 1;
+        }
+        prevContrastActive = contrastActive;
+      } else {
+        prevContrastActive = false;
+      }
+    }
+
+    sampledRows += 1;
+    if (rowSamples >= 16) {
+      const rowEdgeDensity = rowEdgeHits / rowSamples;
+      const effectiveRowTransitions = Math.max(rowEdgeTransitions, rowContrastTransitions);
+      if (
+        effectiveRowTransitions >= 6 ||
+        (effectiveRowTransitions >= 4 && rowEdgeDensity >= 0.02)
+      ) {
+        printedTextBandRows += 1;
+      }
+    }
+  }
+
+  let activeDocumentBlocks = 0;
+  for (let b = 0; b < blockCount; b += 1) {
+    if (blockSamples[b] >= 12) {
+      const bDensity = blockEdgeHits[b] / blockSamples[b];
+      const bEffectiveTransitions = Math.max(
+        blockEdgeTransitions[b],
+        blockContrastTransitions[b]
+      );
+      if ((bDensity >= 0.025 && bEffectiveTransitions >= 3) || bEffectiveTransitions >= 7) {
+        activeDocumentBlocks += 1;
+      }
+    }
+  }
+
+  const nonFaceStrokeDensity = nonFaceSamples > 0 ? nonFaceEdgeHits / nonFaceSamples : 0;
+  const printedTextBandDensity = sampledRows > 0 ? printedTextBandRows / sampledRows : 0;
+  const totalNonFaceTransitions = Math.max(totalEdgeTransitions, totalContrastTransitions);
+
+  const hasPrintedDocumentBands =
+    printedTextBandRows >= 3 ||
+    (activeDocumentBlocks >= 3 && totalNonFaceTransitions >= 18);
+
+  const hasRectangularDocumentBandSignals =
+    hasPrintedDocumentBands ||
+    (activeDocumentBlocks >= 2 && printedTextBandRows >= 2) ||
+    (printedTextBandRows >= 1 &&
+      nonFaceStrokeDensity >= 0.012 &&
+      totalNonFaceTransitions >= 14);
+
+  return {
+    nonFaceStrokeDensity,
+    printedTextBandRows,
+    printedTextBandDensity,
+    activeDocumentBlocks,
+    totalNonFaceTransitions,
+    hasPrintedDocumentBands,
+    hasRectangularDocumentBandSignals
+  };
+};
+
 /**
  * Evaluates whether the camera frame contains an actual physical Government ID card
  * vs. a human face pointing at the camera (selfie error) or static room furniture (bed frames, walls, desk slats).
@@ -105,27 +353,30 @@ export const evaluateCardPresenceGate = (
       // If ocular dipole, nasal bridge, or confidence score >= 0.50 confirms human facial architecture
       if (haarCheck.ocularDipolePassed || haarCheck.bridgeTriplePassed || haarCheck.score >= 0.50) {
         if (!candidateCorners || candidateCorners.length !== 4) {
-          // Do not falsely flag tightly cropped full-frame IDs whose embedded portrait is small or accompanied by card text strokes outside the portrait box.
-          let nonFaceEdgeHits = 0;
-          let nonFaceSamples = 0;
-          const step = 2;
-          for (let py = 0; py < height; py += step) {
-            for (let px = 0; px < width; px += step) {
-              const inFace =
-                px >= detectedFaceBox.x &&
-                px <= detectedFaceBox.x + detectedFaceBox.w &&
-                py >= detectedFaceBox.y &&
-                py <= detectedFaceBox.y + detectedFaceBox.h;
-              if (!inFace) {
-                nonFaceSamples++;
-                if (edges[py * width + px] > 0) nonFaceEdgeHits++;
-              }
-            }
-          }
-          const nonFaceStrokeDensity = nonFaceSamples > 0 ? nonFaceEdgeHits / nonFaceSamples : 0;
-          const looksLikeEmbeddedIdPortrait =
-            faceAreaRatio <= 0.35 && nonFaceStrokeDensity >= 0.008;
-          if (!looksLikeEmbeddedIdPortrait) {
+          // Reject as dominant selfie ONLY when a large close-up face occupies >= 28% of the frame,
+          // non-face stroke density is low (< 0.012), and no printed text/barcode/QR bands exist outside the face.
+          // Prevents false FACE_DETECTED rejections on portrait-framed laminated IDs (e.g. PHLPOST Postal ID)
+          // whose outer quad corners were missed due to glare or textured/dark resting surfaces.
+          const outsideSignals = analyzeOutsideFaceDocumentSignals(
+            gray,
+            edges,
+            width,
+            height,
+            detectedFaceBox
+          );
+          const isUnambiguousCloseUpSelfie =
+            faceAreaRatio >= 0.28 &&
+            outsideSignals.nonFaceStrokeDensity < 0.012 &&
+            !outsideSignals.hasPrintedDocumentBands &&
+            !hasPrintedCardSignalsInsideFaceBox(
+              gray,
+              edges,
+              skinMask,
+              width,
+              height,
+              detectedFaceBox
+            );
+          if (isUnambiguousCloseUpSelfie) {
             isDominantFace = true;
           }
         } else {
@@ -153,9 +404,29 @@ export const evaluateCardPresenceGate = (
 
           // Reject if the face occupies > 45% of the candidate quad (selfie directly in quad),
           // OR if face is dominant in viewport while the candidate quad is too small (< 14% of viewport)
-          // which indicates room furniture (bed frame, wall, desk) rather than a handheld ID card.
+          // which indicates room furniture (bed frame, wall, desk) rather than a handheld ID card,
+          // unless outside-face printed document bands confirm an embedded ID portrait inside a false inner quad.
           if (faceOccupancyInQuad > 0.45 || quadAreaRatio < 0.14) {
-            isDominantFace = true;
+            const outsideSignals = analyzeOutsideFaceDocumentSignals(
+              gray,
+              edges,
+              width,
+              height,
+              detectedFaceBox
+            );
+            if (
+              (faceAreaRatio >= 0.28 || !outsideSignals.hasPrintedDocumentBands) &&
+              !hasPrintedCardSignalsInsideFaceBox(
+                gray,
+                edges,
+                skinMask,
+                width,
+                height,
+                detectedFaceBox
+              )
+            ) {
+              isDominantFace = true;
+            }
           }
         }
       }

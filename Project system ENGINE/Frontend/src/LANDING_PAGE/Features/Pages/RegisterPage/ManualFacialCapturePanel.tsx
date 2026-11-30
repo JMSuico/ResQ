@@ -252,6 +252,7 @@ const MAX_FACE_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
 const MIN_FACE_DIMENSION = 64;
 const MAX_FACE_DIMENSION = 8192;
 const SAMPLING_INTERVAL_MS = 33; // High-frequency ~30 FPS sampling interval (33ms)
+const BLINK_LATCH_WINDOW_MS = 450; // Keep recent blink detection latched across ~450ms window
 
 // Client-side Laplacian edge variance calculation for texture and clarity scoring
 const computeLaplacianVariance = (
@@ -376,6 +377,10 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
   const poseStartTimeRef = useRef<number>(performance.now());
   const prevGrayRef = useRef<Float32Array | undefined>(undefined);
   const poseAdvanceLockRef = useRef<boolean>(false);
+  const lastBlinkTimestampRef = useRef<number>(0);
+  const blinkConfirmedForPoseRef = useRef<boolean>(false);
+  const blinkProofCapturedRef = useRef<boolean>(false);
+  const mediaPipeActiveInPoseRef = useRef<boolean>(false);
   const cameraRequestTokenRef = useRef<number>(0);
   const handleLockAndAdvancePoseRef = useRef<() => void>(() => {});
   const [poseElapsedSeconds, setPoseElapsedSeconds] = useState<number>(0);
@@ -626,14 +631,8 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
       setLocalFaceBox(localFaceBoxRef.current);
     }
 
-    const { variance } = computeLaplacianVariance(ctx, width, height);
-
-    const effectiveVar = variance > 0 ? variance : 0;
-    // Exponential smoothing on variance to prevent wild visual spikes from thrashing text layout
-    smoothedVarRef.current =
-      smoothedVarRef.current === 0
-        ? Math.round(effectiveVar)
-        : Math.round(smoothedVarRef.current * 0.75 + effectiveVar * 0.25);
+    const { variance: trackingVariance } = computeLaplacianVariance(ctx, width, height);
+    let frameVariance = trackingVariance > 0 ? trackingVariance : 0;
 
     const trackedYaw = mpMetrics?.detected
       ? mpMetrics.yawDeg
@@ -646,6 +645,19 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
       ? Number((skinRes.pitchDegrees * 1).toFixed(1))
       : 0;
 
+    if (currentPose === 'BLINK' && mpMetrics?.detected) {
+      mediaPipeActiveInPoseRef.current = true;
+      if (mpMetrics.isBlinking) {
+        lastBlinkTimestampRef.current = now;
+        blinkConfirmedForPoseRef.current = true;
+      }
+    }
+
+    const isBlinkLatched =
+      currentPose === 'BLINK' &&
+      lastBlinkTimestampRef.current > 0 &&
+      now - lastBlinkTimestampRef.current <= BLINK_LATCH_WINDOW_MS;
+
     // Gate frame ingestion by genuine tracked face presence and capture crisp 640x480 snapshots for Roboflow & Claude Vision
     const poseQualified =
       currentPose === 'CENTER'
@@ -656,7 +668,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         ? trackedYaw <= -10 || (!mpMetrics?.detected && Boolean(skinRes?.isValidFace))
         : currentPose === 'BLINK'
         ? mpMetrics?.detected
-          ? mpMetrics.isBlinking
+          ? true
           : Boolean(skinRes?.isValidFace)
         : true;
 
@@ -669,26 +681,57 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         const snapCtx = snapCanvas.getContext('2d');
         if (snapCtx) {
           snapCtx.drawImage(video, 0, 0, 640, 480);
+          const { variance: hiResVariance } = computeLaplacianVariance(snapCtx, 640, 480);
+          if (hiResVariance > 0) {
+            frameVariance = hiResVariance;
+          }
           frameDataUrl = snapCanvas.toDataURL('image/jpeg', 0.88);
         }
       }
       if (!frameDataUrl) {
         frameDataUrl = canvas.toDataURL('image/jpeg', 0.88);
       }
+
+      const isTrackedProofFrame =
+        currentPose !== 'BLINK'
+          ? true
+          : !mpMetrics?.detected
+          ? Boolean(skinRes?.isValidFace)
+          : mpMetrics.isBlinking
+          ? true
+          : isBlinkLatched
+          ? !blinkProofCapturedRef.current
+          : false;
+
+      if (currentPose === 'BLINK' && mpMetrics?.detected && (mpMetrics.isBlinking || (isBlinkLatched && !blinkProofCapturedRef.current))) {
+        blinkProofCapturedRef.current = true;
+      }
+
       biometricFrameCache.addFrame(
         currentPose,
         frameDataUrl,
-        effectiveVar,
+        frameVariance,
         trackedYaw,
         trackedPitch,
-        true
+        isTrackedProofFrame
       );
     }
+
+    // Exponential smoothing on true 640x480 variance (falling back to 320x240 when no frame qualifies)
+    smoothedVarRef.current =
+      smoothedVarRef.current === 0
+        ? Math.round(frameVariance)
+        : Math.round(smoothedVarRef.current * 0.75 + frameVariance * 0.25);
 
     const elapsed = Math.max(0, (now - poseStartTimeRef.current) / 1000);
     const activePoseConfig = POSE_CONFIGS[currentPose];
     const currentPoseCounts = biometricFrameCache.getPoseCounts();
-    const canAutoAdvanceOnTimeout = (currentPoseCounts[currentPose] || 0) > 0;
+    const hasBlinkRequirementMet =
+      currentPose !== 'BLINK' ||
+      !mediaPipeActiveInPoseRef.current ||
+      blinkConfirmedForPoseRef.current;
+    const canAutoAdvanceOnTimeout =
+      (currentPoseCounts[currentPose] || 0) > 0 && hasBlinkRequirementMet;
     if (
       elapsed >= activePoseConfig.durationSeconds &&
       canAutoAdvanceOnTimeout &&
@@ -758,6 +801,10 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     setCameraState('requesting');
     setCurrentPose(initialPose);
     poseAdvanceLockRef.current = false;
+    lastBlinkTimestampRef.current = 0;
+    blinkConfirmedForPoseRef.current = false;
+    blinkProofCapturedRef.current = false;
+    mediaPipeActiveInPoseRef.current = false;
     prevGrayRef.current = undefined;
     poseStartTimeRef.current = performance.now();
     setPoseElapsedSeconds(0);
@@ -823,6 +870,18 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     poseAdvanceLockRef.current = true;
     setLocalError('');
 
+    if (
+      currentPose === 'BLINK' &&
+      mediaPipeActiveInPoseRef.current &&
+      !blinkConfirmedForPoseRef.current
+    ) {
+      poseAdvanceLockRef.current = false;
+      setLocalError(
+        'Eye blink liveness not detected yet. Please blink both eyes naturally inside the oval before locking.'
+      );
+      return;
+    }
+
     const currentCounts = biometricFrameCache.getPoseCounts();
     if ((currentCounts[currentPose] || 0) === 0) {
       let fallbackFrameUrl = '';
@@ -859,6 +918,10 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
             const snapCtx = snapCanvas.getContext('2d');
             if (snapCtx) {
               snapCtx.drawImage(videoRef.current, 0, 0, 640, 480);
+              const hiResVar = computeLaplacianVariance(snapCtx, 640, 480).variance;
+              if (hiResVar > 0) {
+                measuredVar = hiResVar;
+              }
               fallbackFrameUrl = snapCanvas.toDataURL('image/jpeg', 0.88);
             }
           }
@@ -906,9 +969,13 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     handleLockAndAdvancePoseRef.current = handleLockAndAdvancePose;
   }, [handleLockAndAdvancePose]);
 
-  // Release the pose advance lock only after React commits the next pose or camera state
+  // Release the pose advance lock and reset per-pose blink state when React commits the next pose or camera state
   useEffect(() => {
     poseAdvanceLockRef.current = false;
+    lastBlinkTimestampRef.current = 0;
+    blinkConfirmedForPoseRef.current = false;
+    blinkProofCapturedRef.current = false;
+    mediaPipeActiveInPoseRef.current = false;
   }, [currentPose, cameraState]);
 
   // Retry / Retake a specific pose while preserving the other poses
@@ -918,6 +985,10 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     setIsStaticFileUpload(false);
     resetFaceMatchVerification();
     poseAdvanceLockRef.current = false;
+    lastBlinkTimestampRef.current = 0;
+    blinkConfirmedForPoseRef.current = false;
+    blinkProofCapturedRef.current = false;
+    mediaPipeActiveInPoseRef.current = false;
     prevGrayRef.current = undefined;
     lastTrainedSignatureRef.current = '';
     lastTrainedPackageRef.current = null;
@@ -946,6 +1017,10 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
     lastDetectedFaceRef.current = false;
     setIsFaceDetected(false);
     poseAdvanceLockRef.current = false;
+    lastBlinkTimestampRef.current = 0;
+    blinkConfirmedForPoseRef.current = false;
+    blinkProofCapturedRef.current = false;
+    mediaPipeActiveInPoseRef.current = false;
     prevGrayRef.current = undefined;
     lastTrainedSignatureRef.current = '';
     lastTrainedPackageRef.current = null;
@@ -1414,8 +1489,13 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
               : 'ClaudeVisionFacialBiometricStrategy v2.0 // Online Enriched'
           );
         } else {
+          const gaErr = knowledgePkg.geometryAnalysis;
           setClaudeGeometryTelemetryStatus(
-            'ClaudeVisionFacialBiometricStrategy v2.0 // 4-Pose Deterministic Ready'
+            gaErr?.errorCode === 'PROVIDER_UNAVAILABLE' || gaErr?.requiresPendingManualReview
+              ? 'ClaudeVisionFacialBiometricStrategy v2.0 // Provider Unavailable (Manual Review)'
+              : gaErr?.errorCode
+              ? `ClaudeVisionFacialBiometricStrategy v2.0 // ${gaErr.errorCode}`
+              : 'ClaudeVisionFacialBiometricStrategy v2.0 // 4-Pose Deterministic Ready'
           );
         }
       } else {
@@ -1624,12 +1704,15 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
       const analysis = claudePkg.geometryAnalysis;
       const isServiceUnavailableOrPending =
         !analysis ||
-        (analysis.httpStatus !== 422 &&
-          (analysis.requiresPendingManualReview ||
-            analysis.httpStatus === 503 ||
-            analysis.httpStatus >= 500 ||
-            analysis.httpStatus === 0 ||
-            analysis.errorCode === 'PROVIDER_UNAVAILABLE'));
+        (analysis.errorCode !== 'LIVENESS_SPOOF_REJECTED' &&
+          analysis.errorCode !== 'FACE_TO_ID_MISMATCH' &&
+          analysis.errorCode !== 'FACE_ID_MISMATCH' &&
+          (analysis.errorCode === 'PROVIDER_UNAVAILABLE' ||
+            (analysis.httpStatus !== 422 &&
+              (analysis.requiresPendingManualReview ||
+                analysis.httpStatus === 503 ||
+                analysis.httpStatus >= 500 ||
+                analysis.httpStatus === 0))));
 
       if (
         analysis &&

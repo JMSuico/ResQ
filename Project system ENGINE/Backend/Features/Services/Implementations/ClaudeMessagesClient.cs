@@ -20,7 +20,7 @@ public class ClaudeMessagesClient(
     private const string IncidentVisionHaikuModel = "claude-haiku-4-5-20251001";
     private const string DefaultEndpoint = "https://api.anthropic.com/v1/messages";
     private const string DefaultAnthropicVersion = "2023-06-01";
-    private const double DefaultAttemptTimeoutSeconds = 12.0;
+    private const double DefaultAttemptTimeoutSeconds = 30.0;
 
     private static readonly Lazy<HttpClient> FallbackHttpClient = new(() => new HttpClient());
 
