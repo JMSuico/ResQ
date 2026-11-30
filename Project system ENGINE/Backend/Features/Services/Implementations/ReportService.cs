@@ -12,6 +12,7 @@ using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
+using ResQTrack.Backend.Features.Services.Standby;
 
 namespace Backend.Features.Services.Implementations;
 
@@ -23,7 +24,10 @@ public class ReportService(
     IIncidentAutoApprovalStrategy? incidentAutoApprovalStrategy = null,
     AppDbContext? db = null,
     IIncidentClosureAiStrategy? closureAiStrategy = null,
-    IAlertRepository? alertRepo = null) : IReportService
+    IAlertRepository? alertRepo = null,
+    IStandbyResponderAutoDispatchStrategy? standbyDispatchStrategy = null,
+    ISettingsRepository? settingsRepo = null,
+    IConfiguration? configuration = null) : IReportService
 {
     private readonly IIncidentSceneAiAnalysisStrategy _incidentVisionStrategy =
         incidentVisionStrategy ?? new DualStageIncidentSceneAiStrategy();
@@ -92,7 +96,8 @@ public class ReportService(
                     ImageDataUrl: request.ImageDataUrl,
                     TitleHint: sanitizedTitle,
                     NoteHint: sanitizedNote,
-                    CategoryHint: safeCategory.ToString()),
+                    CategoryHint: safeCategory.ToString(),
+                    CaptureSource: NormalizeCaptureSource(request.CaptureSource)),
                 ct);
         }
 
@@ -234,6 +239,7 @@ public class ReportService(
             ClaudeVisibleHazards = claudeVisibleHazards,
             ClaudeUncertaintyNotes = claudeUncertaintyNotes,
             PointerIconType = pointerIconType,
+            CaptureSource = NormalizeCaptureSource(request.CaptureSource),
             AiAnalysisJson = aiAnalysisJson,
             TaggedColleaguesJson = taggedColleagues.Count > 0 ? JsonSerializer.Serialize(taggedColleagues) : null
         };
@@ -284,6 +290,11 @@ public class ReportService(
             }
         }
 
+        if (aiAutoApproved)
+        {
+            report = await TryAutoDispatchOnAiApprovalAsync(report, ct);
+        }
+
         return MapToResponse(report);
     }
 
@@ -328,13 +339,20 @@ public class ReportService(
         }
 
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(report.ImageCapturePath, ct);
-        if (bytes.Length == 0)
+        bool isSyntheticOrUnreadableCapture =
+            bytes.Length == 0 ||
+            bytes.AsSpan().SequenceEqual(CaptureStorageHelper.GenerateSyntheticFallbackPng()) ||
+            (bytes.Length <= 80 &&
+             CaptureStorageHelper.TryReadImageDimensions(bytes, out int imgWidth, out int imgHeight) &&
+             imgWidth <= 1 &&
+             imgHeight <= 1);
+        if (isSyntheticOrUnreadableCapture)
         {
             return new AiAutoApproveReportResult(
                 AutoApproved: false,
                 Status: report.Status,
-                AiVerificationStatus: ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview,
-                Message: "Stored incident image capture could not be decoded; manual verification required.",
+                AiVerificationStatus: "CAPTURE_DECRYPTION_UNAVAILABLE",
+                Message: "Stored incident image capture could not be decrypted or decoded; manual verification required.",
                 Report: MapToResponse(report));
         }
 
@@ -344,7 +362,8 @@ public class ReportService(
                 ImageDataUrl: dataUrl,
                 TitleHint: report.Title,
                 NoteHint: report.Note,
-                CategoryHint: report.Category.ToString()),
+                CategoryHint: report.Category.ToString(),
+                CaptureSource: report.CaptureSource),
             ct);
 
         var approvalStrategy = incidentAutoApprovalStrategy ?? new ClaudeIncidentAutoApprovalStrategy();
@@ -384,6 +403,11 @@ public class ReportService(
                 report.Title,
                 report.Note);
 
+        if (analysis.IsGenuineIncident && !string.IsNullOrWhiteSpace(analysis.RecommendedAgencyUnit))
+        {
+            report.RecommendedAgencyUnit = Truncate(analysis.RecommendedAgencyUnit, 50);
+        }
+
         if (decision.AutoApproved)
         {
             report.Status = ReportStatus.Verified;
@@ -420,6 +444,11 @@ public class ReportService(
             decision.AutoApproved ? "REPORT_AI_AUTO_APPROVED" : "REPORT_AI_MANUAL_REVIEW_REQUIRED",
             $"Report: {report.ReferenceCode}, AutoApproved: {decision.AutoApproved}, Status: {decision.AiVerificationStatus}, Reason: {decision.Reason}",
             ct);
+
+        if (decision.AutoApproved)
+        {
+            report = await TryAutoDispatchOnAiApprovalAsync(report, ct);
+        }
 
         return new AiAutoApproveReportResult(
             AutoApproved: decision.AutoApproved,
@@ -1293,7 +1322,93 @@ public class ReportService(
             r.ClosedAt,
             r.ClosureSummary,
             r.ClosureApprovalMode,
-            DeserializeTaggedColleagues(r.TaggedColleaguesJson)
+            DeserializeTaggedColleagues(r.TaggedColleaguesJson),
+            r.CaptureSource
         );
     }
+
+    private async Task<Report> TryAutoDispatchOnAiApprovalAsync(Report report, CancellationToken ct)
+    {
+        if (standbyDispatchStrategy is null ||
+            report.AllocatedUnitId.HasValue ||
+            report.Status is ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected)
+        {
+            return report;
+        }
+
+        try
+        {
+            if (!await IsAutoDispatchEnabledAsync(ct))
+            {
+                return report;
+            }
+
+            StandbyAutoDispatchResult dispatchResult = await standbyDispatchStrategy.SelectAndDispatchOptimalUnitAsync(
+                new StandbyAutoDispatchRequest(
+                    IncidentId: 0,
+                    IncidentLat: report.CurrentLatitude ?? report.Latitude,
+                    IncidentLng: report.CurrentLongitude ?? report.Longitude,
+                    IncidentType: report.ClaudeIncidentCategory ?? report.Category.ToString(),
+                    Severity: report.Severity.ToString(),
+                    RequiredAgencyType: report.RecommendedAgencyUnit,
+                    ApplyDispatch: true,
+                    TargetReportId: report.Id),
+                ct);
+
+            if (dispatchResult.Success && !report.AllocatedUnitId.HasValue)
+            {
+                return await reportRepo.GetByIdAsync(report.Id, ct) ?? report;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Non-blocking: auto-dispatch errors must never block report creation or AI approval.
+        }
+
+        return report;
+    }
+
+    private async Task<bool> IsAutoDispatchEnabledAsync(CancellationToken ct)
+    {
+        if (settingsRepo is not null)
+        {
+            Settings? setting = await settingsRepo.GetByKeyAsync("autoDispatchMode", ct);
+            string? val = setting?.Value?.Trim();
+            if (!string.IsNullOrWhiteSpace(val))
+            {
+                if (string.Equals(val, "false", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(val, "manual", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(val, "off", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(val, "disabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (string.Equals(val, "true", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(val, "automatic", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        string? configFlag = configuration?["Claude:StandbyAutoDispatchRespondersEnabled"];
+        return !bool.TryParse(configFlag, out bool enabled) || enabled;
+    }
+
+    private static string? NormalizeCaptureSource(string? rawCaptureSource) =>
+        SanitizeOptionalField(rawCaptureSource, 32) switch
+        {
+            null => null,
+            var cleaned => cleaned.Trim().ToUpperInvariant() switch
+            {
+                "LIVE_CAMERA" or "LIVECAMERA" or "CAMERA" => "LIVE_CAMERA",
+                "MANUAL_UPLOAD" or "MANUALUPLOAD" or "UPLOAD" => "MANUAL_UPLOAD",
+                var other => other
+            }
+        };
 }

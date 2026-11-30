@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   RefreshCw,
   Sliders,
+  Sparkles,
   Flame,
   HeartPulse,
   Clock,
@@ -42,7 +43,7 @@ import {
   DeleteUserConfirmModal
 } from './Components';
 import { AdminButton } from './Shared/AdminButton';
-import { CLAY_SURFACE, CLAY_WELL } from './Shared/adminCommandHelpers';
+import { CLAY_SURFACE, CLAY_WELL, runStandbyAutoApproveGovId } from './Shared/adminCommandHelpers';
 
 const SEARCH_DEBOUNCE_DELAY_MS = 250;
 const INITIAL_PAGE_INDEX = 1;
@@ -68,6 +69,7 @@ export const UserManagementPage: React.FC = () => {
   const [viewUserId, setViewUserId] = useState<string | null>(null);
   const [editUserTarget, setEditUserTarget] = useState<UserSummary | null>(null);
   const [deleteUserTarget, setDeleteUserTarget] = useState<UserSummary | null>(null);
+  const [autoApprovingUserId, setAutoApprovingUserId] = useState<string | null>(null);
 
   const debouncedSearch = useDebounce(search, SEARCH_DEBOUNCE_DELAY_MS);
 
@@ -107,6 +109,34 @@ export const UserManagementPage: React.FC = () => {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update user status.';
       addToast(msg, 'error');
+    }
+  };
+
+  const handleAiAutoApproveGovId = async (user: UserSummary): Promise<void> => {
+    if (user.isCliProtectedSuperAdmin) {
+      addToast('CLI-created Superadmin accounts cannot be modified from the Frontend/UI. Use Docker CLI (useredit / userdelete).', 'error');
+      return;
+    }
+    setAutoApprovingUserId(user.id);
+    try {
+      const result = await runStandbyAutoApproveGovId(user.id);
+      await loadUsers();
+      if (result.approved || result.decisionStatus === 'Approved') {
+        const confidencePct = Math.round(result.confidence <= 1 ? result.confidence * 100 : result.confidence);
+        addToast(
+          `${user.fullName}: Approved via ${result.providerUsed} (${confidencePct}% confidence). ${result.reason}`,
+          'success'
+        );
+      } else if (result.decisionStatus === 'Rejected') {
+        addToast(`${user.fullName}: Rejected - ${result.reason}`, 'error');
+      } else {
+        addToast(`${user.fullName}: ManualReviewRequired - ${result.reason}`, 'warning');
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to run AI Gov-ID auto-approval.';
+      addToast(msg, 'error');
+    } finally {
+      setAutoApprovingUserId(null);
     }
   };
 
@@ -580,15 +610,28 @@ export const UserManagementPage: React.FC = () => {
                               </button>
 
                               {!isVerified && (
-                                <AdminButton
-                                  type="button"
-                                  variant="success"
-                                  size="xs"
-                                  onClick={() => void handleStatusTransition(u, 'Verified')}
-                                  icon={<UserCheck className="w-3.5 h-3.5" />}
-                                >
-                                  Approve
-                                </AdminButton>
+                                <>
+                                  <AdminButton
+                                    type="button"
+                                    variant="primary"
+                                    size="xs"
+                                    isLoading={autoApprovingUserId === u.id}
+                                    disabled={autoApprovingUserId !== null}
+                                    onClick={() => void handleAiAutoApproveGovId(u)}
+                                    icon={<Sparkles className="w-3.5 h-3.5" />}
+                                  >
+                                    AI Auto-Approve ID
+                                  </AdminButton>
+                                  <AdminButton
+                                    type="button"
+                                    variant="success"
+                                    size="xs"
+                                    onClick={() => void handleStatusTransition(u, 'Verified')}
+                                    icon={<UserCheck className="w-3.5 h-3.5" />}
+                                  >
+                                    Approve
+                                  </AdminButton>
+                                </>
                               )}
 
                               {isVerified && (

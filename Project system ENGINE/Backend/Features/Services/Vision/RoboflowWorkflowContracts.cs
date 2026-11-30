@@ -99,14 +99,29 @@ public static class RoboflowPretrainedDatasets
         return lower switch
         {
             "driver" or "drivers" or "drivers_license" or "driver_license" or "lto" => "drivers",
-            "postal" or "postal_id" or "phlpost" => "postal",
+            "postal" or "postal_id" or "phlpost" or "philpost" or "postal identity card" or "philippine postal" => "postal",
             "umid" or "sss_umid" or "unified_multi_purpose_id" => "umid",
-            "philsys" or "national_id" or "philid" => "philsys",
-            "passport" or "dfa_passport" => "passport",
+            "philsys" or "national_id" or "ph_national_id" or "philid" or "ephilid" or "e-philid" or "psa" => "philsys",
+            "passport" or "dfa_passport" or "dfa" => "passport",
             "prc" or "prc_id" => "prc",
-            "voters" or "voter" or "comelec" => "voters",
-            "senior" or "senior_citizen" or "osca" => "senior_citizen",
-            "pwd" => "pwd",
+            "voters" or "voter" or "voters_id" or "voter_id" or "comelec" => "voters",
+            "senior" or "senior_citizen" or "senior citizen" or "senior_citizen_id" or "osca" => "senior_citizen",
+            "pwd" or "pwd_id" or "ncda" => "pwd",
+            "rhu" or "rhu_id" or "doh" or "doh_id" => "rhu",
+            "fire" or "bfp" or "bfp_id" => "fire",
+            "police" or "pnp" or "pnp_id" => "police",
+            _ when lower.Contains("postal", StringComparison.Ordinal) || lower.Contains("phlpost", StringComparison.Ordinal) || lower.Contains("philpost", StringComparison.Ordinal) => "postal",
+            _ when lower.Contains("driver", StringComparison.Ordinal) => "drivers",
+            _ when lower.Contains("philsys", StringComparison.Ordinal) || lower.Contains("ephilid", StringComparison.Ordinal) || lower.Contains("philid", StringComparison.Ordinal) => "philsys",
+            _ when lower.Contains("passport", StringComparison.Ordinal) => "passport",
+            _ when lower.Contains("umid", StringComparison.Ordinal) => "umid",
+            _ when lower.Contains("senior", StringComparison.Ordinal) || lower.Contains("osca", StringComparison.Ordinal) => "senior_citizen",
+            _ when lower.Contains("voter", StringComparison.Ordinal) || lower.Contains("comelec", StringComparison.Ordinal) => "voters",
+            _ when lower.Contains("prc", StringComparison.Ordinal) => "prc",
+            _ when lower.Contains("pwd", StringComparison.Ordinal) || lower.Contains("ncda", StringComparison.Ordinal) => "pwd",
+            _ when lower.Contains("rhu", StringComparison.Ordinal) || lower.Contains("doh", StringComparison.Ordinal) => "rhu",
+            _ when lower.Contains("bfp", StringComparison.Ordinal) => "fire",
+            _ when lower.Contains("pnp", StringComparison.Ordinal) => "police",
             _ => lower
         };
     }
@@ -240,7 +255,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         var idSb = new StringBuilder();
         idSb.Append($"Pretrained Philippine IDs Dataset ({RoboflowPretrainedDatasets.PhilippineIdsDatasetSlug}, classes: \"driver, postal, umid\", ref: {RoboflowPretrainedDatasets.PhilippineIdsDatasetUrl}): ");
         idSb.Append("Dataset visual taxonomy maps class \"driver\" -> \"drivers\" (LTO Philippine Driver's License: PascalCase headers above ALL-CAPS data, PHL Nationality, M/F Sex, YYYY/MM/DD DOB, Address -, -, ..., License No. X##-##-######), ");
-        idSb.Append("\"postal\" -> \"postal\" (PhilPost Postal ID: PRN barcode, VALID UNTIL, cardholder photo right/left band), ");
+        idSb.Append("\"postal\" -> \"postal\" (PHLPost / Philippine Postal Corporation POSTAL IDENTITY CARD: PRN / Postal Reference Number barcode, VALID UNTIL, cardholder photo right/left band), ");
         idSb.Append("\"umid\" -> \"umid\" (SSS/GSIS UMID: CRN-####-#######-#, surname/given/middle uppercase lines, holographic seal). ");
         if (!string.IsNullOrWhiteSpace(selectedIdType))
         {
@@ -471,7 +486,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 return null;
             }
 
-            List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes);
+            List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes, taskType);
             return BuildOnlineResult(
                 taskType,
                 datasetSlug,
@@ -515,7 +530,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             string? responseJson = await TrySendDatasetModelRequestAsync(endpointUrl, apiKey, base64Image, timeoutCts.Token);
             if (!string.IsNullOrWhiteSpace(responseJson))
             {
-                List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes);
+                List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(responseJson, classes, taskType);
                 return BuildOnlineResult(
                     taskType,
                     datasetSlug,
@@ -681,7 +696,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 return null;
             }
 
-            List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(stdout, classes);
+            List<RoboflowBoundingBox> predictions = ParsePredictionsFromJson(stdout, classes, taskType);
             return BuildOnlineResult(
                 taskType,
                 datasetSlug,
@@ -804,7 +819,17 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             RawJson: rawJson);
     }
 
-    internal static List<RoboflowBoundingBox> ParsePredictionsFromJson(string rawJson, string? allowedClassesCsv = null)
+    private static readonly HashSet<string> RecognizedPhilippineIdCanonicalClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "drivers", "postal", "umid", "philsys", "passport", "prc", "voters",
+        "senior_citizen", "pwd", "sss", "tin", "philhealth", "pagibig",
+        "gsis", "owwa", "solo_parent", "barangay", "rhu", "fire", "police"
+    };
+
+    internal static List<RoboflowBoundingBox> ParsePredictionsFromJson(
+        string rawJson,
+        string? allowedClassesCsv = null,
+        string? taskType = null)
     {
         var collected = new List<RoboflowBoundingBox>();
         if (string.IsNullOrWhiteSpace(rawJson))
@@ -819,10 +844,17 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 .Select(c => c.ToLowerInvariant())
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        bool allowRecognizedPhilippineIdClasses =
+            string.Equals(taskType, "PHILIPPINE_ID_DETECTION", StringComparison.OrdinalIgnoreCase) ||
+            (string.IsNullOrWhiteSpace(taskType) &&
+             allowedClasses is { Count: > 0 } &&
+             allowedClasses.Any(c => RecognizedPhilippineIdCanonicalClasses.Contains(
+                 RoboflowPretrainedDatasets.CanonicalizePhilippineIdClass(c))));
+
         try
         {
             using var doc = JsonDocument.Parse(rawJson);
-            CollectPredictionsRecursive(doc.RootElement, null, null, allowedClasses, collected);
+            CollectPredictionsRecursive(doc.RootElement, null, null, allowedClasses, allowRecognizedPhilippineIdClasses, collected);
         }
         catch (JsonException)
         {
@@ -839,13 +871,14 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         int? imageWidth,
         int? imageHeight,
         HashSet<string>? allowedClasses,
+        bool allowRecognizedPhilippineIdClasses,
         List<RoboflowBoundingBox> output)
     {
         if (element.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement item in element.EnumerateArray())
             {
-                CollectPredictionsRecursive(item, imageWidth, imageHeight, allowedClasses, output);
+                CollectPredictionsRecursive(item, imageWidth, imageHeight, allowedClasses, allowRecognizedPhilippineIdClasses, output);
             }
             return;
         }
@@ -869,7 +902,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
                 {
                     foreach (JsonElement pred in nestedArr.EnumerateArray())
                     {
-                        TryAddPredictionItem(pred, nestedW, nestedH, allowedClasses, output);
+                        TryAddPredictionItem(pred, nestedW, nestedH, allowedClasses, allowRecognizedPhilippineIdClasses, output);
                     }
                     return;
                 }
@@ -878,7 +911,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
             {
                 foreach (JsonElement pred in predsEl.EnumerateArray())
                 {
-                    TryAddPredictionItem(pred, nextWidth, nextHeight, allowedClasses, output);
+                    TryAddPredictionItem(pred, nextWidth, nextHeight, allowedClasses, allowRecognizedPhilippineIdClasses, output);
                 }
                 return;
             }
@@ -888,7 +921,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         {
             if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
-                CollectPredictionsRecursive(prop.Value, nextWidth, nextHeight, allowedClasses, output);
+                CollectPredictionsRecursive(prop.Value, nextWidth, nextHeight, allowedClasses, allowRecognizedPhilippineIdClasses, output);
             }
         }
     }
@@ -898,6 +931,7 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         int? imageWidth,
         int? imageHeight,
         HashSet<string>? allowedClasses,
+        bool allowRecognizedPhilippineIdClasses,
         List<RoboflowBoundingBox> output)
     {
         if (item.ValueKind != JsonValueKind.Object)
@@ -913,13 +947,15 @@ public class RoboflowServerlessWorkflowStrategy : IRoboflowWorkflowStrategy
         }
 
         string trimmedClass = className.Trim();
+        string canonical = RoboflowPretrainedDatasets.CanonicalizePhilippineIdClass(trimmedClass);
         if (allowedClasses is { Count: > 0 } &&
             !allowedClasses.Contains(trimmedClass) &&
-            !allowedClasses.Contains(RoboflowPretrainedDatasets.CanonicalizePhilippineIdClass(trimmedClass)))
+            !allowedClasses.Contains(canonical))
         {
-            // Keep recognized dataset classes even if singular/plural variant differs, otherwise filter unrelated classes.
-            string canonical = RoboflowPretrainedDatasets.CanonicalizePhilippineIdClass(trimmedClass);
-            if (!allowedClasses.Any(a => RoboflowPretrainedDatasets.AreEquivalentIdClasses(a, canonical)))
+            // Keep recognized Philippine ID classes and equivalent aliases when allowedClasses defaults to driver, postal, umid.
+            bool isEquivalent = allowedClasses.Any(a => RoboflowPretrainedDatasets.AreEquivalentIdClasses(a, canonical));
+            bool isRecognizedPhId = allowRecognizedPhilippineIdClasses && RecognizedPhilippineIdCanonicalClasses.Contains(canonical);
+            if (!isEquivalent && !isRecognizedPhId)
             {
                 return;
             }

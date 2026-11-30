@@ -312,6 +312,7 @@ export const runStandbyAutoDispatch = async (
   req: StandbyAutoDispatchRequest,
   roster: DutyUnit[]
 ): Promise<StandbyAutoDispatchOutput> => {
+  const isApplyDispatch = Boolean(req.applyDispatch);
   const localRanked = computeStandbyUnitRanking(
     req.incidentLat,
     req.incidentLng,
@@ -332,7 +333,7 @@ export const runStandbyAutoDispatch = async (
           incidentType: req.incidentType,
           severity: req.severity,
           requiredAgencyType: req.requiredAgencyType,
-          applyDispatch: Boolean(req.applyDispatch)
+          applyDispatch: isApplyDispatch
         })
       }
     );
@@ -400,6 +401,12 @@ export const runStandbyAutoDispatch = async (
               )
             : undefined;
 
+        if (isApplyDispatch && (!apiRes.success || !(matchedSelected || merged[0]))) {
+          throw new Error(
+            apiRes.tacticalAiReasoning || 'Auto-dispatch failed: no eligible responder unit selected.'
+          );
+        }
+
         return {
           providerUsed: apiRes.providerUsed || 'ClaudeAutoDispatchResponderStrategy',
           tacticalAiReasoning: apiRes.tacticalAiReasoning || 'Ranked by AI composite dispatch score.',
@@ -408,8 +415,17 @@ export const runStandbyAutoDispatch = async (
         };
       }
     }
-  } catch {
-    // Graceful Haversine fallback when offline or wire server does not mount standby-ai
+
+    if (isApplyDispatch) {
+      throw new Error(
+        apiRes?.tacticalAiReasoning || 'Auto-dispatch failed: no eligible responder units were available.'
+      );
+    }
+  } catch (err: unknown) {
+    if (isApplyDispatch) {
+      throw err instanceof Error ? err : new Error('Standby AI auto-dispatch request failed.');
+    }
+    // Graceful Haversine preview fallback when offline or wire server does not mount standby-ai
   }
 
   return {
@@ -417,6 +433,50 @@ export const runStandbyAutoDispatch = async (
     tacticalAiReasoning: 'Ranked active units by composite proximity, agency match, and readiness.',
     rankedUnits: localRanked,
     selectedUnit: localRanked[0] || null
+  };
+};
+
+export interface StandbyAutoApproveGovIdApiResponse {
+  approved: boolean;
+  decisionStatus: string;
+  strategyName?: string;
+  providerUsed: string;
+  confidenceScore?: number;
+  confidence?: number;
+  reasoning?: string;
+  reason?: string;
+  userId?: string;
+  evaluatedAtUtc?: string;
+}
+
+export interface StandbyAutoApproveGovIdResult {
+  approved: boolean;
+  decisionStatus: string;
+  reason: string;
+  providerUsed: string;
+  confidence: number;
+}
+
+export const runStandbyAutoApproveGovId = async (
+  userId: string
+): Promise<StandbyAutoApproveGovIdResult> => {
+  const apiRes = await requestJson<StandbyAutoApproveGovIdApiResponse>(
+    '/api/standby-ai/auto-approve-gov-id',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        userId,
+        applyToDatabase: true
+      })
+    }
+  );
+
+  return {
+    approved: Boolean(apiRes?.approved),
+    decisionStatus: apiRes?.decisionStatus || (apiRes?.approved ? 'Approved' : 'ManualReviewRequired'),
+    reason: apiRes?.reasoning || apiRes?.reason || 'No verification reasoning provided.',
+    providerUsed: apiRes?.providerUsed || 'ClaudeStandbyAutoApproveGovId',
+    confidence: Number(apiRes?.confidenceScore ?? apiRes?.confidence ?? 0)
   };
 };
 

@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
+using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Services.Implementations;
 using Backend.Features.Services.Interfaces;
 
@@ -64,6 +65,7 @@ public class ClaudeAutoDispatchResponderStrategy(
                 string.Equals(u.UnitCode, selected.UnitCode, StringComparison.OrdinalIgnoreCase));
             if (targetReport != null &&
                 unitEntity != null &&
+                unitEntity.Status != DutyStatus.OffDuty &&
                 targetReport.Status is not (ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected))
             {
                 Guid? prevUnitId = targetReport.AllocatedUnitId;
@@ -85,6 +87,9 @@ public class ClaudeAutoDispatchResponderStrategy(
                 targetReport.Status = ReportStatus.Allocated;
                 targetReport.VerifiedAt ??= DateTime.UtcNow;
                 targetReport.RequiresManualVerification = false;
+
+                await ResetAlertReadStatesForReportAsync(targetReport.Id, ct);
+                await AddAutoDispatchAuditLogAsync(targetReport, unitEntity, selected, ct);
 
                 await db.SaveChangesAsync(ct);
             }
@@ -212,13 +217,57 @@ public class ClaudeAutoDispatchResponderStrategy(
             return fallbackUnits;
         }
 
-        var activeUnits = await db.DutyUnits
+        return await db.DutyUnits
             .Where(u => u.Status != DutyStatus.OffDuty)
             .ToListAsync(ct);
+    }
 
-        return activeUnits.Count > 0
-            ? activeUnits
-            : await db.DutyUnits.ToListAsync(ct);
+    private async Task ResetAlertReadStatesForReportAsync(Guid reportId, CancellationToken ct)
+    {
+        List<AlertReadState> readStates = await db.AlertReadStates
+            .Where(a => a.ReportId == reportId && a.IsRead)
+            .ToListAsync(ct);
+
+        foreach (AlertReadState state in readStates)
+        {
+            state.IsRead = false;
+            state.ReadAt = null;
+        }
+    }
+
+    private async Task AddAutoDispatchAuditLogAsync(
+        Report targetReport,
+        DutyUnit unitEntity,
+        StandbyCandidateScoreDto selected,
+        CancellationToken ct)
+    {
+        const string action = "UNIT_ALLOCATED_AUTO_DISPATCH";
+        Guid? actorUserId = targetReport.VerifiedByAdminId is { } verifierId && verifierId != Guid.Empty
+            ? verifierId
+            : null;
+        DateTime now = DateTime.UtcNow;
+        string prevHash = await db.AuditLogs
+            .OrderByDescending(a => a.Timestamp)
+            .Select(a => a.CurrentHash)
+            .FirstOrDefaultAsync(ct)
+            ?? "0000000000000000000000000000000000000000000000000000000000000000";
+
+        string details =
+            $"ReportId: {targetReport.Id}, AllocatedTo: {unitEntity.UnitCode} ({unitEntity.Agency}), " +
+            $"Strategy: {StrategyKey}, CompositeScore: {selected.CompositeScore:F2}, " +
+            $"ActorId: {actorUserId?.ToString() ?? "SYSTEM"}";
+        string currentHash = AuditHelper.ComputeChainedHash(prevHash, now, actorUserId, action, details);
+
+        db.AuditLogs.Add(new AuditLog
+        {
+            ActorUserId = actorUserId,
+            Action = action,
+            TargetEntity = nameof(Report),
+            Payload = details,
+            PreviousHash = prevHash,
+            CurrentHash = currentHash,
+            Timestamp = now
+        });
     }
 
     private static List<DutyUnit> CreateDefaultTacticalUnits() =>

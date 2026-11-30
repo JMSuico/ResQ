@@ -15,6 +15,7 @@ export interface TaggedColleagueItem {
 
 export interface IncidentImageAiAnalysisRequest {
   imageDataUrl: string;
+  captureSource?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD';
   titleHint?: string;
   noteHint?: string;
   categoryHint?: string;
@@ -52,6 +53,7 @@ export interface CreateReportPayload {
   longitude: number;
   locationLabel?: string;
   imageDataUrl?: string;
+  captureSource?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD';
   gpsAccuracyMeters?: number;
   isHardwareGeolocated?: boolean;
   isBlurry?: boolean;

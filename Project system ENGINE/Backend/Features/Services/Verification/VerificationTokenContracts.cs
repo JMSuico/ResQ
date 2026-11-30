@@ -875,12 +875,34 @@ public class HmacVerificationTokenCacheStrategy(
             || upper.Contains("EXPIRED", StringComparison.Ordinal)
             || upper.Contains("REVOKED", StringComparison.Ordinal)
             || upper.Contains("FAIL", StringComparison.Ordinal)
-            || upper.Contains("PENDING_MANUAL", StringComparison.Ordinal))
+            || upper.Contains("PENDING_MANUAL", StringComparison.Ordinal)
+            || upper.Contains("PENDING_REVIEW", StringComparison.Ordinal)
+            || upper.Contains("UNCERTAIN", StringComparison.Ordinal)
+            || upper.Contains("NEEDS_REVIEW", StringComparison.Ordinal)
+            || upper.Contains("AMBIGUOUS", StringComparison.Ordinal)
+            || upper.Contains("SPECIMEN", StringComparison.Ordinal)
+            || upper.Contains("AI_GENERATED", StringComparison.Ordinal)
+            || upper.Contains("TAMPERED", StringComparison.Ordinal)
+            || upper.Contains("TEMPLATE", StringComparison.Ordinal)
+            || upper.Contains("SYNTHETIC", StringComparison.Ordinal)
+            || upper.Contains("EDITED", StringComparison.Ordinal)
+            || upper.Contains("WRONG_", StringComparison.Ordinal)
+            || upper.Contains("DUPLICATE", StringComparison.Ordinal)
+            || upper.Contains("PROVIDER_UNAVAILABLE", StringComparison.Ordinal)
+            || upper.Contains("IMAGE_TOO_LARGE", StringComparison.Ordinal)
+            || upper == "UNKNOWN")
         {
             return false;
         }
 
-        return tokenType is "ID" or "FACIAL";
+        return tokenType switch
+        {
+            "ID" => upper is "GENUINE_PHYSICAL_ID" or "VERIFIED_GENUINE" or "AUTHENTIC" or "GENUINE" or "VALID" or "PASS"
+                    || upper.Contains("GENUINE", StringComparison.Ordinal),
+            "FACIAL" => upper is "LIVE_FACE_ID_MATCHED" or "MATCH" or "LIVE_MATCH" or "VERIFIED" or "PASS"
+                    || upper.Contains("MATCHED", StringComparison.Ordinal),
+            _ => false
+        };
     }
 
     private static TokenValidationResult InvalidResult(

@@ -15,6 +15,7 @@ import {
 import {
   type OcrErrorCode,
   computeAgeFromIsoDob,
+  normalizeFlexibleDobToIso,
   normalizeVisibleSex,
   sanitizeVisibleOcrFields
 } from '@/Libs/Vision/idScanner/ai/ocrFieldUtils';
@@ -182,7 +183,9 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<IdVerificationErrorCode>(
   'TIMEOUT',
   'NETWORK_ERROR',
   'INVALID_RESPONSE',
-  'EXTRACTION_FAILED'
+  'EXTRACTION_FAILED',
+  'INSUFFICIENT_VISIBLE_TEXT',
+  'REQUEST_FAILED'
 ]);
 
 export const persistStandbyIdToken = (token: string | null): void => {
@@ -269,6 +272,7 @@ const buildUserFriendlyRejectionMessage = (params: {
     case 'NON_ID_DOCUMENT':
       return 'Non-ID Document Detected: The uploaded image does not appear to be an official Government ID card (such as a selfie, screenshot, or unrelated document). Please upload clear Front and Back photos of your Government ID.';
     case 'UNREADABLE_OR_BLANK_IMAGE':
+    case 'INSUFFICIENT_VISIBLE_TEXT':
       return 'Unreadable or Blank ID Image: The uploaded ID image is blank, overly blurry, or lacks legible text. Please upload sharp, well-lit Front and Back photographs.';
     default:
       return cleanRaw || 'Government ID validation could not verify authenticity. Please re-upload clear Front and Back photographs of your Government ID.';
@@ -363,7 +367,8 @@ const buildVisibleAutoFillPayload = (
   };
 
   const { fields: sanitized } = sanitizeVisibleOcrFields(rawCandidate, result.rawText);
-  const cleanDob = sanitized.dob ?? '';
+  const rawDob = sanitized.dob ?? '';
+  const cleanDob = normalizeFlexibleDobToIso(rawDob) || rawDob;
   const cleanAge =
     sanitized.age && sanitized.age.trim().length > 0
       ? sanitized.age.trim()
@@ -671,6 +676,22 @@ export const useBackgroundIdVerification = ({
 
           const autoFillFields = buildVisibleAutoFillPayload(rawResult);
           onAutoFillRef.current?.(autoFillFields);
+
+          if (!issuedToken) {
+            setState({
+              status: 'PENDING_MANUAL_REVIEW',
+              canUnlockPersonalInfo: true,
+              idVerificationToken: null,
+              errorCode: rawCodeUpper ? normalizeErrorCode(rawCodeUpper) : null,
+              errorMessage: 'Verified visually; pending manual governance review (missing AI token)',
+              detectedIdType,
+              detectedIdLabel,
+              authenticityVerdict: authenticityVerdict ?? 'PENDING_MANUAL_REVIEW',
+              providerUsed,
+              ...roboflowTelemetry
+            });
+            return;
+          }
 
           setState({
             status: 'VERIFIED_GENUINE',

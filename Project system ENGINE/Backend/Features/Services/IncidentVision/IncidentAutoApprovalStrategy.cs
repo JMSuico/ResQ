@@ -38,21 +38,19 @@ public class ClaudeIncidentAutoApprovalStrategy : IIncidentAutoApprovalStrategy
 
     private static readonly string[] SevereAmbiguityMarkers =
     [
-        "cannot confirm",
-        "unable to confirm",
-        "unable to verify",
-        "cannot verify",
-        "cannot determine",
-        "unclear whether",
-        "unclear if",
+        "cannot determine whether this is an emergency",
         "no visible emergency",
+        "no emergency visible",
         "not a genuine",
         "not an emergency",
+        "not an incident",
         "too blurry",
         "severely obscured",
+        "completely obscured",
         "unrecognizable",
         "blank frame",
         "black frame",
+        "synthetic sensor",
         "false alarm"
     ];
 

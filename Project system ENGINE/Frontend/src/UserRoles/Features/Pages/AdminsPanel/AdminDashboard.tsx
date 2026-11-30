@@ -56,6 +56,7 @@ import {
   CLAY_WELL,
   formatIncidentStatusBadge,
   runStandbyAutoDispatch,
+  type RankedAvailableUnit,
   type StandbyAutoDispatchOutput
 } from './Shared/adminCommandHelpers';
 
@@ -426,32 +427,51 @@ export const AdminDashboard: FC = () => {
   const handleOneClickAutoDispatch = async (inc: ReportItem, preferredUnitCode?: string): Promise<void> => {
     setIsAutoDispatchingId(inc.id);
     try {
-      const dispatchPlan = await runStandbyAutoDispatch(
-        {
-          incidentId: 0,
-          targetReportId: inc.id,
-          incidentLat: Number(inc.currentLatitude ?? inc.latitude ?? KATIPUNAN_BASE_COORDS.latitude),
-          incidentLng: Number(inc.currentLongitude ?? inc.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
-          incidentType: inc.category,
-          severity: inc.severity,
-          requiredAgencyType: inc.recommendedAgencyUnit || undefined,
-          applyDispatch: true
-        },
-        roster
-      );
+      const dispatchBaseRequest = {
+        incidentId: 0,
+        targetReportId: inc.id,
+        incidentLat: Number(inc.currentLatitude ?? inc.latitude ?? KATIPUNAN_BASE_COORDS.latitude),
+        incidentLng: Number(inc.currentLongitude ?? inc.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
+        incidentType: inc.category,
+        severity: inc.severity,
+        requiredAgencyType: inc.recommendedAgencyUnit || undefined
+      };
 
-      const chosenRanked = preferredUnitCode
-        ? dispatchPlan.rankedUnits.find((u) => u.unit.unitCode === preferredUnitCode) || dispatchPlan.selectedUnit
-        : dispatchPlan.selectedUnit;
+      let chosenRanked: RankedAvailableUnit | null = null;
 
-      if (!chosenRanked) {
-        const noUnitMsg = 'No available units found in range for auto-dispatch.';
-        setErrorBanner(noUnitMsg);
-        showToast(noUnitMsg);
-        return;
+      if (preferredUnitCode) {
+        const dispatchPlan = await runStandbyAutoDispatch(
+          { ...dispatchBaseRequest, applyDispatch: false },
+          roster
+        );
+        chosenRanked =
+          dispatchPlan.rankedUnits.find((u) => u.unit.unitCode === preferredUnitCode) ||
+          dispatchPlan.selectedUnit;
+
+        if (!chosenRanked) {
+          const noUnitMsg = 'No available units found in range for auto-dispatch.';
+          setErrorBanner(noUnitMsg);
+          showToast(noUnitMsg);
+          return;
+        }
+
+        await allocateReportUnit(inc.id, chosenRanked.unit.id);
+      } else {
+        const dispatchPlan = await runStandbyAutoDispatch(
+          { ...dispatchBaseRequest, applyDispatch: true },
+          roster
+        );
+        chosenRanked = dispatchPlan.selectedUnit;
+
+        if (!chosenRanked) {
+          const noUnitMsg =
+            dispatchPlan.tacticalAiReasoning || 'No available units found in range for auto-dispatch.';
+          setErrorBanner(noUnitMsg);
+          showToast(noUnitMsg);
+          return;
+        }
       }
 
-      await allocateReportUnit(inc.id, chosenRanked.unit.id);
       setErrorBanner(null);
       setReports((prev) =>
         prev.map((r) =>

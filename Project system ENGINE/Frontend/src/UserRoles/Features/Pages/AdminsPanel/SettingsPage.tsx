@@ -141,7 +141,10 @@ export const SettingsPage: FC = () => {
         settings.forEach((s: SystemSetting) => {
           if (s.key === 'broadcastRadius' && s.value) setBroadcastRadius(s.value);
           if (s.key === 'laplacianThreshold' && s.value) setLaplacianThreshold(Number(s.value));
-          if (s.key === 'autoDispatchMode' && s.value !== undefined) setAutoDispatchMode(s.value === 'true');
+          if (s.key === 'autoDispatchMode' && s.value !== undefined) {
+            const normalized = s.value.trim().toLowerCase();
+            setAutoDispatchMode(normalized === 'true' || normalized === 'automatic');
+          }
           if (s.key === 'audioChimesEnabled' && s.value !== undefined) setAudioChimesEnabled(s.value === 'true');
           if (s.key === 'refreshIntervalSec' && s.value) setRefreshIntervalSec(Number(s.value));
           if (s.key === 'highContrastHud' && s.value !== undefined) setHighContrastHud(s.value === 'true');

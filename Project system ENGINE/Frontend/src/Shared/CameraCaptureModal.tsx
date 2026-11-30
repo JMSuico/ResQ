@@ -33,6 +33,7 @@ export interface CameraCaptureMetadata {
   longitude: number;
   accuracyMeters: number;
   isHardwareGeolocated: boolean;
+  captureSource?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD';
   analysisImageDataUrl?: string;
   aiPreview?: CameraCaptureAiPreview;
 }
@@ -60,6 +61,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeStreamRef = useRef<MediaStream | null>(null);
   const isMountedOpenRef = useRef<boolean>(false);
 
   const { coords, isHardwareGeolocated, signalQuality } = useGpsLocation();
@@ -76,16 +78,67 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   const [isAnalyzingAi, setIsAnalyzingAi] = useState<boolean>(false);
   const [aiPreview, setAiPreview] = useState<CameraCaptureAiPreview | null>(null);
 
+  const stopActiveStream = useCallback((): void => {
+    if (activeStreamRef.current) {
+      activeStreamRef.current.getTracks().forEach((track) => track.stop());
+      activeStreamRef.current = null;
+    }
+    setStream(null);
+  }, []);
+
+  const startCamera = useCallback(async (): Promise<void> => {
+    stopActiveStream();
+    setCameraError(null);
+    setIsUsingFallback(false);
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Live camera unavailable on this browser. Close this modal and use Upload Incident Photo.');
+      }
+
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: CANVAS_WIDTH },
+          height: { ideal: CANVAS_HEIGHT },
+          facingMode: 'environment'
+        },
+        audio: false
+      });
+
+      if (!isMountedOpenRef.current) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      activeStreamRef.current = mediaStream;
+      setStream(mediaStream);
+      if (videoRef.current) {
+        videoRef.current.srcObject = mediaStream;
+        videoRef.current.play().catch(() => {});
+      }
+      setIsUsingFallback(false);
+      setCameraError(null);
+    } catch (err: unknown) {
+      if (!isMountedOpenRef.current) {
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Live camera permission denied or unavailable. Close this modal and use Upload Incident Photo.';
+      setCameraError(msg);
+      setIsUsingFallback(true);
+      setStream(null);
+    }
+  }, [stopActiveStream]);
+
   useEffect(() => {
     isMountedOpenRef.current = isOpen;
     if (!isOpen) {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-        setStream(null);
-      }
+      stopActiveStream();
       setCapturedUrl(null);
       setCleanAnalysisUrl(null);
       setCameraError(null);
+      setIsUsingFallback(false);
       setBlurrinessScore(null);
       setIsBlurry(false);
       setIsAnalyzingAi(false);
@@ -94,42 +147,13 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       return;
     }
 
-    const startCamera = async () => {
-      try {
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          throw new Error('Live camera unavailable on this browser.');
-        }
-
-        const mediaStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: CANVAS_WIDTH },
-            height: { ideal: CANVAS_HEIGHT },
-            facingMode: 'environment'
-          },
-          audio: false
-        });
-
-        setStream(mediaStream);
-        if (videoRef.current) {
-          videoRef.current.srcObject = mediaStream;
-          videoRef.current.play().catch(() => {});
-        }
-        setIsUsingFallback(false);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Camera unavailable — synthetic frame active.';
-        setCameraError(msg);
-        setIsUsingFallback(true);
-      }
-    };
-
-    startCamera();
+    void startCamera();
 
     return () => {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-      }
+      isMountedOpenRef.current = false;
+      stopActiveStream();
     };
-  }, [isOpen]);
+  }, [isOpen, startCamera, stopActiveStream]);
 
   const runLiveAiPreCheck = useCallback(async (cleanDataUrl: string) => {
     setIsAnalyzingAi(true);
@@ -137,6 +161,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     try {
       const res = (await analyzeIncidentImage({
         imageDataUrl: cleanDataUrl,
+        captureSource: 'LIVE_CAMERA',
         categoryHint: categoryHint?.trim() || undefined,
         titleHint: titleHint?.trim() || undefined,
         noteHint: noteHint?.trim() || undefined
@@ -156,67 +181,56 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   }, [categoryHint, titleHint, noteHint]);
 
   const handleCaptureFrame = useCallback(() => {
+    if (isUsingFallback || !stream || !videoRef.current) {
+      setCameraError(
+        'Live camera stream is unavailable. Allow camera access and retry, or close this dialog to use Upload Incident Photo.'
+      );
+      return;
+    }
+
+    const videoEl = videoRef.current;
+    if (videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+      setCameraError('Camera stream is warming up; try capturing again in a moment.');
+      return;
+    }
+
+    const rawWidth = videoEl.videoWidth;
+    const rawHeight = videoEl.videoHeight;
+    const scale = Math.min(
+      1,
+      CANVAS_WIDTH / Math.max(1, rawWidth),
+      CANVAS_HEIGHT / Math.max(1, rawHeight)
+    );
+    const targetWidth = Math.max(1, Math.round(rawWidth * scale));
+    const targetHeight = Math.max(1, Math.round(rawHeight * scale));
+
     const canvas = canvasRef.current || document.createElement('canvas');
-    canvas.width = CANVAS_WIDTH;
-    canvas.height = CANVAS_HEIGHT;
-    const ctx = canvas.getContext('2d');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
     if (!ctx) return;
 
     let trackSettings: MediaTrackSettings | undefined;
-    if (stream) {
-      const videoTrack = stream.getVideoTracks()[0];
-      if (videoTrack) {
-        trackSettings = videoTrack.getSettings ? videoTrack.getSettings() : undefined;
-      }
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      trackSettings = videoTrack.getSettings ? videoTrack.getSettings() : undefined;
     }
 
-    if (videoRef.current && !isUsingFallback && stream) {
-      if (videoRef.current.readyState < 2 || videoRef.current.videoWidth === 0) {
-        setCameraError('Camera stream is warming up; try capturing again in a moment.');
-        return;
-      }
-      ctx.drawImage(videoRef.current, 0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-    } else {
-      ctx.fillStyle = '#2B010E';
-      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-
-      ctx.strokeStyle = '#670626';
-      ctx.lineWidth = 1;
-      for (let x = 0; x < CANVAS_WIDTH; x += 80) {
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, CANVAS_HEIGHT);
-        ctx.stroke();
-      }
-      for (let y = 0; y < CANVAS_HEIGHT; y += 80) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(CANVAS_WIDTH, y);
-        ctx.stroke();
-      }
-
-      ctx.strokeStyle = '#E9D9D0';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2, 110, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.fillStyle = '#F7F1EA';
-      ctx.font = 'bold 22px monospace';
-      ctx.fillText('RESQTRACK SYNTHETIC SENSOR', CANVAS_WIDTH / 2 - 180, CANVAS_HEIGHT / 2 - 12);
-      ctx.font = '15px monospace';
-      ctx.fillStyle = '#E9D9D0';
-      ctx.fillText('CAMERA STANDBY / SYNTHETIC FRAME', CANVAS_WIDTH / 2 - 165, CANVAS_HEIGHT / 2 + 24);
-    }
+    ctx.drawImage(videoEl, 0, 0, targetWidth, targetHeight);
 
     // 1. Capture clean un-watermarked pixels for AI object detection BEFORE drawing any overlay
     const cleanDataUrl = canvas.toDataURL('image/jpeg', 0.92);
     setCleanAnalysisUrl(cleanDataUrl);
 
-    // 2. Run Laplacian blurriness variance test on clean pixels
-    const { variance, meanLuminance } = computeLaplacianVariance(ctx, CANVAS_WIDTH, CANVAS_HEIGHT);
-    const dynamicCheck = calculateDynamicClarityThreshold(CANVAS_WIDTH, CANVAS_HEIGHT, meanLuminance, trackSettings);
+    // 2. Run Laplacian blurriness variance test on clean native-aspect pixels
+    const { variance, meanLuminance } = computeLaplacianVariance(ctx, targetWidth, targetHeight);
+    const dynamicCheck = calculateDynamicClarityThreshold(
+      targetWidth,
+      targetHeight,
+      meanLuminance,
+      trackSettings
+    );
     const blurry = variance < dynamicCheck.threshold;
 
     setBlurrinessScore(variance);
@@ -230,30 +244,28 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     const badgeHeight = 36;
 
     ctx.fillStyle = 'rgba(43, 1, 14, 0.72)';
-    ctx.fillRect(0, CANVAS_HEIGHT - badgeHeight, CANVAS_WIDTH, badgeHeight);
+    ctx.fillRect(0, targetHeight - badgeHeight, targetWidth, badgeHeight);
     ctx.fillStyle = '#670626';
-    ctx.fillRect(0, CANVAS_HEIGHT - badgeHeight, CANVAS_WIDTH, 2);
+    ctx.fillRect(0, targetHeight - badgeHeight, targetWidth, 2);
 
     ctx.fillStyle = '#F7F1EA';
-    ctx.font = 'bold 12px "JetBrains Mono", monospace';
+    ctx.font = targetWidth < 720 ? 'bold 10px "JetBrains Mono", monospace' : 'bold 12px "JetBrains Mono", monospace';
     ctx.fillText(
       `RESQTRACK  |  ${coords.latitude.toFixed(5)}N, ${coords.longitude.toFixed(5)}E (±${Math.round(coords.accuracy)}m ${gpsTag})  |  CLARITY ${variance}/${dynamicCheck.threshold}  |  ${nowTime}Z`,
-      16,
-      CANVAS_HEIGHT - 13
+      12,
+      targetHeight - 13,
+      Math.max(120, targetWidth - 24)
     );
 
     const displayDataUrl = canvas.toDataURL('image/jpeg', 0.92);
     setCapturedUrl(displayDataUrl);
 
     // Stop video stream immediately upon single snapshot
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      setStream(null);
-    }
+    stopActiveStream();
 
     // 4. Immediately trigger live AI pre-check on the clean un-watermarked frame
     void runLiveAiPreCheck(cleanDataUrl);
-  }, [coords, isHardwareGeolocated, signalQuality, isUsingFallback, stream, runLiveAiPreCheck]);
+  }, [coords, isHardwareGeolocated, signalQuality, isUsingFallback, stream, stopActiveStream, runLiveAiPreCheck]);
 
   const isAiAutoApproveReady = Boolean(
     aiPreview &&
@@ -266,7 +278,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   );
 
   const handleConfirmAndSend = () => {
-    if (!capturedUrl) return;
+    if (!capturedUrl || !cleanAnalysisUrl || isUsingFallback) return;
 
     const requiresManualVerification = aiPreview
       ? isBlurry || !isAiAutoApproveReady
@@ -282,7 +294,8 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       longitude: coords.longitude,
       accuracyMeters: coords.accuracy,
       isHardwareGeolocated,
-      analysisImageDataUrl: cleanAnalysisUrl || capturedUrl,
+      captureSource: 'LIVE_CAMERA',
+      analysisImageDataUrl: cleanAnalysisUrl,
       aiPreview: aiPreview ?? undefined
     });
 
@@ -291,10 +304,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
 
   const handleDiscardAndClose = () => {
     isMountedOpenRef.current = false;
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      setStream(null);
-    }
+    stopActiveStream();
     setCapturedUrl(null);
     setCleanAnalysisUrl(null);
     setAiPreview(null);
@@ -310,17 +320,18 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
         {/* Live Viewfinder / Single Snapshot Freeze */}
         <div className="relative aspect-video bg-[#2B010E] rounded-2xl overflow-hidden border-2 border-[#E9D9D0] shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)] flex items-center justify-center">
           {capturedUrl ? (
-            <img src={capturedUrl} alt="Captured evidence" className="w-full h-full object-cover" />
+            <img src={capturedUrl} alt="Captured evidence" className="w-full h-full object-contain" />
           ) : !isUsingFallback ? (
             <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
           ) : (
-            <div className="flex flex-col items-center justify-center p-6 text-center text-[#E9D9D0] gap-2">
+            <div className="flex flex-col items-center justify-center p-6 text-center text-[#E9D9D0] gap-2.5">
               <div className="w-12 h-12 rounded-full bg-[#670626]/60 border border-[#A83B4D]/50 flex items-center justify-center text-[#F7F1EA]">
                 <Camera className="w-6 h-6" />
               </div>
-              <p className="text-sm font-semibold text-[#F7F1EA]">Live Camera Standby</p>
-              <p className="text-xs text-[#E9D9D0]/80 max-w-xs">
-                {cameraError || 'Camera unavailable — synthetic frame active.'}
+              <p className="text-sm font-semibold text-[#F7F1EA]">Live Camera Required</p>
+              <p className="text-xs text-[#E9D9D0]/85 max-w-sm">
+                {cameraError ||
+                  'Camera permission was denied or no live video device is available. Allow camera access and retry, or close this dialog and use Upload Incident Photo.'}
               </p>
             </div>
           )}
@@ -437,19 +448,32 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
 
           <div className="flex items-center gap-3">
             {!capturedUrl ? (
-              <Button
-                variant="danger"
-                size="md"
-                onClick={handleCaptureFrame}
-                icon={<Camera className="w-5 h-5" />}
-              >
-                Snap Photo
-              </Button>
+              <>
+                {isUsingFallback && (
+                  <Button
+                    variant="outline"
+                    size="md"
+                    onClick={() => void startCamera()}
+                    icon={<RefreshCw className="w-4 h-4" />}
+                  >
+                    Retry Camera
+                  </Button>
+                )}
+                <Button
+                  variant="danger"
+                  size="md"
+                  disabled={isUsingFallback || !stream}
+                  onClick={handleCaptureFrame}
+                  icon={<Camera className="w-5 h-5" />}
+                >
+                  Snap Photo
+                </Button>
+              </>
             ) : (
               <Button
                 variant="success"
                 size="md"
-                disabled={isAnalyzingAi}
+                disabled={isAnalyzingAi || !cleanAnalysisUrl || isUsingFallback}
                 onClick={handleConfirmAndSend}
                 icon={<Check className="w-5 h-5" />}
               >

@@ -260,9 +260,10 @@ public class IdentityAiService : IIdentityAiService
             }
 
             attemptedConfiguredProvider = true;
+            GovIdForensicsResult? forensics;
             try
             {
-                GovIdForensicsResult? forensics = isClaudeSlot
+                forensics = isClaudeSlot
                     ? await _authenticityEvaluator.EvaluateAsync(
                         new GovIdAuthenticityInput(
                             FrontBytes: frontBytes,
@@ -282,23 +283,45 @@ public class IdentityAiService : IIdentityAiService
                         idType,
                         pairSha,
                         ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("OCR provider [{Provider}] upstream call failed ({Message}); continuing fallback chain.", provider, ex.Message);
+                var transientFailure = BuildFailureOcrResult(
+                    providerUsed: provider,
+                    idType: idType,
+                    errorCode: "PROVIDER_UNAVAILABLE",
+                    errorMessage: "Upstream OCR provider request failed; registration may proceed with pending manual review.",
+                    elapsedMs: sw.ElapsedMilliseconds);
+                transientFailure.AuthenticityVerdict = "PROVIDER_UNAVAILABLE";
+                transientFailure.RequiresPendingManualReview = true;
+                lastFailureResult = transientFailure;
+                continue;
+            }
 
-                if (forensics is null)
+            if (forensics is null)
+            {
+                continue;
+            }
+
+            if (forensics.Success && forensics.Fields is not null && forensics.Fields.ExtractedFields.Count > 0)
+            {
+                bool eligibleForIdToken = hasBackBytes &&
+                                          forensics.IsGenuineId &&
+                                          forensics.MatchesSelectedIdType &&
+                                          !forensics.AreSidesIdentical &&
+                                          !forensics.RequiresPendingManualReview &&
+                                          string.IsNullOrWhiteSpace(forensics.ErrorCode);
+
+                string? issuedToken = null;
+                List<string>? tokenWarnings = null;
+                if (eligibleForIdToken)
                 {
-                    continue;
-                }
-
-                if (forensics.Success && forensics.Fields is not null && forensics.Fields.ExtractedFields.Count > 0)
-                {
-                    bool eligibleForIdToken = hasBackBytes &&
-                                              forensics.IsGenuineId &&
-                                              forensics.MatchesSelectedIdType &&
-                                              !forensics.AreSidesIdentical &&
-                                              !forensics.RequiresPendingManualReview &&
-                                              string.IsNullOrWhiteSpace(forensics.ErrorCode);
-
-                    string? issuedToken = null;
-                    if (eligibleForIdToken)
+                    try
                     {
                         var issued = await _tokenCacheStrategy.IssueIdTokenAsync(
                             imagePairSha256: pairSha,
@@ -313,36 +336,39 @@ public class IdentityAiService : IIdentityAiService
                             IdTokenFrontHashBindings[issued.TokenId] = Convert.ToHexString(SHA256.HashData(frontBytes)).ToLowerInvariant();
                         }
                     }
-
-                    RoboflowWorkflowDetectionResult? fallbackIdDetection = forensics.RoboflowDetection;
-                    if (fallbackIdDetection is null && _roboflowWorkflowStrategy.IsPhilippineIdWorkflowConfigured)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
-                        fallbackIdDetection = await TryDetectPhilippineIdNonBlockingAsync(frontBytes, frontMime, idType, ct);
+                        throw;
                     }
-
-                    return MapForensicsToOcrResponse(forensics, idType, sw.ElapsedMilliseconds, issuedToken, fallbackIdDetection);
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "ID verification token issuance failed after successful OCR extraction; preserving extracted fields without token.");
+                        issuedToken = null;
+                        tokenWarnings = ["ID verification token issuance failed; extracted fields preserved without an auto-approval token."];
+                    }
                 }
 
-                AiOcrResponseDto mappedFailure = MapForensicsToOcrResponse(forensics, idType, sw.ElapsedMilliseconds);
-                lastFailureResult = mappedFailure;
-
-                if (IsTerminalForensicError(mappedFailure.ErrorCode))
+                RoboflowWorkflowDetectionResult? fallbackIdDetection = forensics.RoboflowDetection;
+                if (fallbackIdDetection is null && _roboflowWorkflowStrategy.IsPhilippineIdWorkflowConfigured)
                 {
-                    return mappedFailure;
+                    fallbackIdDetection = await TryDetectPhilippineIdNonBlockingAsync(frontBytes, frontMime, idType, ct);
                 }
+
+                AiOcrResponseDto responseDto = MapForensicsToOcrResponse(forensics, idType, sw.ElapsedMilliseconds, issuedToken, fallbackIdDetection);
+                if (tokenWarnings is { Count: > 0 })
+                {
+                    responseDto.Warnings.AddRange(tokenWarnings);
+                }
+
+                return responseDto;
             }
-            catch (Exception ex)
+
+            AiOcrResponseDto mappedFailure = MapForensicsToOcrResponse(forensics, idType, sw.ElapsedMilliseconds);
+            lastFailureResult = mappedFailure;
+
+            if (IsTerminalForensicError(mappedFailure.ErrorCode))
             {
-                _logger.LogWarning("OCR provider [{Provider}] upstream call failed ({Message}); continuing fallback chain.", provider, ex.Message);
-                var transientFailure = BuildFailureOcrResult(
-                    providerUsed: provider,
-                    idType: idType,
-                    errorCode: "PROVIDER_UNAVAILABLE",
-                    errorMessage: "Upstream OCR provider request failed; registration may proceed with pending manual review.",
-                    elapsedMs: sw.ElapsedMilliseconds);
-                transientFailure.AuthenticityVerdict = "PROVIDER_UNAVAILABLE";
-                transientFailure.RequiresPendingManualReview = true;
-                lastFailureResult = transientFailure;
+                return mappedFailure;
             }
         }
 
@@ -710,48 +736,52 @@ public class IdentityAiService : IIdentityAiService
         {
             if (_claudeClient.IsConfigured && hasCenter)
             {
-                try
+                string centerBase64 = Convert.ToBase64String(centerBytes);
+                if (centerBase64.Length <= 5_242_880)
                 {
-                    var payloadWithoutModel = new Dictionary<string, object>
+                    try
                     {
-                        ["max_tokens"] = 256,
-                        ["temperature"] = 0.0,
-                        ["messages"] = new object[]
+                        var payloadWithoutModel = new Dictionary<string, object>
                         {
-                            new
+                            ["max_tokens"] = 256,
+                            ["temperature"] = 0.0,
+                            ["messages"] = new object[]
                             {
-                                role = "user",
-                                content = new object[]
+                                new
                                 {
-                                    new
+                                    role = "user",
+                                    content = new object[]
                                     {
-                                        type = "image",
-                                        source = new
+                                        new
                                         {
-                                            type = "base64",
-                                            media_type = SharedGovIdForensicsEvaluator.NormalizeClaudeMime(liveCenterMime),
-                                            data = Convert.ToBase64String(centerBytes)
+                                            type = "image",
+                                            source = new
+                                            {
+                                                type = "base64",
+                                                media_type = SharedGovIdForensicsEvaluator.NormalizeClaudeMime(liveCenterMime),
+                                                data = centerBase64
+                                            }
+                                        },
+                                        new
+                                        {
+                                            type = "text",
+                                            text = "Verify 4-pose facial liveness and anthropometric geometry (Center oval alignment, Right yaw, Left yaw, Blink EAR delta). Respond with concise JSON."
                                         }
-                                    },
-                                    new
-                                    {
-                                        type = "text",
-                                        text = "Verify 4-pose facial liveness and anthropometric geometry (Center oval alignment, Right yaw, Left yaw, Blink EAR delta). Respond with concise JSON."
                                     }
                                 }
                             }
-                        }
-                    };
+                        };
 
-                    var attempt = await _claudeClient.SendMessagesAsync(payloadWithoutModel, ct);
-                    providerUsed = attempt.Success
-                        ? attempt.ModelUsed
-                        : "claude-local-anthropometric-fallback";
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning("Claude facial geometry check failed ({Message}); using local anthropometric descriptor.", ex.Message);
-                    providerUsed = "claude-local-anthropometric-fallback";
+                        var attempt = await _claudeClient.SendMessagesAsync(payloadWithoutModel, ct);
+                        providerUsed = attempt.Success
+                            ? attempt.ModelUsed
+                            : "claude-local-anthropometric-fallback";
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning("Claude facial geometry check failed ({Message}); using local anthropometric descriptor.", ex.Message);
+                        providerUsed = "claude-local-anthropometric-fallback";
+                    }
                 }
             }
 
@@ -1204,7 +1234,8 @@ public class IdentityAiService : IIdentityAiService
             "FAKE_OR_AI_GENERATED_ID" or
             "NON_ID_DOCUMENT" or
             "UNREADABLE_OR_BLANK_IMAGE" or
-            "INSUFFICIENT_VISIBLE_TEXT";
+            "INSUFFICIENT_VISIBLE_TEXT" or
+            "IMAGE_TOO_LARGE";
 
     private static VerificationTokenOptions ResolveVerificationTokenOptions(IConfiguration config)
     {
@@ -1343,9 +1374,11 @@ public class IdentityAiService : IIdentityAiService
         void AddPoseIfPresent(string key, string? primary, string? secondary, byte[] bytes)
         {
             if (bytes.Length == 0) return;
+            string fallbackDataUrl =
+                $"data:{SharedGovIdForensicsEvaluator.InferImageMimeFromBytes(bytes)};base64,{Convert.ToBase64String(bytes)}";
             string dataUrl = !string.IsNullOrWhiteSpace(primary)
                 ? primary
-                : (!string.IsNullOrWhiteSpace(secondary) ? secondary : Convert.ToBase64String(bytes));
+                : (!string.IsNullOrWhiteSpace(secondary) ? secondary : fallbackDataUrl);
             synthesized[key] = dataUrl;
         }
 
@@ -1648,6 +1681,12 @@ public class IdentityAiService : IIdentityAiService
             return cached with { CacheHit = true };
         }
 
+        string imageBase64 = Convert.ToBase64String(input.ImageBytes);
+        if (imageBase64.Length > 5_242_880)
+        {
+            return null;
+        }
+
         string datasetContext = _roboflowWorkflowStrategy.GetPretrainedDatasetPromptContext(
             taskType,
             input.SelectedIdType,
@@ -1684,7 +1723,7 @@ public class IdentityAiService : IIdentityAiService
                             {
                                 type = "base64",
                                 media_type = SharedGovIdForensicsEvaluator.NormalizeClaudeMime(input.MimeType),
-                                data = Convert.ToBase64String(input.ImageBytes)
+                                data = imageBase64
                             }
                         },
                         new
@@ -1707,7 +1746,7 @@ public class IdentityAiService : IIdentityAiService
 
             string cleanJson = SharedGovIdForensicsEvaluator.CleanJsonFences(attempt.RawText);
             List<RoboflowBoundingBox> predictions = RoboflowServerlessWorkflowStrategy
-                .ParsePredictionsFromJson(cleanJson, classes)
+                .ParsePredictionsFromJson(cleanJson, classes, taskType)
                 .Select(p =>
                 {
                     double x = p.X <= 1.0 && p.Width <= 1.0 ? Math.Round(p.X * 1000.0, 2) : p.X;

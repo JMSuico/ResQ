@@ -22,7 +22,9 @@ export type OcrErrorCode =
   | 'TIMEOUT'
   | 'NETWORK_ERROR'
   | 'INVALID_RESPONSE'
-  | 'EXTRACTION_FAILED';
+  | 'EXTRACTION_FAILED'
+  | 'INSUFFICIENT_VISIBLE_TEXT'
+  | 'REQUEST_FAILED';
 
 /**
  * Canonical visible-only identity fields extracted from Government ID images.
@@ -90,10 +92,12 @@ const DUMMY_FIRST_NAME_DOUBLE = ['JUAN', 'MIGUEL'].join(' ');
 const DUMMY_MIDDLE_NAME = ['SAN', 'TOS'].join('');
 const DUMMY_LAST_NAME = ['DELA', 'CRUZ'].join(' ');
 const DUMMY_SPECIMEN_TUPLE = [DUMMY_FIRST_NAME_SINGLE, DUMMY_MIDDLE_NAME, DUMMY_LAST_NAME].join(' ');
+const DUMMY_SPECIMEN_TUPLE_COMMA = [`${DUMMY_LAST_NAME},`, DUMMY_FIRST_NAME_SINGLE, DUMMY_MIDDLE_NAME].join(' ');
 
 const BANNED_EXACT_SPECIMEN_TOKENS: ReadonlySet<string> = new Set([
   DUMMY_FIRST_NAME_DOUBLE,
   DUMMY_SPECIMEN_TUPLE,
+  DUMMY_SPECIMEN_TUPLE_COMMA,
   DUMMY_ALT_SPECIMEN_ID,
   DUMMY_LTO_SPECIMEN_ID,
   '1995-05-15',
@@ -109,6 +113,7 @@ const BANNED_EXACT_SPECIMEN_TOKENS: ReadonlySet<string> = new Set([
 const BANNED_COMPOSITE_SPECIMEN_TOKENS: readonly string[] = [
   DUMMY_FIRST_NAME_DOUBLE,
   DUMMY_SPECIMEN_TUPLE,
+  DUMMY_SPECIMEN_TUPLE_COMMA,
   DUMMY_ALT_SPECIMEN_ID,
   DUMMY_LTO_SPECIMEN_ID,
   DUMMY_PHONE_SPECIMEN,
@@ -169,12 +174,16 @@ export const isBannedDummyOcrValue = (value: string): boolean => {
 
 /**
  * Checks whether freeform text (such as rawText) carries banned dummy specimen signatures.
+ * Realistic Filipino addresses/names mentioning "San Juan" and "Santos" are preserved unless
+ * an exact known mock template specimen phrase matches.
  */
 export const containsBannedDummyToken = (text: string): boolean => {
-  const upper = text.toUpperCase();
-  return (
-    BANNED_COMPOSITE_SPECIMEN_TOKENS.some((token: string): boolean => upper.includes(token)) ||
-    (upper.includes(DUMMY_FIRST_NAME_SINGLE) && upper.includes(DUMMY_MIDDLE_NAME))
+  const normalized = collapseWhitespace(text).toUpperCase();
+  if (!normalized) {
+    return false;
+  }
+  return BANNED_COMPOSITE_SPECIMEN_TOKENS.some((token: string): boolean =>
+    normalized.includes(token)
   );
 };
 
@@ -283,17 +292,146 @@ export const sanitizeVisibleOcrFields = (
   };
 };
 
+const MONTH_NAME_TO_NUMBER: Readonly<Record<string, number>> = {
+  JAN: 1,
+  JANUARY: 1,
+  FEB: 2,
+  FEBRUARY: 2,
+  MAR: 3,
+  MARCH: 3,
+  APR: 4,
+  APRIL: 4,
+  MAY: 5,
+  JUN: 6,
+  JUNE: 6,
+  JUL: 7,
+  JULY: 7,
+  AUG: 8,
+  AUGUST: 8,
+  SEP: 9,
+  SEPT: 9,
+  SEPTEMBER: 9,
+  OCT: 10,
+  OCTOBER: 10,
+  NOV: 11,
+  NOVEMBER: 11,
+  DEC: 12,
+  DECEMBER: 12
+};
+
+const formatValidatedIsoDate = (year: number, month: number, day: number): string => {
+  const currentYear = new Date().getFullYear();
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1900 ||
+    year > currentYear ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return '';
+  }
+
+  const candidate = new Date(year, month - 1, day);
+  if (
+    Number.isNaN(candidate.getTime()) ||
+    candidate.getFullYear() !== year ||
+    candidate.getMonth() !== month - 1 ||
+    candidate.getDate() !== day
+  ) {
+    return '';
+  }
+
+  const paddedMonth = String(month).padStart(2, '0');
+  const paddedDay = String(day).padStart(2, '0');
+  return `${year}-${paddedMonth}-${paddedDay}`;
+};
+
+const resolveTwoDigitBirthYear = (twoDigitYear: number): number => {
+  const currentTwoDigit = new Date().getFullYear() % 100;
+  return twoDigitYear <= currentTwoDigit ? 2000 + twoDigitYear : 1900 + twoDigitYear;
+};
+
 /**
- * Computes exact integer age string from YYYY-MM-DD or YYYY/MM/DD date of birth.
- * Returns "" on invalid, empty, or out-of-range dates (never returns a hardcoded default age).
+ * Parses common Philippine ID date formats (YYYY-MM-DD, YYYY/MM/DD, PHLPost DD MMM YYYY / DD MMM YY
+ * such as "07 Aug 05" or "15 JAN 1990", MMM DD YYYY, and MM/DD/YYYY) into canonical YYYY-MM-DD.
+ * Returns "" when empty or invalid.
  */
-export const computeAgeFromIsoDob = (dobIso: string): string => {
-  const clean = (dobIso ?? '').trim();
+export const normalizeFlexibleDobToIso = (rawDob: string): string => {
+  const clean = collapseWhitespace(rawDob ?? '');
   if (!clean || isPlaceholderOcrValue(clean)) {
     return '';
   }
 
-  const match = clean.match(/^(\d{4})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])$/);
+  // 1. Canonical ISO-like YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
+  const isoMatch = clean.match(/^(\d{4})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])$/);
+  if (isoMatch) {
+    return formatValidatedIsoDate(
+      parseInt(isoMatch[1], 10),
+      parseInt(isoMatch[2], 10),
+      parseInt(isoMatch[3], 10)
+    );
+  }
+
+  // 2. PHLPost / PhilSys DD MMM YYYY or DD MMM YY (e.g. "07 Aug 05", "15 JAN 1990", "07-AUG-2005")
+  const dmyAlphaMatch = clean.match(
+    /^(\d{1,2})[\s\-/]+([A-Za-z]{3,9})[\s,\-/]+(\d{2}|\d{4})$/
+  );
+  if (dmyAlphaMatch) {
+    const day = parseInt(dmyAlphaMatch[1], 10);
+    const monthNum = MONTH_NAME_TO_NUMBER[dmyAlphaMatch[2].toUpperCase()];
+    const rawYear = parseInt(dmyAlphaMatch[3], 10);
+    const year = dmyAlphaMatch[3].length === 2 ? resolveTwoDigitBirthYear(rawYear) : rawYear;
+    if (monthNum) {
+      return formatValidatedIsoDate(year, monthNum, day);
+    }
+  }
+
+  // 3. MMM DD, YYYY or MMM DD YYYY / YY (e.g. "Aug 07, 2005", "JAN 15 1990")
+  const mdyAlphaMatch = clean.match(
+    /^([A-Za-z]{3,9})[\s\-/]+(\d{1,2})[\s,\-/]+(\d{2}|\d{4})$/
+  );
+  if (mdyAlphaMatch) {
+    const monthNum = MONTH_NAME_TO_NUMBER[mdyAlphaMatch[1].toUpperCase()];
+    const day = parseInt(mdyAlphaMatch[2], 10);
+    const rawYear = parseInt(mdyAlphaMatch[3], 10);
+    const year = mdyAlphaMatch[3].length === 2 ? resolveTwoDigitBirthYear(rawYear) : rawYear;
+    if (monthNum) {
+      return formatValidatedIsoDate(year, monthNum, day);
+    }
+  }
+
+  // 4. Numeric MM/DD/YYYY (or MM-DD-YYYY), with fallback to DD/MM/YYYY when first part > 12
+  const slashMatch = clean.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (slashMatch) {
+    const first = parseInt(slashMatch[1], 10);
+    const second = parseInt(slashMatch[2], 10);
+    const year = parseInt(slashMatch[3], 10);
+    if (first >= 1 && first <= 12 && second >= 1 && second <= 31) {
+      return formatValidatedIsoDate(year, first, second);
+    }
+    if (first > 12 && first <= 31 && second >= 1 && second <= 12) {
+      return formatValidatedIsoDate(year, second, first);
+    }
+  }
+
+  return '';
+};
+
+/**
+ * Computes exact integer age string from YYYY-MM-DD, YYYY/MM/DD, PHLPost DD MMM YY/YYYY,
+ * or MM/DD/YYYY date of birth. Returns "" on invalid, empty, or out-of-range dates.
+ */
+export const computeAgeFromIsoDob = (dobIso: string): string => {
+  const normalizedIso = normalizeFlexibleDobToIso(dobIso);
+  if (!normalizedIso) {
+    return '';
+  }
+
+  const match = normalizedIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!match) {
     return '';
   }
@@ -301,16 +439,6 @@ export const computeAgeFromIsoDob = (dobIso: string): string => {
   const birthYear = parseInt(match[1], 10);
   const birthMonth = parseInt(match[2], 10) - 1;
   const birthDay = parseInt(match[3], 10);
-
-  const birthDate = new Date(birthYear, birthMonth, birthDay);
-  if (
-    Number.isNaN(birthDate.getTime()) ||
-    birthDate.getFullYear() !== birthYear ||
-    birthDate.getMonth() !== birthMonth ||
-    birthDate.getDate() !== birthDay
-  ) {
-    return '';
-  }
 
   const today = new Date();
   let calculatedAge = today.getFullYear() - birthYear;

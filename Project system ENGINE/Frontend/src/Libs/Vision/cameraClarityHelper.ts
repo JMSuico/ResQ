@@ -2,7 +2,7 @@
 // Responsibility: Shared client-side Laplacian edge variance and dynamic camera clarity threshold calculator.
 // Complies with Universal Lambdas (=>), zero 'any', and zero emojis.
 
-export const DEFAULT_CLARITY_THRESHOLD = 70.0;
+export const DEFAULT_CLARITY_THRESHOLD = 55.0;
 export const CANVAS_WIDTH = 1280;
 export const CANVAS_HEIGHT = 720;
 

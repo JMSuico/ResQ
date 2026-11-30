@@ -130,18 +130,23 @@ public class SharedGovIdForensicsEvaluator(
         "RawText"
     ];
 
+    private const int MaxAnthropicBase64Length = 5_242_880;
+    private const int PrimaryMaxTokens = 1280;
+    private const int TruncationRetryMaxTokens = 1536;
+
     private static readonly IReadOnlyDictionary<string, string[]> FieldAliases =
         new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
-            ["FirstName"] = ["GivenName"],
+            ["FirstName"] = ["GivenName", "GivenNames"],
             ["MiddleName"] = ["MiddleInitial"],
             ["Surname"] = ["LastName", "FamilyName"],
             ["DateOfBirth"] = ["Dob", "BirthDate"],
+            ["ExpirationDate"] = ["ValidUntil", "ExpiryDate"],
             ["Street"] = ["StreetOrPurok", "StreetPurok"],
             ["CityOrMunicipality"] = ["City", "Municipality"],
             ["Barangay"] = ["Brgy"],
             ["LicenseNumber"] = ["DocumentNumber"],
-            ["IdNumber"] = ["SerialNumber"],
+            ["IdNumber"] = ["SerialNumber", "PRN", "PostalReferenceNumber", "PCN", "CRN"],
             ["PhoneNumber"] = ["Phone", "MobileNumber"]
         };
 
@@ -273,6 +278,47 @@ public class SharedGovIdForensicsEvaluator(
             input.SelectedIdType,
             rfDetection);
 
+        string frontBase64 = Convert.ToBase64String(input.FrontBytes);
+        if (frontBase64.Length > MaxAnthropicBase64Length)
+        {
+            return BuildFailureResult(
+                errorCode: "IMAGE_TOO_LARGE",
+                errorMessage: "Front Government ID image exceeds the 5 MB AI Vision base64 payload limit. Please upload a smaller or compressed JPEG/PNG photo.",
+                authenticityVerdict: "IMAGE_TOO_LARGE",
+                detectedIdType: null,
+                detectedIdLabel: null,
+                matchesSelectedIdType: true,
+                frontSlotSide: null,
+                backSlotSide: null,
+                areSidesIdentical: false,
+                imagePairSha256: pairSha,
+                requiresPendingManualReview: false,
+                providerUsed: "DeterministicForensicPreFlight",
+                modelUsed: null,
+                roboflowDetection: rfDetection);
+        }
+
+        bool hasBackBytes = input.BackBytes is { Length: > 0 };
+        string? backBase64 = hasBackBytes ? Convert.ToBase64String(input.BackBytes!) : null;
+        if (backBase64 is not null && backBase64.Length > MaxAnthropicBase64Length)
+        {
+            return BuildFailureResult(
+                errorCode: "IMAGE_TOO_LARGE",
+                errorMessage: "Back Government ID image exceeds the 5 MB AI Vision base64 payload limit. Please upload a smaller or compressed JPEG/PNG photo.",
+                authenticityVerdict: "IMAGE_TOO_LARGE",
+                detectedIdType: null,
+                detectedIdLabel: null,
+                matchesSelectedIdType: true,
+                frontSlotSide: null,
+                backSlotSide: null,
+                areSidesIdentical: false,
+                imagePairSha256: pairSha,
+                requiresPendingManualReview: false,
+                providerUsed: "DeterministicForensicPreFlight",
+                modelUsed: null,
+                roboflowDetection: rfDetection);
+        }
+
         var contentBlocks = new List<object>
         {
             new
@@ -282,12 +328,11 @@ public class SharedGovIdForensicsEvaluator(
                 {
                     type = "base64",
                     media_type = NormalizeClaudeMime(input.FrontMimeType),
-                    data = Convert.ToBase64String(input.FrontBytes)
+                    data = frontBase64
                 }
             }
         };
 
-        bool hasBackBytes = input.BackBytes is { Length: > 0 };
         if (hasBackBytes)
         {
             contentBlocks.Add(new
@@ -297,7 +342,7 @@ public class SharedGovIdForensicsEvaluator(
                 {
                     type = "base64",
                     media_type = NormalizeClaudeMime(input.BackMimeType ?? "image/jpeg"),
-                    data = Convert.ToBase64String(input.BackBytes!)
+                    data = backBase64!
                 }
             });
         }
@@ -312,7 +357,7 @@ public class SharedGovIdForensicsEvaluator(
 
         var payloadWithoutModel = new Dictionary<string, object>
         {
-            ["max_tokens"] = 1024,
+            ["max_tokens"] = PrimaryMaxTokens,
             ["temperature"] = 0.0,
             ["system"] = new object[]
             {
@@ -366,29 +411,27 @@ public class SharedGovIdForensicsEvaluator(
                 attempt.HttpStatusCode,
                 attempt.ModelUsed);
 
-            bool isClientPayloadError =
-                attempt.HttpStatusCode is 400 or 413 or 415 or 422 &&
-                !string.Equals(attempt.ErrorCode, "CLAUDE_API_KEY_MISSING", StringComparison.OrdinalIgnoreCase);
+            return BuildClaudeHttpFailureResult(attempt, pairSha, rfDetection);
+        }
 
-            return BuildFailureResult(
-                errorCode: isClientPayloadError
-                    ? (attempt.ErrorCode ?? "UNREADABLE_OR_BLANK_IMAGE")
-                    : "PROVIDER_UNAVAILABLE",
-                errorMessage: attempt.ErrorMessage ?? (isClientPayloadError
-                    ? "The uploaded Government ID image payload could not be decoded cleanly by AI Vision. Upload a crisp JPEG or PNG image."
-                    : "Claude Vision verification service is unavailable; proceed with pending manual review."),
-                authenticityVerdict: isClientPayloadError ? "UNREADABLE_OR_BLANK" : "PROVIDER_UNAVAILABLE",
-                detectedIdType: null,
-                detectedIdLabel: null,
-                matchesSelectedIdType: true,
-                frontSlotSide: null,
-                backSlotSide: null,
-                areSidesIdentical: false,
-                imagePairSha256: pairSha,
-                requiresPendingManualReview: !isClientPayloadError,
-                providerUsed: attempt.ModelUsed,
-                modelUsed: attempt.ModelUsed,
-                roboflowDetection: rfDetection);
+        if (LooksLikeTruncatedJson(attempt.RawText))
+        {
+            var retryPayload = new Dictionary<string, object>(payloadWithoutModel)
+            {
+                ["max_tokens"] = TruncationRetryMaxTokens
+            };
+            try
+            {
+                ClaudeMessageAttemptResult retryAttempt = await _claudeClient.SendMessagesAsync(retryPayload, ct, input.PreferredModel);
+                if (retryAttempt.Success && !string.IsNullOrWhiteSpace(retryAttempt.RawText))
+                {
+                    attempt = retryAttempt;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Claude forensics truncation retry failed; continuing with initial response.");
+            }
         }
 
         GovIdForensicsResult parsed = ParseForensicOcrResponse(
@@ -407,6 +450,122 @@ public class SharedGovIdForensicsEvaluator(
         {
             RoboflowDetection = effectiveDetection
         };
+    }
+
+    private static bool LooksLikeTruncatedJson(string? rawText)
+    {
+        if (string.IsNullOrWhiteSpace(rawText))
+        {
+            return false;
+        }
+
+        string clean = CleanJsonFences(rawText);
+        return clean.Contains('{', StringComparison.Ordinal) && !TryIsValidJsonObject(clean);
+    }
+
+    private static GovIdForensicsResult BuildClaudeHttpFailureResult(
+        ClaudeMessageAttemptResult attempt,
+        string pairSha,
+        RoboflowWorkflowDetectionResult? rfDetection)
+    {
+        string msg = attempt.ErrorMessage ?? string.Empty;
+        string msgLower = msg.ToLowerInvariant();
+        string codeUpper = (attempt.ErrorCode ?? string.Empty).Trim().ToUpperInvariant();
+
+        bool isBillingOrAccountError =
+            codeUpper is "CLAUDE_API_KEY_MISSING" or "INSUFFICIENT_CREDITS" or "BILLING_ERROR" or "PROVIDER_UNAVAILABLE" ||
+            msgLower.Contains("credit", StringComparison.Ordinal) ||
+            msgLower.Contains("balance", StringComparison.Ordinal) ||
+            msgLower.Contains("billing", StringComparison.Ordinal) ||
+            msgLower.Contains("payment", StringComparison.Ordinal) ||
+            msgLower.Contains("purchase", StringComparison.Ordinal) ||
+            msgLower.Contains("upgrade", StringComparison.Ordinal) ||
+            msgLower.Contains("quota", StringComparison.Ordinal) ||
+            msgLower.Contains("rate_limit", StringComparison.Ordinal) ||
+            msgLower.Contains("rate limit", StringComparison.Ordinal) ||
+            msgLower.Contains("api key", StringComparison.Ordinal) ||
+            msgLower.Contains("authentication", StringComparison.Ordinal) ||
+            msgLower.Contains("permission", StringComparison.Ordinal) ||
+            msgLower.Contains("overload", StringComparison.Ordinal);
+
+        if (isBillingOrAccountError || attempt.HttpStatusCode is 0 or 401 or 402 or 403 or 404 or 429 or >= 500)
+        {
+            string providerMsg = isBillingOrAccountError && attempt.HttpStatusCode == 400
+                ? "Claude Vision verification service is temporarily unavailable due to provider billing or quota limits; proceed with pending manual review."
+                : (string.IsNullOrWhiteSpace(msg)
+                    ? "Claude Vision verification service is unavailable; proceed with pending manual review."
+                    : msg);
+
+            return BuildFailureResult(
+                errorCode: "PROVIDER_UNAVAILABLE",
+                errorMessage: providerMsg,
+                authenticityVerdict: "PROVIDER_UNAVAILABLE",
+                detectedIdType: null,
+                detectedIdLabel: null,
+                matchesSelectedIdType: true,
+                frontSlotSide: null,
+                backSlotSide: null,
+                areSidesIdentical: false,
+                imagePairSha256: pairSha,
+                requiresPendingManualReview: true,
+                providerUsed: attempt.ModelUsed,
+                modelUsed: attempt.ModelUsed,
+                roboflowDetection: rfDetection);
+        }
+
+        bool isSizeError =
+            attempt.HttpStatusCode == 413 ||
+            msgLower.Contains("5 mb", StringComparison.Ordinal) ||
+            msgLower.Contains("5mb", StringComparison.Ordinal) ||
+            msgLower.Contains("exceeds", StringComparison.Ordinal) ||
+            msgLower.Contains("too large", StringComparison.Ordinal) ||
+            msgLower.Contains("maximum", StringComparison.Ordinal) ||
+            msgLower.Contains("max_size", StringComparison.Ordinal);
+
+        if (isSizeError)
+        {
+            return BuildFailureResult(
+                errorCode: "IMAGE_TOO_LARGE",
+                errorMessage: "The uploaded Government ID image exceeds the 5 MB AI Vision payload limit. Please upload a smaller or compressed JPEG/PNG image.",
+                authenticityVerdict: "IMAGE_TOO_LARGE",
+                detectedIdType: null,
+                detectedIdLabel: null,
+                matchesSelectedIdType: true,
+                frontSlotSide: null,
+                backSlotSide: null,
+                areSidesIdentical: false,
+                imagePairSha256: pairSha,
+                requiresPendingManualReview: false,
+                providerUsed: attempt.ModelUsed,
+                modelUsed: attempt.ModelUsed,
+                roboflowDetection: rfDetection);
+        }
+
+        bool isClientPayloadError = attempt.HttpStatusCode is 400 or 415 or 422;
+        string resolvedClientCode = string.IsNullOrWhiteSpace(attempt.ErrorCode) ||
+                                    string.Equals(attempt.ErrorCode, "REQUEST_FAILED", StringComparison.OrdinalIgnoreCase)
+            ? "UNREADABLE_OR_BLANK_IMAGE"
+            : attempt.ErrorCode!;
+
+        return BuildFailureResult(
+            errorCode: isClientPayloadError ? resolvedClientCode : "PROVIDER_UNAVAILABLE",
+            errorMessage: string.IsNullOrWhiteSpace(msg)
+                ? (isClientPayloadError
+                    ? "The uploaded Government ID image payload could not be decoded cleanly by AI Vision. Upload a crisp JPEG or PNG image."
+                    : "Claude Vision verification service is unavailable; proceed with pending manual review.")
+                : msg,
+            authenticityVerdict: isClientPayloadError ? "UNREADABLE_OR_BLANK" : "PROVIDER_UNAVAILABLE",
+            detectedIdType: null,
+            detectedIdLabel: null,
+            matchesSelectedIdType: true,
+            frontSlotSide: null,
+            backSlotSide: null,
+            areSidesIdentical: false,
+            imagePairSha256: pairSha,
+            requiresPendingManualReview: !isClientPayloadError,
+            providerUsed: attempt.ModelUsed,
+            modelUsed: attempt.ModelUsed,
+            roboflowDetection: rfDetection);
     }
 
     internal static string BuildForensicSystemPrompt(
@@ -613,32 +772,57 @@ public class SharedGovIdForensicsEvaluator(
                     authenticityReason);
             }
 
-            if (string.Equals(frontSlotSide, "UNKNOWN", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(authenticityVerdict, "VERIFIED_GENUINE", StringComparison.OrdinalIgnoreCase))
-            {
-                return BuildFailureResult(
-                    "WRONG_ID_SIDE_FRONT_EXPECTED",
-                    reportedErrorMessage ?? "Invalid Government ID: The Front ID slot could not be confirmed as the Front side of a physical Government ID.",
-                    authenticityVerdict ?? "WRONG_ID_SIDE",
-                    detectedIdType,
-                    detectedIdLabel,
-                    explicitMatchesSelectedType ?? true,
-                    frontSlotSide,
-                    backSlotSide,
-                    false,
-                    imagePairSha256,
-                    false,
-                    provider,
-                    provider,
-                    authenticityReason);
-            }
+            string verdictUpper = (authenticityVerdict ?? string.Empty).Trim().ToUpperInvariant();
+            bool isNonIdVerdict = verdictUpper.Contains("NON_ID", StringComparison.Ordinal) ||
+                                  verdictUpper.Contains("SELFIE", StringComparison.Ordinal) ||
+                                  verdictUpper.Contains("RECEIPT", StringComparison.Ordinal) ||
+                                  verdictUpper.Contains("SCREENSHOT", StringComparison.Ordinal);
+
+            bool isUnreadableVerdict = verdictUpper.Contains("UNREADABLE", StringComparison.Ordinal) ||
+                                       verdictUpper.Contains("BLANK", StringComparison.Ordinal);
+
+            bool isFakeVerdict = verdictUpper.Contains("FAKE", StringComparison.Ordinal) ||
+                                 verdictUpper.Contains("SPECIMEN", StringComparison.Ordinal) ||
+                                 verdictUpper.Contains("AI_GENERATED", StringComparison.Ordinal) ||
+                                 verdictUpper.Contains("SYNTHETIC", StringComparison.Ordinal) ||
+                                 verdictUpper.Contains("EDITED", StringComparison.Ordinal) ||
+                                 verdictUpper.Contains("TEMPLATE", StringComparison.Ordinal) ||
+                                 verdictUpper.Contains("TAMPERED", StringComparison.Ordinal);
+
+            bool isUncertainVerdict = !isFakeVerdict &&
+                                      !isNonIdVerdict &&
+                                      !isUnreadableVerdict &&
+                                      (verdictUpper.Contains("UNCERTAIN", StringComparison.Ordinal) ||
+                                       verdictUpper.Contains("NEEDS_REVIEW", StringComparison.Ordinal) ||
+                                       verdictUpper.Contains("NEEDS_MANUAL_REVIEW", StringComparison.Ordinal) ||
+                                       verdictUpper.Contains("PENDING_REVIEW", StringComparison.Ordinal) ||
+                                       verdictUpper.Contains("PENDING_MANUAL", StringComparison.Ordinal) ||
+                                       verdictUpper.Contains("AMBIGUOUS", StringComparison.Ordinal));
+
+            bool isGenuineFrontVerdict =
+                string.Equals(authenticityVerdict, "GENUINE_PHYSICAL_ID", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(authenticityVerdict, "VERIFIED_GENUINE", StringComparison.OrdinalIgnoreCase);
+
+            bool isUnknownFrontExempt = explicitIsGenuineId != false && isGenuineFrontVerdict;
 
             if (string.Equals(frontSlotSide, "BACK", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(reportedErrorCode, "WRONG_ID_SIDE_FRONT_EXPECTED", StringComparison.OrdinalIgnoreCase))
+                string.Equals(reportedErrorCode, "WRONG_ID_SIDE_FRONT_EXPECTED", StringComparison.OrdinalIgnoreCase) ||
+                (string.Equals(frontSlotSide, "UNKNOWN", StringComparison.OrdinalIgnoreCase) &&
+                 !isUnknownFrontExempt &&
+                 explicitIsGenuineId == false &&
+                 !isUncertainVerdict &&
+                 !isNonIdVerdict &&
+                 !isUnreadableVerdict &&
+                 !isFakeVerdict &&
+                 unreadable != true &&
+                 string.IsNullOrWhiteSpace(reportedErrorCode)))
             {
+                bool isExplicitBack = string.Equals(frontSlotSide, "BACK", StringComparison.OrdinalIgnoreCase);
                 return BuildFailureResult(
                     "WRONG_ID_SIDE_FRONT_EXPECTED",
-                    reportedErrorMessage ?? "Invalid Government ID: You uploaded the Back side of your Government ID in the Front ID slot. Please upload the Front side showing your photo and identity details.",
+                    reportedErrorMessage ?? (isExplicitBack
+                        ? "Invalid Government ID: You uploaded the Back side of your Government ID in the Front ID slot. Please upload the Front side showing your photo and identity details."
+                        : "Invalid Government ID: The Front ID slot could not be confirmed as the Front side of a physical Government ID."),
                     authenticityVerdict ?? "WRONG_ID_SIDE",
                     detectedIdType,
                     detectedIdLabel,
@@ -700,12 +884,6 @@ public class SharedGovIdForensicsEvaluator(
                     authenticityReason);
             }
 
-            string verdictUpper = (authenticityVerdict ?? string.Empty).Trim().ToUpperInvariant();
-            bool isNonIdVerdict = verdictUpper.Contains("NON_ID", StringComparison.Ordinal) ||
-                                  verdictUpper.Contains("SELFIE", StringComparison.Ordinal) ||
-                                  verdictUpper.Contains("RECEIPT", StringComparison.Ordinal) ||
-                                  verdictUpper.Contains("SCREENSHOT", StringComparison.Ordinal);
-
             if (string.Equals(reportedErrorCode, "NON_ID_DOCUMENT", StringComparison.OrdinalIgnoreCase) ||
                 (explicitIsGenuineId == false && isNonIdVerdict) ||
                 isNonIdVerdict)
@@ -727,8 +905,6 @@ public class SharedGovIdForensicsEvaluator(
                     authenticityReason);
             }
 
-            bool isUnreadableVerdict = verdictUpper.Contains("UNREADABLE", StringComparison.Ordinal) ||
-                                       verdictUpper.Contains("BLANK", StringComparison.Ordinal);
             if (isUnreadableVerdict)
             {
                 return BuildFailureResult(
@@ -748,17 +924,9 @@ public class SharedGovIdForensicsEvaluator(
                     authenticityReason);
             }
 
-            bool isFakeVerdict = verdictUpper.Contains("FAKE", StringComparison.Ordinal) ||
-                                 verdictUpper.Contains("SPECIMEN", StringComparison.Ordinal) ||
-                                 verdictUpper.Contains("AI_GENERATED", StringComparison.Ordinal) ||
-                                 verdictUpper.Contains("SYNTHETIC", StringComparison.Ordinal) ||
-                                 verdictUpper.Contains("EDITED", StringComparison.Ordinal) ||
-                                 verdictUpper.Contains("TEMPLATE", StringComparison.Ordinal) ||
-                                 verdictUpper.Contains("TAMPERED", StringComparison.Ordinal);
-
             if (string.Equals(reportedErrorCode, "FAKE_OR_AI_GENERATED_ID", StringComparison.OrdinalIgnoreCase) ||
-                explicitIsGenuineId == false ||
-                isFakeVerdict)
+                isFakeVerdict ||
+                (explicitIsGenuineId == false && !isUncertainVerdict))
             {
                 return BuildFailureResult(
                     "FAKE_OR_AI_GENERATED_ID",
@@ -777,14 +945,20 @@ public class SharedGovIdForensicsEvaluator(
                     authenticityReason);
             }
 
-            bool canonicalConflict = IsCanonicalIdTypeConflict(selectedIdType, detectedIdType);
-            if (string.Equals(reportedErrorCode, "WRONG_GOVERNMENT_ID_TYPE", StringComparison.OrdinalIgnoreCase) ||
-                explicitMatchesSelectedType == false ||
-                canonicalConflict)
+            string? effectiveDetectedForMatch = detectedIdType ?? TryReadOptionalString(root, "IdType");
+            bool isEquivalentOrNonConflicting =
+                RoboflowPretrainedDatasets.AreEquivalentIdClasses(selectedIdType, effectiveDetectedForMatch) ||
+                !IsCanonicalIdTypeConflict(selectedIdType, effectiveDetectedForMatch);
+            bool canonicalConflict = IsCanonicalIdTypeConflict(selectedIdType, effectiveDetectedForMatch);
+
+            if (canonicalConflict ||
+                (explicitMatchesSelectedType == false && !isEquivalentOrNonConflicting) ||
+                (string.Equals(reportedErrorCode, "WRONG_GOVERNMENT_ID_TYPE", StringComparison.OrdinalIgnoreCase) &&
+                 (string.IsNullOrWhiteSpace(effectiveDetectedForMatch) || !isEquivalentOrNonConflicting)))
             {
                 string detectedLabel = !string.IsNullOrWhiteSpace(detectedIdLabel)
                     ? detectedIdLabel!
-                    : FormatIdTypeLabel(detectedIdType);
+                    : FormatIdTypeLabel(effectiveDetectedForMatch);
                 return BuildFailureResult(
                     "WRONG_GOVERNMENT_ID_TYPE",
                     reportedErrorMessage ?? $"Invalid Government ID: The uploaded image appears to be a {detectedLabel}, which does not match your selected Government ID type ({FormatIdTypeLabel(selectedIdType)}). Please upload the matching ID or change your selected ID type.",
@@ -802,7 +976,7 @@ public class SharedGovIdForensicsEvaluator(
                     authenticityReason);
             }
 
-            if (explicitSuccess == false)
+            if (explicitSuccess == false && !isUncertainVerdict)
             {
                 string fallbackCode = string.IsNullOrWhiteSpace(reportedErrorCode)
                     ? "UNREADABLE_OR_BLANK_IMAGE"
@@ -849,16 +1023,13 @@ public class SharedGovIdForensicsEvaluator(
 
             foreach (var coreKey in CoreIdFields)
             {
-                if (TryFindFieldElement(root, nestedFieldsObj, coreKey, out var prop))
+                var parsed = TryExtractBestField(root, nestedFieldsObj, coreKey, rootConfidence);
+                if (parsed.HasValue)
                 {
-                    var parsed = ReadFieldProperty(prop, rootConfidence);
-                    if (parsed.HasValue)
+                    fields[coreKey] = parsed.Value.Field;
+                    if (parsed.Value.HasExplicitConfidence)
                     {
-                        fields[coreKey] = parsed.Value.Field;
-                        if (parsed.Value.HasExplicitConfidence)
-                        {
-                            explicitConfidences.Add(parsed.Value.Field.Confidence);
-                        }
+                        explicitConfidences.Add(parsed.Value.Field.Confidence);
                     }
                 }
             }
@@ -868,6 +1039,25 @@ public class SharedGovIdForensicsEvaluator(
 
             if (visibleIdentityFieldCount == 0)
             {
+                if (isUncertainVerdict)
+                {
+                    return BuildFailureResult(
+                        "PENDING_MANUAL_REVIEW",
+                        reportedErrorMessage ?? authenticityReason ?? "Government ID authenticity is uncertain due to glare or lighting; proceed with pending manual review.",
+                        authenticityVerdict ?? "NEEDS_REVIEW",
+                        detectedIdType,
+                        detectedIdLabel,
+                        true,
+                        frontSlotSide,
+                        backSlotSide,
+                        false,
+                        imagePairSha256,
+                        requiresPendingManualReview: true,
+                        provider,
+                        provider,
+                        authenticityReason);
+                }
+
                 return BuildFailureResult(
                     "UNREADABLE_OR_BLANK_IMAGE",
                     "No readable identification fields were visible in the uploaded image.",
@@ -933,9 +1123,13 @@ public class SharedGovIdForensicsEvaluator(
                 ExtractedFields = fields
             };
 
+            List<string> warnings = isUncertainVerdict
+                ? [authenticityReason ?? "AI authenticity check was uncertain due to glare or lighting; flagged for manual review."]
+                : [];
+
             return new GovIdForensicsResult(
                 Success: true,
-                IsGenuineId: explicitIsGenuineId ?? true,
+                IsGenuineId: isUncertainVerdict ? false : (explicitIsGenuineId ?? true),
                 AuthenticityVerdict: string.IsNullOrWhiteSpace(authenticityVerdict) ? "GENUINE_PHYSICAL_ID" : authenticityVerdict!,
                 AuthenticityReason: authenticityReason,
                 DetectedIdType: canonicalDetected == "unknown" ? detectedIdType : canonicalDetected,
@@ -945,7 +1139,7 @@ public class SharedGovIdForensicsEvaluator(
                 BackSlotDetectedSide: backSlotSide,
                 AreSidesIdentical: false,
                 ImagePairSha256: imagePairSha256,
-                RequiresPendingManualReview: false,
+                RequiresPendingManualReview: isUncertainVerdict,
                 ErrorCode: null,
                 ErrorMessage: null,
                 ProviderUsed: provider,
@@ -954,7 +1148,7 @@ public class SharedGovIdForensicsEvaluator(
                 RawJson: cleanJson,
                 Fields: fieldsDto,
                 RawText: rawVisibleText ?? rawText,
-                Warnings: []);
+                Warnings: warnings);
         }
         catch (JsonException)
         {
@@ -1067,11 +1261,11 @@ public class SharedGovIdForensicsEvaluator(
         return s switch
         {
             var x when x == "dl" || x.Contains("driver", StringComparison.Ordinal) || x.Contains("lto", StringComparison.Ordinal) => "drivers",
-            var x when x.Contains("philsys", StringComparison.Ordinal) || x.Contains("national", StringComparison.Ordinal) || x.Contains("ephilid", StringComparison.Ordinal) || x.Contains("psa", StringComparison.Ordinal) => "philsys",
+            var x when x.Contains("philsys", StringComparison.Ordinal) || x.Contains("national", StringComparison.Ordinal) || x.Contains("ephilid", StringComparison.Ordinal) || x.Contains("e-philid", StringComparison.Ordinal) || x.Contains("philid", StringComparison.Ordinal) || x.Contains("psa", StringComparison.Ordinal) => "philsys",
             var x when x.Contains("passport", StringComparison.Ordinal) || x.Contains("dfa", StringComparison.Ordinal) => "passport",
             var x when x.Contains("prc", StringComparison.Ordinal) || x.Contains("professional", StringComparison.Ordinal) => "prc",
             var x when x.Contains("umid", StringComparison.Ordinal) => "umid",
-            var x when x.Contains("postal", StringComparison.Ordinal) || x.Contains("philpost", StringComparison.Ordinal) => "postal",
+            var x when x.Contains("postal", StringComparison.Ordinal) || x.Contains("phlpost", StringComparison.Ordinal) || x.Contains("philpost", StringComparison.Ordinal) => "postal",
             var x when x.Contains("voter", StringComparison.Ordinal) || x.Contains("comelec", StringComparison.Ordinal) => "voters",
             var x when x.Contains("senior", StringComparison.Ordinal) || x.Contains("osca", StringComparison.Ordinal) => "senior_citizen",
             var x when x.Contains("pwd", StringComparison.Ordinal) || x.Contains("disability", StringComparison.Ordinal) || x.Contains("ncda", StringComparison.Ordinal) => "pwd",
@@ -1085,7 +1279,7 @@ public class SharedGovIdForensicsEvaluator(
             var x when x.Contains("barangay", StringComparison.Ordinal) || x.Contains("brgy", StringComparison.Ordinal) => "barangay",
             var x when x.Contains("fire", StringComparison.Ordinal) || x.Contains("bfp", StringComparison.Ordinal) => "fire",
             var x when x.Contains("police", StringComparison.Ordinal) || x.Contains("pnp", StringComparison.Ordinal) => "police",
-            var x when x.Contains("rhu", StringComparison.Ordinal) || x.Contains("medic", StringComparison.Ordinal) => "rhu",
+            var x when x.Contains("rhu", StringComparison.Ordinal) || x.Contains("medic", StringComparison.Ordinal) || x.Contains("doh", StringComparison.Ordinal) => "rhu",
             _ => "unknown"
         };
     }
@@ -1317,18 +1511,53 @@ public class SharedGovIdForensicsEvaluator(
         if (string.IsNullOrWhiteSpace(dataUrl))
             return ("image/jpeg", string.Empty);
 
-        if (dataUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        string trimmed = dataUrl.Trim();
+        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
         {
-            int semiIdx = dataUrl.IndexOf(';');
-            int commaIdx = dataUrl.IndexOf(',');
+            int semiIdx = trimmed.IndexOf(';');
+            int commaIdx = trimmed.IndexOf(',');
             if (semiIdx > 5 && commaIdx > semiIdx)
             {
-                string mime = dataUrl[5..semiIdx];
-                string base64 = dataUrl[(commaIdx + 1)..];
+                string mime = trimmed[5..semiIdx];
+                string base64 = trimmed[(commaIdx + 1)..];
                 return (mime, base64);
             }
         }
-        return ("image/jpeg", dataUrl);
+
+        byte[] decoded = TryDecodeBase64(trimmed);
+        return (InferImageMimeFromBytes(decoded), trimmed);
+    }
+
+    internal static string InferImageMimeFromBytes(byte[]? bytes)
+    {
+        if (bytes is null || bytes.Length < 4)
+        {
+            return "image/jpeg";
+        }
+
+        if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+        {
+            return "image/png";
+        }
+
+        if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        {
+            return "image/jpeg";
+        }
+
+        if (bytes.Length >= 12 &&
+            bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+            bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+        {
+            return "image/webp";
+        }
+
+        if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38)
+        {
+            return "image/gif";
+        }
+
+        return "image/jpeg";
     }
 
     internal static byte[] TryDecodeDataUrlBytes(string? dataUrlOrBase64)
@@ -1400,32 +1629,43 @@ public class SharedGovIdForensicsEvaluator(
         };
     }
 
-    private static bool TryFindFieldElement(
+    private static (ExtractedFieldDto Field, bool HasExplicitConfidence)? TryExtractBestField(
         JsonElement root,
         JsonElement? nestedFieldsObj,
         string canonicalKey,
-        out JsonElement element)
+        double? rootConfidence)
     {
-        if (nestedFieldsObj.HasValue && TryGetPropertyCaseInsensitive(nestedFieldsObj.Value, canonicalKey, out element))
-            return true;
+        if (nestedFieldsObj.HasValue && TryGetPropertyCaseInsensitive(nestedFieldsObj.Value, canonicalKey, out var nestedEl))
+        {
+            var parsed = ReadFieldProperty(nestedEl, rootConfidence);
+            if (parsed.HasValue) return parsed;
+        }
 
-        if (TryGetPropertyCaseInsensitive(root, canonicalKey, out element))
-            return true;
+        if (TryGetPropertyCaseInsensitive(root, canonicalKey, out var rootEl))
+        {
+            var parsed = ReadFieldProperty(rootEl, rootConfidence);
+            if (parsed.HasValue) return parsed;
+        }
 
         if (FieldAliases.TryGetValue(canonicalKey, out var aliases))
         {
             foreach (string alias in aliases)
             {
-                if (nestedFieldsObj.HasValue && TryGetPropertyCaseInsensitive(nestedFieldsObj.Value, alias, out element))
-                    return true;
+                if (nestedFieldsObj.HasValue && TryGetPropertyCaseInsensitive(nestedFieldsObj.Value, alias, out var aliasNestedEl))
+                {
+                    var parsed = ReadFieldProperty(aliasNestedEl, rootConfidence);
+                    if (parsed.HasValue) return parsed;
+                }
 
-                if (TryGetPropertyCaseInsensitive(root, alias, out element))
-                    return true;
+                if (TryGetPropertyCaseInsensitive(root, alias, out var aliasRootEl))
+                {
+                    var parsed = ReadFieldProperty(aliasRootEl, rootConfidence);
+                    if (parsed.HasValue) return parsed;
+                }
             }
         }
 
-        element = default;
-        return false;
+        return null;
     }
 
     private static (ExtractedFieldDto Field, bool HasExplicitConfidence)? ReadFieldProperty(
@@ -1659,6 +1899,23 @@ public class ClaudeFaceToGovIdMatchStrategy(
             ? BuildBiometricMatchSystemPrompt()
             : $"{BuildBiometricMatchSystemPrompt()}\n{faceDatasetContext}";
 
+        const int maxAnthropicBase64Length = 5_242_880;
+        string frontIdBase64 = Convert.ToBase64String(input.FrontIdBytes);
+        string liveFacialBase64 = Convert.ToBase64String(input.LiveFacialBytes);
+        if (frontIdBase64.Length > maxAnthropicBase64Length || liveFacialBase64.Length > maxAnthropicBase64Length)
+        {
+            return BuildFailure(
+                errorCode: "IMAGE_TOO_LARGE",
+                errorMessage: "Uploaded Government ID or live facial capture exceeds the 5 MB AI Vision base64 payload limit.",
+                providerUsed: "DeterministicBiometricPreFlight",
+                modelUsed: null,
+                isLiveHuman: false,
+                faceToIdSimilarity: 0.0,
+                requiresPendingManualReview: false,
+                geometryVerdict: "IMAGE_TOO_LARGE",
+                diagnostics: ["Image base64 length exceeded 5,242,880 bytes."]);
+        }
+
         var contentBlocks = new List<object>
         {
             new
@@ -1668,7 +1925,7 @@ public class ClaudeFaceToGovIdMatchStrategy(
                 {
                     type = "base64",
                     media_type = SharedGovIdForensicsEvaluator.NormalizeClaudeMime(input.FrontIdMimeType),
-                    data = Convert.ToBase64String(input.FrontIdBytes)
+                    data = frontIdBase64
                 }
             },
             new
@@ -1678,13 +1935,19 @@ public class ClaudeFaceToGovIdMatchStrategy(
                 {
                     type = "base64",
                     media_type = SharedGovIdForensicsEvaluator.NormalizeClaudeMime(input.LiveFacialMimeType),
-                    data = Convert.ToBase64String(input.LiveFacialBytes)
+                    data = liveFacialBase64
                 }
             }
         };
 
         foreach (var (bytes, mime) in extraPoseFrames)
         {
+            string poseBase64 = Convert.ToBase64String(bytes);
+            if (poseBase64.Length > maxAnthropicBase64Length)
+            {
+                continue;
+            }
+
             contentBlocks.Add(new
             {
                 type = "image",
@@ -1692,7 +1955,7 @@ public class ClaudeFaceToGovIdMatchStrategy(
                 {
                     type = "base64",
                     media_type = SharedGovIdForensicsEvaluator.NormalizeClaudeMime(mime),
-                    data = Convert.ToBase64String(bytes)
+                    data = poseBase64
                 }
             });
         }

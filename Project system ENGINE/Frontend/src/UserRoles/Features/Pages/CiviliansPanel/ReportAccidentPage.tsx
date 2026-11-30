@@ -244,13 +244,17 @@ export const ReportAccidentPage: React.FC = () => {
 
   const triggerDualAiVisionAnalysis = async (
     nextImageDataUrl: string,
-    preserveExistingOnFailure = false
+    preserveExistingOnFailure = false,
+    captureSourceOverride?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD'
   ): Promise<void> => {
     setIsAnalyzingAi(true);
     setAiAnalysisUnavailable(null);
+    const captureSource =
+      captureSourceOverride || captureMetadata?.captureSource || 'MANUAL_UPLOAD';
     try {
       const res = (await analyzeIncidentImage({
         imageDataUrl: nextImageDataUrl,
+        captureSource,
         titleHint: title.trim() || undefined,
         noteHint: note.trim() || undefined,
         categoryHint: category
@@ -270,15 +274,23 @@ export const ReportAccidentPage: React.FC = () => {
 
   const handleCaptureComplete = (dataUrl: string, meta: CameraCaptureMetadata): void => {
     setError(null);
+    const resolvedSource = meta.captureSource || 'LIVE_CAMERA';
     setImageDataUrl(dataUrl);
-    setCaptureMetadata(meta);
+    setCaptureMetadata({
+      ...meta,
+      captureSource: resolvedSource
+    });
     if (meta.aiPreview) {
       applyAiAnalysisResult(meta.aiPreview);
       setIsAnalyzingAi(false);
       return;
     }
     setAiAnalysis(null);
-    void triggerDualAiVisionAnalysis(meta.analysisImageDataUrl || dataUrl);
+    void triggerDualAiVisionAnalysis(
+      meta.analysisImageDataUrl || dataUrl,
+      false,
+      resolvedSource
+    );
   };
 
   const handleFileUploadChange = (e: React.ChangeEvent<HTMLInputElement>): void => {
@@ -340,9 +352,10 @@ export const ReportAccidentPage: React.FC = () => {
           longitude: coords.longitude,
           accuracyMeters: coords.accuracy,
           isHardwareGeolocated,
+          captureSource: 'MANUAL_UPLOAD',
           analysisImageDataUrl: compressedDataUrl
         });
-        void triggerDualAiVisionAnalysis(compressedDataUrl);
+        void triggerDualAiVisionAnalysis(compressedDataUrl, false, 'MANUAL_UPLOAD');
       };
       img.onerror = () => {
         setError('Unable to decode uploaded image file.');
@@ -431,6 +444,7 @@ export const ReportAccidentPage: React.FC = () => {
         requiresManualVerification,
         locationLabel: locationLabel.trim() || autoResolvedStreet,
         imageDataUrl: captureMetadata?.analysisImageDataUrl || imageDataUrl || undefined,
+        captureSource: captureMetadata?.captureSource || 'MANUAL_UPLOAD',
         reporterContactNumber: trimmedContact || undefined,
         roboflowModelId: aiAnalysis?.roboflowModelId ?? null,
         roboflowPrediction: aiAnalysis?.roboflowPrediction ?? null,
@@ -1365,89 +1379,113 @@ export const ReportAccidentPage: React.FC = () => {
         title="Confirm Reports Incident"
         size="md"
       >
-        <div className="flex flex-col gap-4 text-[#670626]">
-          <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3 text-sm font-mono">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Title</span>
-              <span className="text-[#670626] font-bold truncate max-w-[240px]">{title}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Verification</span>
-              <span
-                className={`px-2.5 py-0.5 rounded-full border font-bold text-xs ${
-                  isAutoApproveEligible
-                    ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
-                    : 'bg-[#F7F1EA] border-[#A83B4D]/45 text-[#670626]'
-                }`}
-              >
-                {isAutoApproveEligible ? 'AI Auto-Approved Eligible' : 'Awaiting Triage'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Routing</span>
-              <span className="text-[#670626] font-bold">{routingInfo.agencies.join(', ')}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Severity</span>
-              <span className="text-[#670626] font-black uppercase">{severity}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Address</span>
-              <span className="text-[#670626] font-bold text-right truncate max-w-[240px]">
-                {locationLabel.trim() || autoResolvedStreet}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Location</span>
-              <span className="text-[#670626] font-bold">
-                {coords.latitude.toFixed(5)}° N, {coords.longitude.toFixed(5)}° E (±
-                {Math.round(coords.accuracy)}m)
-              </span>
-            </div>
-            {reporterContactNumber.trim() && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[#A83B4D]">Contact</span>
-                <span className="text-[#670626] font-bold">{reporterContactNumber.trim()}</span>
-              </div>
-            )}
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Photo</span>
-              <span className="text-[#670626] font-bold flex items-center gap-1.5">
-                {imageDataUrl ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Attached</span>
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle className="w-4 h-4 text-[#A83B4D]" />
-                    <span>None</span>
-                  </>
-                )}
-              </span>
-            </div>
-          </div>
+        {(() => {
+          const hasHardwareGpsLock = isHardwareGeolocated && !coords.isFallback;
+          const isConfirmAutoApproveReady = isAutoApproveEligible && hasHardwareGpsLock;
 
-          <div className="flex items-center gap-3 pt-2">
-            <CivilianButton
-              variant="danger"
-              size="lg"
-              isLoading={isLoading}
-              disabled={isLoading || isAnalyzingAi}
-              onClick={handleFinalSubmit}
-              className="flex-1 !py-3.5 font-black uppercase tracking-wider text-sm"
-            >
-              {isLoading ? 'AI Verifying & Submitting Report...' : 'Submit Report'}
-            </CivilianButton>
-            <CivilianButton
-              variant="outline"
-              size="md"
-              onClick={() => setIsConfirmModalOpen(false)}
-            >
-              Cancel
-            </CivilianButton>
-          </div>
-        </div>
+          return (
+            <div className="flex flex-col gap-4 text-[#670626]">
+              {!hasHardwareGpsLock && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-mono flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
+                  <span>
+                    Hardware GPS lock is unavailable (fallback coordinates active). Even with AI scene verification, this report will require manual duty officer triage instead of auto-dispatch.
+                  </span>
+                </div>
+              )}
+
+              <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3 text-sm font-mono">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Title</span>
+                  <span className="text-[#670626] font-bold truncate max-w-[240px]">{title}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Verification</span>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full border font-bold text-xs ${
+                      isConfirmAutoApproveReady
+                        ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
+                        : isAutoApproveEligible && !hasHardwareGpsLock
+                        ? 'bg-amber-100 border-amber-400 text-amber-900'
+                        : 'bg-[#F7F1EA] border-[#A83B4D]/45 text-[#670626]'
+                    }`}
+                  >
+                    {isConfirmAutoApproveReady
+                      ? 'AI Auto-Approved Eligible'
+                      : isAutoApproveEligible && !hasHardwareGpsLock
+                      ? 'Awaiting Triage (No Hardware GPS)'
+                      : 'Awaiting Triage'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Routing</span>
+                  <span className="text-[#670626] font-bold">{routingInfo.agencies.join(', ')}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Severity</span>
+                  <span className="text-[#670626] font-black uppercase">{severity}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Address</span>
+                  <span className="text-[#670626] font-bold text-right truncate max-w-[240px]">
+                    {locationLabel.trim() || autoResolvedStreet}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Location</span>
+                  <span className="text-[#670626] font-bold">
+                    {coords.latitude.toFixed(5)}° N, {coords.longitude.toFixed(5)}° E (±
+                    {Math.round(coords.accuracy)}m)
+                  </span>
+                </div>
+                {reporterContactNumber.trim() && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#A83B4D]">Contact</span>
+                    <span className="text-[#670626] font-bold">{reporterContactNumber.trim()}</span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#A83B4D]">Photo</span>
+                  <span className="text-[#670626] font-bold flex items-center gap-1.5">
+                    {imageDataUrl ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>
+                          Attached ({captureMetadata?.captureSource === 'LIVE_CAMERA' ? 'Live Camera' : 'Manual Upload'})
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle className="w-4 h-4 text-[#A83B4D]" />
+                        <span>None</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 pt-2">
+                <CivilianButton
+                  variant="danger"
+                  size="lg"
+                  isLoading={isLoading}
+                  disabled={isLoading || isAnalyzingAi}
+                  onClick={handleFinalSubmit}
+                  className="flex-1 !py-3.5 font-black uppercase tracking-wider text-sm"
+                >
+                  {isLoading ? 'AI Verifying & Submitting Report...' : 'Submit Report'}
+                </CivilianButton>
+                <CivilianButton
+                  variant="outline"
+                  size="md"
+                  onClick={() => setIsConfirmModalOpen(false)}
+                >
+                  Cancel
+                </CivilianButton>
+              </div>
+            </div>
+          );
+        })()}
       </CivilianModalCard>
 
       {/* Incident Camera Capture Modal */}
