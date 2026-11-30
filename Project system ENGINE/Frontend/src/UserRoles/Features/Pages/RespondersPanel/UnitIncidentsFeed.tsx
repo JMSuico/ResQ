@@ -22,6 +22,8 @@ import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import { computeTwoMinFadeSecondsLeft } from '@/Endpoints/analyticsApi';
 import {
   ImageLightboxModal,
+  AuthenticatedImage,
+  AuthenticatedVideo,
   SearchBar,
   TableCardToggle,
   useTableCardView,
@@ -853,8 +855,9 @@ export const UnitIncidentsFeed: React.FC = () => {
                   >
                     {previewThumb ? (
                       <div className="relative group">
-                        <img
+                        <AuthenticatedImage
                           src={previewThumb}
+                          cacheKey={inc.id}
                           alt={inc.title}
                           className="w-24 h-24 sm:w-28 sm:h-28 rounded-xl object-cover border border-[#670626]/20 group-hover:border-[#670626] transition-colors"
                         />
@@ -1447,13 +1450,13 @@ export const UnitIncidentsFeed: React.FC = () => {
 
                 <div className="w-full max-h-[340px] flex items-center justify-center overflow-hidden rounded-xl bg-[#4A041A]/10 border border-[#670626]/15 p-2">
                   {activeEvidenceItem.mediaType === 'video' ? (
-                    <video
+                    <AuthenticatedVideo
                       src={activeEvidenceItem.url}
                       controls
                       className="max-h-[320px] rounded object-contain"
                     />
                   ) : (
-                    <img
+                    <AuthenticatedImage
                       src={activeEvidenceItem.url}
                       alt={activeEvidenceItem.caption}
                       onClick={() => {
@@ -1513,7 +1516,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                       {item.mediaType === 'video' ? (
                         <Video className="w-4 h-4 text-[#670626] mb-0.5" />
                       ) : (
-                        <img
+                        <AuthenticatedImage
                           src={item.url}
                           alt={`Slot ${idx + 1}`}
                           className="absolute inset-0 w-full h-full object-cover opacity-75"

@@ -20,6 +20,11 @@ import {
 } from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
+import { AuthenticatedImage, AuthenticatedVideo } from './AuthenticatedImage';
+import {
+  buildAuthenticatedMediaUrl,
+  getAuthenticatedMediaHeaders
+} from '@/Hooks/useAuthenticatedImageUrl';
 import { formatDateTimeWithSecondsAmPm } from './radarPointerCategories';
 
 export interface LightboxMediaItem {
@@ -135,14 +140,43 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
     setActiveIndex((prev) => (prev + 1) % normalizedMedia.length);
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!activeItem?.url) return;
-    const link = document.createElement('a');
-    link.href = activeItem.url;
-    link.download = `resqtrack-evidence-${activeIndex + 1}-${Date.now()}.png`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const raw = activeItem.url.trim();
+    const needsAuth =
+      !raw.startsWith('data:') &&
+      !raw.startsWith('blob:') &&
+      (raw.includes('/api/') || raw.startsWith('/'));
+
+    if (!needsAuth) {
+      const link = document.createElement('a');
+      link.href = raw;
+      link.download = `resqtrack-evidence-${activeIndex + 1}-${Date.now()}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
+
+    try {
+      const response = await fetch(buildAuthenticatedMediaUrl(raw), {
+        method: 'GET',
+        credentials: 'include',
+        headers: getAuthenticatedMediaHeaders()
+      });
+      if (!response.ok) return;
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `resqtrack-evidence-${activeIndex + 1}-${Date.now()}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    } catch {
+      // Ignore transient download failures
+    }
   };
 
   const handleModalClose = () => {
@@ -271,7 +305,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
                         : 'border-[#D8C1B5] hover:border-[#A83B4D]'
                     }`}
                   >
-                    <img
+                    <AuthenticatedImage
                       src={item.url}
                       alt={item.caption || `Capture ${idx + 1}`}
                       className="w-full h-24 object-cover bg-[#240812]"
@@ -299,13 +333,13 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
                 )}
 
                 {activeItem.type === 'video' ? (
-                  <video
+                  <AuthenticatedVideo
                     src={activeItem.url}
                     controls
                     className="max-h-[56vh] object-contain rounded"
                   />
                 ) : (
-                  <img
+                  <AuthenticatedImage
                     src={activeItem.url}
                     alt={activeItem.caption || title}
                     style={{
@@ -351,7 +385,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
                         : 'border-[#D8C1B5] opacity-75 hover:opacity-100'
                     }`}
                   >
-                    <img
+                    <AuthenticatedImage
                       src={item.url}
                       alt={`Thumb ${idx + 1}`}
                       className="w-full h-12 object-cover bg-[#240812]"

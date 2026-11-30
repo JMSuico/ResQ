@@ -39,6 +39,7 @@ import {
   CameraCaptureModal,
   CameraCaptureMetadata,
   ImageLightboxModal,
+  AuthenticatedImage,
   Button,
   ResponderClosureEvidenceModal,
   ColleagueMentionPicker
@@ -1788,7 +1789,7 @@ export const MyReportsPage: React.FC = () => {
                         onClick={() => setLightboxImageUrl(photo.url)}
                         className="group relative rounded-xl overflow-hidden border border-[#670626]/20 bg-[#F7F1EA] cursor-pointer hover:border-[#670626] transition-all"
                       >
-                        <img
+                        <AuthenticatedImage
                           src={photo.url}
                           alt={photo.caption || `Evidence #${index + 1}`}
                           className="w-full h-28 object-cover group-hover:scale-105 transition-transform"
@@ -1874,7 +1875,7 @@ export const MyReportsPage: React.FC = () => {
                 <div className="grid grid-cols-3 gap-2.5">
                   {capturedPhotos.map((p, idx) => (
                     <div key={p.id} className="rounded-xl overflow-hidden border border-emerald-700/35 bg-[#F7F1EA]">
-                      <img src={p.url} alt={`Capture ${idx + 1}`} className="w-full h-24 object-cover" />
+                      <AuthenticatedImage src={p.url} alt={`Capture ${idx + 1}`} className="w-full h-24 object-cover" />
                       <div className="p-1.5 text-xs text-emerald-800 font-bold truncate">{p.timestamp}</div>
                     </div>
                   ))}

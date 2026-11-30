@@ -11,6 +11,7 @@ export * from './SkeletonLoader';
 export * from './DefaultFloatingModalCard';
 export * from './ProfileFloatingModalCard';
 export * from './ImageLightboxModal';
+export * from './AuthenticatedImage';
 export * from './CameraCaptureModal';
 export * from './DeployRespondersModal';
 export * from './SatelliteCommandMap';

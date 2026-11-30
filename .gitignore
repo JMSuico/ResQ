@@ -89,8 +89,10 @@ artifacts/
 **/artifacts/
 *.DotSettings.user
 
-# -----------------------------------------------------------------------------
-# 4. Local Environment Configurations, Secrets & Credentials
+# Local personal notes / copy-paste helper with credentials (never commit)
+copy paste.md
+
+# Local Environment Configurations, Secrets & Credentials
 # -----------------------------------------------------------------------------
 .env
 .env.*

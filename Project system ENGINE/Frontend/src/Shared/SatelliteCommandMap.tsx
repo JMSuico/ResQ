@@ -47,6 +47,7 @@ import {
   TWO_MINUTE_CLOSE_SECONDS
 } from './radarPointerCategories';
 import { ImageLightboxModal, LightboxMediaItem } from './ImageLightboxModal';
+import { AuthenticatedImage } from './AuthenticatedImage';
 import { DeployRespondersModal } from './DeployRespondersModal';
 import { ResponderClosureEvidenceModal } from './ResponderClosureEvidenceModal';
 import { ReportItem, TaggedColleagueItem } from '@/Endpoints/reportsApi';
@@ -820,25 +821,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     // Firmly center and frame Katipunan Sector & Poblacion cluster matching tactical satellite view
     map.setView(initialCenter, DEFAULT_KATIPUNAN_ZOOM, { animate: false });
 
-    // Draw initial tactical radar rings matching reference Katipunan Poblacion cluster
-    const initialRings: Array<{ center: [number, number]; radius: number; weight: number; opacity: number }> = [
-      { center: [8.51015, 123.28505], radius: 120, weight: 1.8, opacity: 0.85 }, // RHU Trauma Facility
-      { center: [8.51022, 123.28663], radius: 110, weight: 1.8, opacity: 0.85 }, // Doctor Stethoscope Station
-      { center: [8.51018, 123.28584], radius: 260, weight: 1.8, opacity: 0.70 }  // Enclosing Poblacion Cluster
-    ];
-    initialRings.forEach((r, idx) => {
-      const circle = L.circle(r.center, {
-        radius: r.radius,
-        color: '#10b981', // Crisp emerald green matching reference picture
-        weight: r.weight,
-        opacity: r.opacity,
-        fillColor: '#10b981',
-        fillOpacity: 0.04,
-        interactive: false,
-        className: `resqtrack-radar-concentric-ring resqtrack-ring-${idx}`
-      });
-      radarRingsLayer.addLayer(circle);
-    });
+    // Outer large concentric radar circles removed so only each UI pointer's own distress pulse waves remain visible.
+    radarRingsLayer.clearLayers();
 
     // Staggered layout size invalidation passes to prevent partial tile clipping
     requestAnimationFrame(() => {
@@ -1419,97 +1403,6 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     if (!radarLayer) return;
 
     radarLayer.clearLayers();
-
-    const selectedTarget =
-      activePointer && typeof activePointer.lat === 'number' && typeof activePointer.lng === 'number'
-        ? activePointer
-        : selectedIncidentId
-        ? visibleIncidents.find((i) => i.id === selectedIncidentId) || null
-        : null;
-
-    const newestActiveIncident =
-      selectedTarget ||
-      visibleIncidents
-        .filter((inc) => {
-          const lat = Number(inc.lat);
-          const lng = Number(inc.lng);
-          if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return false;
-          const lifecycle = computePinLifecycle(inc, tickNow);
-          return shouldPulseIncidentBeacon({
-            status: inc.status,
-            verifiedAt: inc.verifiedAt,
-            reportedAt: inc.rawReportedAt,
-            isResponded: lifecycle.isDone,
-            isFixture: inc.isFixture
-          }).shouldPulse;
-        })
-        .sort((a, b) => {
-          const tsA = parseIncidentTimestampMs(a.rawReportedAt) ?? 0;
-          const tsB = parseIncidentTimestampMs(b.rawReportedAt) ?? 0;
-          return tsB - tsA;
-        })[0] ||
-      null;
-
-    const focusIsResponded = newestActiveIncident
-      ? computePinLifecycle(newestActiveIncident, tickNow).isDone
-      : false;
-
-    const focusIsBlurry = Boolean(newestActiveIncident?.isBlurry) && !focusIsResponded;
-
-    const focusRingColor = newestActiveIncident
-      ? focusIsResponded
-        ? '#10b981'
-        : focusIsBlurry
-        ? '#f59e0b'
-        : '#f43f5e'
-      : '#10b981';
-
-    const rings: Array<{ center: [number, number]; radius: number; weight: number; opacity: number; color: string }> =
-      newestActiveIncident &&
-      typeof newestActiveIncident.lat === 'number' &&
-      typeof newestActiveIncident.lng === 'number'
-        ? [
-            {
-              center: [newestActiveIncident.lat, newestActiveIncident.lng],
-              radius: 115,
-              weight: 2.1,
-              opacity: 0.92,
-              color: focusRingColor
-            },
-            {
-              center: [newestActiveIncident.lat, newestActiveIncident.lng],
-              radius: 230,
-              weight: 1.8,
-              opacity: 0.76,
-              color: focusRingColor
-            },
-            {
-              center: [newestActiveIncident.lat, newestActiveIncident.lng],
-              radius: 360,
-              weight: 1.5,
-              opacity: 0.58,
-              color: focusRingColor
-            }
-          ]
-        : [
-            { center: [8.51015, 123.28505], radius: 120, weight: 1.8, opacity: 0.85, color: '#10b981' },
-            { center: [8.51022, 123.28663], radius: 110, weight: 1.8, opacity: 0.85, color: '#10b981' },
-            { center: [8.51018, 123.28584], radius: 260, weight: 1.8, opacity: 0.7, color: '#10b981' }
-          ];
-
-    rings.forEach((r, idx) => {
-      const circle = L.circle(r.center, {
-        radius: r.radius,
-        color: r.color,
-        weight: r.weight,
-        opacity: r.opacity,
-        fillColor: r.color,
-        fillOpacity: 0.04,
-        interactive: false,
-        className: `resqtrack-radar-concentric-ring resqtrack-ring-${idx}`
-      });
-      radarLayer.addLayer(circle);
-    });
   }, [activePointer, selectedIncidentId, visibleIncidents, tickNow]);
 
   // When a report is clicked, dynamically center map and draw proximity circles or lines to closest on-duty units
@@ -2281,8 +2174,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                   {/* Picture Evidence Preview */}
                   {resolvedActivePointer.evidenceUrl ? (
                     <div className="relative rounded-xl overflow-hidden border border-[#D4B8AA] bg-[#3B1722] group">
-                      <img
+                      <AuthenticatedImage
                         src={resolvedActivePointer.evidenceUrl}
+                        cacheKey={resolvedActivePointer.id}
                         alt={activeCategoryMeta.label}
                         className="w-full h-28 object-cover"
                       />
