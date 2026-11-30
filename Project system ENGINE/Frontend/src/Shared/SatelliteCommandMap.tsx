@@ -124,6 +124,7 @@ export interface MapMarker {
   closureSummary?: string | null;
   closureApprovalMode?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
+  isBlurry?: boolean;
   requiresManualVerification?: boolean;
   gpsAccuracyMeters?: number;
   allocatedUnitId?: string | null;
@@ -633,6 +634,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             closureSummary: m.closureSummary,
             closureApprovalMode: m.closureApprovalMode,
             taggedColleagues: m.taggedColleagues,
+            isBlurry: Boolean(m.isBlurry),
             requiresManualVerification: m.requiresManualVerification,
             recommendedAgency: m.agency,
             gpsAccuracyMeters: m.gpsAccuracyMeters,
@@ -1075,10 +1077,19 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         isFixture: inc.isFixture
       });
 
-      const shouldPulse = pulseState.shouldPulse && !isPaleNonMedic && !isDone && !isWorkingProgress;
+      const isBlurryWarning = Boolean(inc.isBlurry) && !isDone && !isWorkingProgress;
+      const shouldPulse =
+        (pulseState.shouldPulse || isBlurryWarning) &&
+        !isPaleNonMedic &&
+        !isDone &&
+        !isWorkingProgress;
       const isNewUpload = shouldPulse && pulseState.isNewUpload;
+      const isFastPulse = isNewUpload || isBlurryWarning;
+      const effectivePulseColor = isBlurryWarning ? '#F59E0B' : pointerBgColor;
+      const effectiveRingColor = isBlurryWarning ? '#FCD34D' : beacon.ringColor;
       const showNewPill =
         shouldPulse &&
+        !isBlurryWarning &&
         (pulseState.isRecentTimestamp ||
           !inc.verifiedAt ||
           statusLower === 'reported' ||
@@ -1086,8 +1097,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
       const wavePulseHtml = shouldPulse
         ? `
-          <div class="resqtrack-wave-ring ${isNewUpload ? 'resqtrack-wave-ring--fast' : ''}" style="border:2px solid ${pointerBgColor};box-shadow:0 0 14px ${pointerBgColor};background:${pointerBgColor}1F;"></div>
-          <div class="resqtrack-beat-ring ${isNewUpload ? 'resqtrack-beat-ring--fast' : ''}" style="border:2px solid ${beacon.ringColor};box-shadow:0 0 10px ${pointerBgColor};"></div>
+          <div class="resqtrack-wave-ring ${isFastPulse ? 'resqtrack-wave-ring--fast' : ''}" style="border:2px solid ${effectivePulseColor};box-shadow:0 0 14px ${effectivePulseColor};background:${effectivePulseColor}1F;"></div>
+          <div class="resqtrack-beat-ring ${isFastPulse ? 'resqtrack-beat-ring--fast' : ''}" style="border:2px solid ${effectiveRingColor};box-shadow:0 0 10px ${effectivePulseColor};"></div>
         `
         : '';
 
@@ -1097,6 +1108,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           )}</span>`
         : isWorkingProgress
         ? '<span style="position:absolute;top:-14px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 5px;border-radius:9999px;background:#0284C7;color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:7.5px;font-weight:800;letter-spacing:0.04em;line-height:1.25;box-shadow:0 2px 6px rgba(2,132,199,0.45);pointer-events:none;z-index:5;">WORKING PROGRESS</span>'
+        : isBlurryWarning
+        ? '<span class="resqtrack-blur-badge">BLURRY</span>'
         : showNewPill
         ? '<span class="resqtrack-new-badge">NEW</span>'
         : '';
@@ -1117,31 +1130,54 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           </svg>`
         : '';
 
-      const dispatchHaloHtml = `<div class="resqtrack-dispatch-halo" data-resqtrack-halo="true" style="display:none;box-shadow:0 0 18px ${pointerBgColor};"></div>`;
+      const dispatchHaloHtml = `<div class="resqtrack-dispatch-halo" data-resqtrack-halo="true" style="display:none;box-shadow:0 0 18px ${effectivePulseColor};"></div>`;
 
-      const coreBadgeClass = isNewUpload ? 'resqtrack-core-beat' : '';
-      const coreBoxShadow = isNewUpload
+      const coreBadgeClass = isFastPulse ? 'resqtrack-core-beat' : '';
+      const coreBoxShadow = isBlurryWarning
+        ? '0 0 18px #F59E0B, 0 6px 16px rgba(20,4,10,0.55), 0 0 0 3px #FCD34D88'
+        : isNewUpload
         ? `0 0 18px ${pointerBgColor}, 0 6px 16px rgba(20,4,10,0.55), 0 0 0 3px ${beacon.ringColor}88`
         : `0 6px 16px rgba(20,4,10,0.55), 0 0 0 2px ${pointerBgColor}55`;
 
       const markerZIndexOffset = isNewUpload
         ? 600
+        : isBlurryWarning
+        ? 450
         : shouldPulse
         ? 250
         : 0;
 
+      const useAssetPng = !isDone && !isWorkingProgress && Boolean(beacon.iconImageUrl || meta.iconImageUrl);
+      const pointerImgUrl = beacon.iconImageUrl || meta.iconImageUrl || '';
+      const pngDropShadow = isBlurryWarning
+        ? 'drop-shadow(0 0 8px rgba(245,158,11,0.92))'
+        : isNewUpload
+        ? `drop-shadow(0 0 8px ${pointerBgColor})`
+        : 'drop-shadow(0 4px 10px rgba(20,4,10,0.45))';
+
       const staticKey = [
         meta.code,
         pointerBgColor,
-        beacon.ringColor,
+        effectiveRingColor,
         beacon.ariaLabel,
         beacon.svgMarkup,
-        isDone ? 'done' : isWorkingProgress ? 'wp' : 'active',
+        pointerImgUrl,
+        useAssetPng ? 'png' : 'vec',
+        isDone ? 'done' : isWorkingProgress ? 'wp' : isBlurryWarning ? 'blurry' : 'active',
         isPaleNonMedic ? 'pale' : 'full',
         shouldPulse ? 'pulse' : 'still',
-        isNewUpload ? 'new' : 'std',
+        isFastPulse ? 'new' : 'std',
         showNewPill ? 'pill' : 'nopill'
       ].join('|');
+
+      const pinCoreHtml = useAssetPng
+        ? `<img src="${pointerImgUrl}" alt="${beacon.ariaLabel}" class="${coreBadgeClass}" style="position:relative;width:44px;height:48px;object-fit:contain;display:block;pointer-events:none;z-index:2;filter:${pngDropShadow};" />`
+        : `<div class="${coreBadgeClass}" style="position:relative;width:38px;height:38px;border-radius:9999px;background:${pointerBgColor};border:2.5px solid #F7F1EA;box-shadow:${coreBoxShadow};display:flex;align-items:center;justify-content:center;color:#FFFFFF;z-index:2;">
+              <svg role="img" aria-label="${beacon.ariaLabel}" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 1px 2px rgba(0,0,0,0.45));">
+                ${beacon.svgMarkup}
+              </svg>
+            </div>
+            <div style="width:10px;height:10px;background:${pointerBgColor};border-right:2px solid #F7F1EA;border-bottom:2px solid #F7F1EA;transform:rotate(45deg);margin-top:-6px;z-index:1;box-shadow:2px 2px 6px rgba(0,0,0,0.35);"></div>`;
 
       const pinHtml = `
           <div data-resqtrack-pin-root="true" style="position:relative;width:44px;height:48px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow:visible;${paleStyle}transition:opacity 300ms ease;cursor:pointer;">
@@ -1149,12 +1185,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             ${dispatchHaloHtml}
             ${doneCountdownRingSvg}
             ${statusBadgeHtml}
-            <div class="${coreBadgeClass}" style="position:relative;width:38px;height:38px;border-radius:9999px;background:${pointerBgColor};border:2.5px solid #F7F1EA;box-shadow:${coreBoxShadow};display:flex;align-items:center;justify-content:center;color:#FFFFFF;z-index:2;">
-              <svg role="img" aria-label="${beacon.ariaLabel}" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 1px 2px rgba(0,0,0,0.45));">
-                ${beacon.svgMarkup}
-              </svg>
-            </div>
-            <div style="width:10px;height:10px;background:${pointerBgColor};border-right:2px solid #F7F1EA;border-bottom:2px solid #F7F1EA;transform:rotate(45deg);margin-top:-6px;z-index:1;box-shadow:2px 2px 6px rgba(0,0,0,0.35);"></div>
+            ${pinCoreHtml}
           </div>
         `;
 
@@ -1256,7 +1287,12 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         isResponded: isDone,
         isFixture: inc.isFixture
       });
-      const shouldPulse = pulseState.shouldPulse && !isPaleNonMedic && !isDone && !isWorkingProgress;
+      const isBlurryWarning = Boolean(inc.isBlurry) && !isDone && !isWorkingProgress;
+      const shouldPulse =
+        (pulseState.shouldPulse || isBlurryWarning) &&
+        !isPaleNonMedic &&
+        !isDone &&
+        !isWorkingProgress;
       const isNewUpload = shouldPulse && pulseState.isNewUpload;
       const isTargetDispatch = selectedIncidentId === inc.id || activePointer?.id === inc.id;
 
@@ -1264,6 +1300,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         ? 900
         : isNewUpload
         ? 600
+        : isBlurryWarning
+        ? 450
         : shouldPulse
         ? 250
         : 0;
@@ -1416,9 +1454,13 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       ? computePinLifecycle(newestActiveIncident, tickNow).isDone
       : false;
 
+    const focusIsBlurry = Boolean(newestActiveIncident?.isBlurry) && !focusIsResponded;
+
     const focusRingColor = newestActiveIncident
       ? focusIsResponded
         ? '#10b981'
+        : focusIsBlurry
+        ? '#f59e0b'
         : '#f43f5e'
       : '#10b981';
 
@@ -1671,6 +1713,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       <style>{`
         .leaflet-marker-icon.resqtrack-tactical-pointer {
           overflow: visible !important;
+          transition: transform 1.2s cubic-bezier(0.25, 1, 0.5, 1);
         }
         @keyframes resqtrackPulseRing {
           0% { transform: scale(0.95); opacity: 0.95; }
@@ -1746,6 +1789,26 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           box-shadow: 0 2px 8px rgba(220, 38, 38, 0.55);
           pointer-events: none;
           z-index: 4;
+        }
+        .resqtrack-blur-badge {
+          position: absolute;
+          top: -11px;
+          left: 50%;
+          transform: translateX(-50%);
+          white-space: nowrap;
+          padding: 1px 5px;
+          border-radius: 9999px;
+          background: #F59E0B;
+          color: #1F080E;
+          border: 1.5px solid #F7F1EA;
+          font-family: monospace;
+          font-size: 7.5px;
+          font-weight: 900;
+          letter-spacing: 0.05em;
+          line-height: 1.2;
+          box-shadow: 0 2px 8px rgba(245, 158, 11, 0.65);
+          pointer-events: none;
+          z-index: 5;
         }
         .resqtrack-dispatch-halo {
           position: absolute;

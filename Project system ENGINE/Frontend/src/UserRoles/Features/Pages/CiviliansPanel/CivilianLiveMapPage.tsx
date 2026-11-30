@@ -22,6 +22,7 @@ import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useSession } from '@/Hooks/useSession';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
+import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import { KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import { formatRelativeTime } from '@/Libs/Assets/formatters';
@@ -104,6 +105,24 @@ export const CivilianLiveMapPage: React.FC = () => {
     });
   }, [myRawReports, session?.userId]);
 
+  const activeDistressReport = useMemo(
+    () =>
+      myReports.find((r) => {
+        const s = (r.status || '').trim().toLowerCase();
+        return s !== 'responded' && s !== 'resolved' && s !== 'closed' && s !== 'rejected';
+      }) || null,
+    [myReports]
+  );
+
+  const distressBeacon = useDistressBeacon({
+    activeIncidentId: activeDistressReport?.id ?? null,
+    intervalMs: 60000,
+    enabled: Boolean(activeDistressReport?.id),
+    onBeaconSent: () => {
+      void loadData();
+    }
+  });
+
   // Build map markers based on active layer filter
   const markers: MapMarker[] = useMemo(() => {
     const list: MapMarker[] = [];
@@ -158,6 +177,7 @@ export const CivilianLiveMapPage: React.FC = () => {
           aiVerificationStatus: r.aiVerificationStatus,
           closureSummary: r.closureSummary,
           closureApprovalMode: r.closureApprovalMode,
+          isBlurry: Boolean(r.isBlurry),
           requiresManualVerification: r.requiresManualVerification,
           gpsAccuracyMeters: r.gpsAccuracyMeters ?? undefined,
           description: r.note || resolvedStreet,
@@ -197,6 +217,7 @@ export const CivilianLiveMapPage: React.FC = () => {
             aiVerificationStatus: r.aiVerificationStatus,
             closureSummary: r.closureSummary,
             closureApprovalMode: r.closureApprovalMode,
+            isBlurry: Boolean(r.isBlurry),
             requiresManualVerification: r.requiresManualVerification,
             gpsAccuracyMeters: r.gpsAccuracyMeters ?? undefined,
             description: r.note || resolvedStreet,
@@ -304,6 +325,12 @@ export const CivilianLiveMapPage: React.FC = () => {
           <span className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-[#670626]" />
             <strong className="text-[#670626]">Live Sector Map</strong>
+            {distressBeacon.isBeaconsActive && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-100 border border-rose-300 text-rose-900 text-xs font-mono font-bold">
+                <Radio className="w-3.5 h-3.5 animate-pulse" />
+                <span>1-BPM Beacon Active ({distressBeacon.beaconCount})</span>
+              </span>
+            )}
           </span>
           <span className="text-xs font-bold text-[#A83B4D] bg-[#E9D9D0] px-2.5 py-1 rounded-lg border border-[#670626]/15">
             {markers.length} Pins

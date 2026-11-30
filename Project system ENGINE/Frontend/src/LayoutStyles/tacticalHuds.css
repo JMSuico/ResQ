@@ -786,6 +786,11 @@
    -------------------------------------------------------------------------- */
 .leaflet-marker-icon.resqtrack-tactical-pointer {
   overflow: visible !important;
+  transition: transform 1.2s cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+.leaflet-zoom-anim .leaflet-marker-icon.resqtrack-tactical-pointer {
+  transition: transform 0.25s cubic-bezier(0, 0, 0.25, 1) !important;
 }
 
 @keyframes resqtrackPulseRing {

@@ -24,6 +24,23 @@ import {
   ShieldPlus,
   LucideIcon
 } from 'lucide-react';
+import iconVehicle4wPlus from '@/images assets/VEHICLE_4W_PLUS.png';
+import iconMotorAccident from '@/images assets/MOTOR_ACCIDENT.png';
+import iconMultiVehicleAccident from '@/images assets/MULTI_VEHICLE_ACCIDENT.png';
+import iconRoadRage from '@/images assets/ROAD_RAGE.png';
+import iconCarnappingMotornapping from '@/images assets/CARNAPPING_MOTORNAPPING.png';
+import iconRoadCheckpoints from '@/images assets/ROAD_CHECKPOINTS.png';
+import iconSuicide from '@/images assets/SUICIDE.png';
+import iconHomicide from '@/images assets/HOMICIDE.png';
+import iconGenocide from '@/images assets/GENOCIDE.png';
+import iconMinorInjuries from '@/images assets/MINOR_INJURIES.png';
+import iconFirstAiding from '@/images assets/FIRST_AIDING.png';
+import iconHospitalEmergency from '@/images assets/HOSPITAL_EMERGENCY.png';
+import iconCriticalConditions from '@/images assets/CRITICAL_CONDITIONS.png';
+import iconUnderMedicalCare from '@/images assets/UNDER_MEDICAL_CARE.png';
+import iconDeadBody from '@/images assets/DEAD_BODY.png';
+import iconOnSafeHealing from '@/images assets/ON_SAFE_HEALING.png';
+import iconStructuralFire from '@/images assets/STRUCTURAL_FIRE.png';
 
 export type RadarPointerIconKey = 'car-crash' | 'fire' | 'medical' | 'crime';
 
@@ -60,6 +77,7 @@ export interface RadarPointerCategoryMeta {
   agency: string;
   description: string;
   svgPathMarkup: string;
+  iconImageUrl: string;
 }
 
 export interface MedicPointerSettings {
@@ -73,6 +91,7 @@ export interface TacticalBeaconVisual {
   svgMarkup: string;
   ariaLabel: string;
   kindLabel: string;
+  iconImageUrl?: string;
 }
 
 export interface ResponderBadgeVisual {
@@ -131,7 +150,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'High',
     agency: 'PNP / BFP',
     description: 'Heavy sedan, SUV, truck, or multi-axle commercial vehicle collision.',
-    svgPathMarkup: SVG_CAR_CRASH
+    svgPathMarkup: SVG_CAR_CRASH,
+    iconImageUrl: iconVehicle4wPlus
   },
   {
     index: 2,
@@ -146,7 +166,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Moderate',
     agency: 'PNP / Traffic',
     description: 'Two-wheel motorcycle or scooter road collision or slide.',
-    svgPathMarkup: '<circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/>'
+    svgPathMarkup: '<circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/>',
+    iconImageUrl: iconMotorAccident
   },
   {
     index: 3,
@@ -161,7 +182,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'LDRRMO / PNP / BFP',
     description: 'Multi-vehicle collision involving motorcycles and 4-wheel vehicles.',
-    svgPathMarkup: SVG_CAR_CRASH
+    svgPathMarkup: SVG_CAR_CRASH,
+    iconImageUrl: iconMultiVehicleAccident
   },
   {
     index: 4,
@@ -176,7 +198,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'High',
     agency: 'PNP Patrol',
     description: 'Hostile altercation between motorists requiring police intervention.',
-    svgPathMarkup: SVG_WEAPON_DANGER
+    svgPathMarkup: SVG_WEAPON_DANGER,
+    iconImageUrl: iconRoadRage
   },
   {
     index: 5,
@@ -191,7 +214,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'High',
     agency: 'PNP HPG',
     description: 'Unlawful taking of a motor vehicle or motorcycle reported on radar.',
-    svgPathMarkup: '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>'
+    svgPathMarkup: '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+    iconImageUrl: iconCarnappingMotornapping
   },
   {
     index: 6,
@@ -206,7 +230,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Low',
     agency: 'PNP / AFP',
     description: 'Authorized tactical security checkpoint and highway inspection post.',
-    svgPathMarkup: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>'
+    svgPathMarkup: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+    iconImageUrl: iconRoadCheckpoints
   },
   {
     index: 7,
@@ -221,7 +246,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'PNP / Crisis Unit',
     description: 'High-priority self-harm crisis incident requiring immediate containment.',
-    svgPathMarkup: '<polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>'
+    svgPathMarkup: '<polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+    iconImageUrl: iconSuicide
   },
   {
     index: 8,
@@ -236,7 +262,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'PNP SOCO',
     description: 'Armed threat or violent crime scene under police forensic perimeter lock.',
-    svgPathMarkup: SVG_WEAPON_DANGER
+    svgPathMarkup: SVG_WEAPON_DANGER,
+    iconImageUrl: iconHomicide
   },
   {
     index: 9,
@@ -251,7 +278,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'PNP / AFP / LDRRMO',
     description: 'Extreme mass-atrocity security threat requiring armed command lockdown.',
-    svgPathMarkup: SVG_WEAPON_DANGER
+    svgPathMarkup: SVG_WEAPON_DANGER,
+    iconImageUrl: iconGenocide
   },
 
   // ============================================================================
@@ -270,7 +298,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Low',
     agency: 'RHU MEDIC',
     description: 'Superficial abrasions, mild sprains, or non-life-threatening trauma.',
-    svgPathMarkup: SVG_MEDICAL_TRAUMA
+    svgPathMarkup: SVG_MEDICAL_TRAUMA,
+    iconImageUrl: iconMinorInjuries
   },
   {
     index: 11,
@@ -285,7 +314,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Moderate',
     agency: 'RHU MEDIC',
     description: 'Active field wound dressing, splinting, and primary trauma stabilization.',
-    svgPathMarkup: '<path d="M12 11v4"/><path d="M14 13h-4"/><path d="M16 6V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/><path d="M18 6v14"/><path d="M6 6v14"/><rect width="20" height="14" x="2" y="6" rx="2"/>'
+    svgPathMarkup: '<path d="M12 11v4"/><path d="M14 13h-4"/><path d="M16 6V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/><path d="M18 6v14"/><path d="M6 6v14"/><rect width="20" height="14" x="2" y="6" rx="2"/>',
+    iconImageUrl: iconFirstAiding
   },
   {
     index: 12,
@@ -300,7 +330,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'High',
     agency: 'RHU MEDIC',
     description: 'Urgent ambulance extraction and rapid hospital emergency room transport.',
-    svgPathMarkup: SVG_AMBULANCE
+    svgPathMarkup: SVG_AMBULANCE,
+    iconImageUrl: iconHospitalEmergency
   },
   {
     index: 13,
@@ -315,7 +346,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'RHU MEDIC',
     description: 'Life-threatening cardiac, respiratory, or severe hemorrhagic trauma.',
-    svgPathMarkup: SVG_MEDICAL_TRAUMA
+    svgPathMarkup: SVG_MEDICAL_TRAUMA,
+    iconImageUrl: iconCriticalConditions
   },
   {
     index: 14,
@@ -330,7 +362,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Moderate',
     agency: 'RHU MEDIC',
     description: 'Patient actively receiving paramedic monitoring and IV stabilization.',
-    svgPathMarkup: '<path d="M4.8 2.3A.3.3 0 1 0 5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6V4a2 2 0 0 0-2-2h-1a.2.2 0 1 0 .3.3"/><path d="M8 15v1a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6v-4"/><circle cx="20" cy="10" r="2"/>'
+    svgPathMarkup: '<path d="M4.8 2.3A.3.3 0 1 0 5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6V4a2 2 0 0 0-2-2h-1a.2.2 0 1 0 .3.3"/><path d="M8 15v1a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6v-4"/><circle cx="20" cy="10" r="2"/>',
+    iconImageUrl: iconUnderMedicalCare
   },
   {
     index: 15,
@@ -345,7 +378,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'RHU MEDIC / PNP',
     description: 'Deceased casualty requiring clinical pronouncement and forensic turnover.',
-    svgPathMarkup: '<circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><path d="M8 20v2h8v-2"/><path d="m12.5 17-.5-1-.5 1h1z"/><path d="M16 20a2 2 0 0 0 1.56-3.25 8 8 0 1 0-11.12 0A2 2 0 0 0 8 20"/>'
+    svgPathMarkup: '<circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><path d="M8 20v2h8v-2"/><path d="m12.5 17-.5-1-.5 1h1z"/><path d="M16 20a2 2 0 0 0 1.56-3.25 8 8 0 1 0-11.12 0A2 2 0 0 0 8 20"/>',
+    iconImageUrl: iconDeadBody
   },
   {
     index: 16,
@@ -360,7 +394,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Low',
     agency: 'RHU MEDIC',
     description: 'Patient stabilized and cleared in safe recovery condition.',
-    svgPathMarkup: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M9 12h6"/><path d="M12 9v6"/>'
+    svgPathMarkup: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M9 12h6"/><path d="M12 9v6"/>',
+    iconImageUrl: iconOnSafeHealing
   },
   {
     index: 17,
@@ -375,7 +410,8 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     severityLevel: 'Critical',
     agency: 'BFP Fire',
     description: 'Active structural blaze, residential fire, or hazardous combustion incident.',
-    svgPathMarkup: SVG_BURNING_HOUSE
+    svgPathMarkup: SVG_BURNING_HOUSE,
+    iconImageUrl: iconStructuralFire
   }
 ];
 
@@ -872,11 +908,15 @@ export const resolveIncidentBeaconVisual = (
       ringColor: '#34D399',
       svgMarkup: resolved.svgMarkup,
       ariaLabel: `Done incident: ${meta.label}`,
-      kindLabel: 'Mark as Done'
+      kindLabel: 'Mark as Done',
+      iconImageUrl: meta.iconImageUrl
     };
   }
 
-  return resolved;
+  return {
+    ...resolved,
+    iconImageUrl: meta.iconImageUrl
+  };
 };
 
 // Resolves agency vehicle badge for responder units (FIRE, RHU, PNP, LDRRMO)

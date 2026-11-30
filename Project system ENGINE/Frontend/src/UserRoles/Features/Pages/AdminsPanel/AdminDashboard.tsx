@@ -544,6 +544,7 @@ export const AdminDashboard: FC = () => {
       closureApprovalMode: rep.closureApprovalMode,
       taggedColleagues: rep.taggedColleagues,
       pointerIconType: rep.pointerIconType ?? undefined,
+      isBlurry: Boolean(rep.isBlurry),
       requiresManualVerification: rep.requiresManualVerification,
       gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
       locationLabel: rep.locationLabel || resolveStreetAddressSync(Number(rep.currentLatitude ?? rep.latitude), Number(rep.currentLongitude ?? rep.longitude)),
