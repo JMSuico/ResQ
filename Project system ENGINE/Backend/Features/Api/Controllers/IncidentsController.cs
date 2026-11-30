@@ -110,6 +110,24 @@ public class IncidentsController(ITriageService triageService, IReportService re
         }
     }
 
+    [HttpPost("incidents/{id:guid}/telemetry-beacon")]
+    public async Task<IActionResult> PostTelemetryBeaconAsync(Guid id, [FromBody] DistressBeaconRequest beacon, CancellationToken ct)
+    {
+        if (HttpContext?.Items["UserRole"] is not UserRole role || CurrentUserId == Guid.Empty)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        bool mayAccess = role == UserRole.LDRRMO_Admin
+            || role == UserRole.Responder
+            || (role == UserRole.Civilian && (await reportService.GetMyReportsAsync(CurrentUserId, ct)).Any(r => r.Id == id));
+
+        if (!mayAccess)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for your own reports." });
+
+        return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
+            ? Ok(new { message = "Distress beacon telemetry recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })
+            : NotFound();
+    }
+
     [HttpPut("reports/{id:guid}/severity")]
     public async Task<IActionResult> UpdateSeverityAsync(Guid id, [FromBody] UpdateSeverityRequest request, CancellationToken ct) =>
         !IsAuthorizedAdmin

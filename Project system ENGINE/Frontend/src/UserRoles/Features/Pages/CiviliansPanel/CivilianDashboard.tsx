@@ -342,6 +342,8 @@ export const CivilianDashboard: React.FC = () => {
           aiVerificationStatus: r.aiVerificationStatus,
           closureSummary: r.closureSummary,
           closureApprovalMode: r.closureApprovalMode,
+          isBlurry: Boolean(r.isBlurry),
+          requiresManualVerification: r.requiresManualVerification,
           evidenceUrl: r.hasImage ? (r.imageUrl || `/api/reports/${r.id}/image`) : undefined,
           gpsAccuracyMeters: r.gpsAccuracyMeters ?? undefined,
           allocatedUnitCode: r.allocatedUnitCode,

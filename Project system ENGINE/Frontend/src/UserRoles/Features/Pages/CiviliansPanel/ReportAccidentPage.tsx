@@ -23,7 +23,8 @@ import {
   ShieldAlert,
   Zap,
   Clock,
-  MapPin
+  MapPin,
+  Radio
 } from 'lucide-react';
 import { ApiError } from '@/Endpoints/apiClient';
 import {
@@ -39,6 +40,7 @@ import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
+import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import {
   computeLaplacianVariance,
@@ -211,6 +213,19 @@ export const ReportAccidentPage: React.FC = () => {
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
   const [submittedReport, setSubmittedReport] = useState<ExtendedReportItem | null>(null);
+
+  const isSubmittedReportActive = Boolean(
+    submittedReport?.id &&
+      !['responded', 'resolved', 'closed', 'rejected'].includes(
+        (submittedReport.status || '').trim().toLowerCase()
+      )
+  );
+
+  const distressBeacon = useDistressBeacon({
+    activeIncidentId: isSubmittedReportActive ? submittedReport?.id ?? null : null,
+    intervalMs: 60000,
+    enabled: isSubmittedReportActive
+  });
 
   const stepGpsRef = useRef<HTMLDivElement>(null);
   const stepCameraRef = useRef<HTMLDivElement>(null);
@@ -664,6 +679,17 @@ export const ReportAccidentPage: React.FC = () => {
                 <span className="text-[#A83B4D]">Contact</span>
                 <span className="text-[#670626] font-bold">
                   {reporterContactNumber.trim()}
+                </span>
+              </div>
+            )}
+            {distressBeacon.isBeaconsActive && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#A83B4D]">1-BPM GPS Beacon</span>
+                <span className="text-rose-800 font-bold inline-flex items-center gap-1.5">
+                  <Radio className="w-3.5 h-3.5 animate-pulse" />
+                  <span>
+                    Active (Ping #{distressBeacon.beaconCount} / 60s cadence)
+                  </span>
                 </span>
               </div>
             )}
