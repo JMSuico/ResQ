@@ -24,13 +24,25 @@ public class StandbyAiController(
     public async Task<IActionResult> AutoApproveGovIdAsync(
         [FromBody] StandbyGovIdApprovalRequest request,
         CancellationToken ct) =>
-        Ok(await govIdStrategy.EvaluateAndApproveAsync(request, ct));
+        !IsStandbyFeatureEnabled("Claude:StandbyAutoApproveGovIdEnabled")
+            ? StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                disabled = true,
+                message = "Standby AI Government ID auto-approval is disabled by configuration (Claude:StandbyAutoApproveGovIdEnabled)."
+            })
+            : Ok(await govIdStrategy.EvaluateAndApproveAsync(request, ct));
 
     [HttpPost("auto-dispatch-responder")]
     public async Task<IActionResult> AutoDispatchResponderAsync(
         [FromBody] StandbyAutoDispatchRequest request,
         CancellationToken ct) =>
-        Ok(await dispatchStrategy.SelectAndDispatchOptimalUnitAsync(request, ct));
+        !IsStandbyFeatureEnabled("Claude:StandbyAutoDispatchRespondersEnabled")
+            ? StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                disabled = true,
+                message = "Standby AI Responder auto-dispatch is disabled by configuration (Claude:StandbyAutoDispatchRespondersEnabled)."
+            })
+            : Ok(await dispatchStrategy.SelectAndDispatchOptimalUnitAsync(request, ct));
 
     private object BuildStatusPayload()
     {
@@ -41,10 +53,10 @@ public class StandbyAiController(
             configured = !string.IsNullOrWhiteSpace(apiKey),
             maskedKey = MaskClaudeKey(apiKey),
             model = string.IsNullOrWhiteSpace(configuration["Claude:Model"]) ? "claude-sonnet-4-6" : configuration["Claude:Model"]!.Trim(),
-            fallbackModel = string.IsNullOrWhiteSpace(configuration["Claude:FallbackModel"]) ? "claude-sonnet-5-5" : configuration["Claude:FallbackModel"]!.Trim(),
+            fallbackModel = string.IsNullOrWhiteSpace(configuration["Claude:FallbackModel"]) ? "claude-haiku-4-5-20251001" : configuration["Claude:FallbackModel"]!.Trim(),
             endpoint = configuration["Claude:Endpoint"] ?? "https://api.anthropic.com/v1/messages",
-            standbyAutoApproveGovIdEnabled = bool.TryParse(configuration["Claude:StandbyAutoApproveGovIdEnabled"], out var g) ? g : true,
-            standbyAutoDispatchRespondersEnabled = bool.TryParse(configuration["Claude:StandbyAutoDispatchRespondersEnabled"], out var d) ? d : true,
+            standbyAutoApproveGovIdEnabled = IsStandbyFeatureEnabled("Claude:StandbyAutoApproveGovIdEnabled"),
+            standbyAutoDispatchRespondersEnabled = IsStandbyFeatureEnabled("Claude:StandbyAutoDispatchRespondersEnabled"),
             autoApproveGovIdStrategy = govIdStrategy.StrategyKey,
             autoDispatchResponderStrategy = dispatchStrategy.StrategyKey,
             roboflowConfigured = ResolveRoboflowConfigured(),
@@ -59,6 +71,9 @@ public class StandbyAiController(
             claudeTrainingCacheEnabled = ResolveClaudeTrainingCacheEnabled()
         };
     }
+
+    private bool IsStandbyFeatureEnabled(string configKey) =>
+        !bool.TryParse(configuration[configKey], out bool enabled) || enabled;
 
     private bool ResolveRoboflowConfigured() =>
         (roboflowWorkflowStrategy ?? new RoboflowServerlessWorkflowStrategy(null, configuration)).IsConfigured;

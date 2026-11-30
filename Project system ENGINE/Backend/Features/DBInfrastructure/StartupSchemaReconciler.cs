@@ -122,6 +122,7 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID('dbo.Reports') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'ClosureSummary') IS NULL ALTER TABLE [dbo].[Reports] ADD [ClosureSummary] NVARCHAR(1000) NULL;",
             "IF OBJECT_ID('dbo.Reports') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'ClosureApprovalMode') IS NULL ALTER TABLE [dbo].[Reports] ADD [ClosureApprovalMode] NVARCHAR(64) NULL;",
             "IF OBJECT_ID('dbo.Reports') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'TaggedColleaguesJson') IS NULL ALTER TABLE [dbo].[Reports] ADD [TaggedColleaguesJson] NVARCHAR(MAX) NULL;",
+            "IF OBJECT_ID('Reports') IS NOT NULL AND COL_LENGTH('Reports', 'CaptureSource') IS NULL ALTER TABLE [Reports] ADD [CaptureSource] NVARCHAR(32) NULL;",
             """
             IF OBJECT_ID('BiometricEnrollments') IS NOT NULL
             BEGIN
@@ -458,6 +459,7 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"ClosureSummary\" character varying(1000);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"ClosureApprovalMode\" character varying(64);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"TaggedColleaguesJson\" text;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"CaptureSource\" character varying(32);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"VerificationTokenId\" character varying(64);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"AuthenticityVerdict\" character varying(40);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"FaceToIdMatchScore\" numeric(5,4);",

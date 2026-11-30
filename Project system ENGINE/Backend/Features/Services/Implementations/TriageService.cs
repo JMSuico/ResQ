@@ -8,6 +8,7 @@ using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
+using ResQTrack.Backend.Features.Services.Standby;
 
 namespace Backend.Features.Services.Implementations;
 
@@ -17,7 +18,9 @@ public class TriageService(
     IIncidentFixtureRepository fixtureRepo,
     IAuditLogRepository auditRepo,
     IUserRepository userRepo,
-    IAlertRepository? alertRepo = null) : ITriageService
+    IAlertRepository? alertRepo = null,
+    IStandbyResponderAutoDispatchStrategy? standbyDispatchStrategy = null,
+    ISettingsRepository? settingsRepo = null) : ITriageService
 {
     public async Task<List<IncidentFixtureResponse>> GetActiveFixturesAsync(CancellationToken ct = default) =>
         (await fixtureRepo.GetAllActiveAsync(ct)).Select(f => new IncidentFixtureResponse(
@@ -81,7 +84,46 @@ public class TriageService(
             Timestamp = now
         }, ct);
 
+        if (request.Status == ReportStatus.Verified && report.AllocatedUnitId == null)
+        {
+            await TryAutoDispatchVerifiedReportAsync(report, ct);
+        }
+
         return (true, null);
+    }
+
+    private async Task TryAutoDispatchVerifiedReportAsync(Report report, CancellationToken ct)
+    {
+        if (standbyDispatchStrategy is null || settingsRepo is null)
+            return;
+
+        try
+        {
+            Settings? autoDispatchSetting = await settingsRepo.GetByKeyAsync("autoDispatchMode", ct);
+            string modeValue = autoDispatchSetting?.Value?.Trim() ?? string.Empty;
+            bool autoDispatchEnabled =
+                string.Equals(modeValue, "true", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(modeValue, "automatic", StringComparison.OrdinalIgnoreCase);
+
+            if (!autoDispatchEnabled)
+                return;
+
+            await standbyDispatchStrategy.SelectAndDispatchOptimalUnitAsync(
+                new StandbyAutoDispatchRequest(
+                    IncidentId: 0,
+                    IncidentLat: report.CurrentLatitude ?? report.Latitude,
+                    IncidentLng: report.CurrentLongitude ?? report.Longitude,
+                    IncidentType: report.Category.ToString(),
+                    Severity: report.Severity.ToString(),
+                    RequiredAgencyType: report.RecommendedAgencyUnit,
+                    ApplyDispatch: true,
+                    TargetReportId: report.Id),
+                ct);
+        }
+        catch
+        {
+            // Standby auto-dispatch errors must never fail report verification.
+        }
     }
 
     public async Task<(bool Success, string? Error)> AllocateUnitAsync(Guid reportId, Guid adminId, Guid unitId, CancellationToken ct = default)

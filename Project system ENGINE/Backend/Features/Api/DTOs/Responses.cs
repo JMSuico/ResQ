@@ -165,7 +165,8 @@ public record ReportResponse(
     DateTime? ClosedAt = null,
     string? ClosureSummary = null,
     string? ClosureApprovalMode = null,
-    List<TaggedColleagueDto>? TaggedColleagues = null
+    List<TaggedColleagueDto>? TaggedColleagues = null,
+    string? CaptureSource = null
 );
 
 public record TaggedColleagueDto(

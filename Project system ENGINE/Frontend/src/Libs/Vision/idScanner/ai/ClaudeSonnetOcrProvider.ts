@@ -15,12 +15,16 @@ import {
   composeVisibleAddress,
   computeAgeFromIsoDob,
   containsBannedDummyToken,
+  normalizeFlexibleDobToIso,
   normalizeVisibleSex,
   sanitizeVisibleOcrFields
 } from './ocrFieldUtils';
 
 export const PRIMARY_CLAUDE_OCR_MODEL = 'claude-sonnet-4-6';
 export const FALLBACK_CLAUDE_OCR_MODEL = 'claude-haiku-4-5-20251001';
+
+const MAX_BASE64_DATA_URL_LENGTH = 3_500_000;
+const MAX_BINARY_UPLOAD_BYTES = 2_500_000;
 
 const ROBOFLOW_CLASS_ALIAS_MAP: Readonly<Record<string, string>> = {
   driver: 'drivers',
@@ -31,28 +35,51 @@ const ROBOFLOW_CLASS_ALIAS_MAP: Readonly<Record<string, string>> = {
   postal: 'postal',
   postal_id: 'postal',
   phlpost: 'postal',
+  phlpost_id: 'postal',
+  phlpost_postal_id: 'postal',
   umid: 'umid',
   sss_umid: 'umid',
   unified_multi_purpose_id: 'umid',
   philsys: 'philsys',
+  philsys_id: 'philsys',
   national_id: 'philsys',
   philid: 'philsys',
+  ephilid: 'philsys',
+  e_philid: 'philsys',
+  psa: 'philsys',
+  psa_philsys: 'philsys',
   passport: 'passport',
   dfa_passport: 'passport',
   prc: 'prc',
   prc_id: 'prc',
   voters: 'voters',
   voter: 'voters',
+  voters_id: 'voters',
   comelec: 'voters',
   senior: 'senior',
+  senior_id: 'senior',
   senior_citizen: 'senior',
+  senior_citizen_id: 'senior',
   osca: 'senior',
-  pwd: 'pwd'
+  osca_id: 'senior',
+  pwd: 'pwd',
+  ncda: 'pwd',
+  rhu: 'rhu',
+  doh: 'rhu',
+  rhu_id: 'rhu',
+  doh_id: 'rhu',
+  doh_rhu: 'rhu',
+  rhu_doh: 'rhu',
+  fire: 'fire',
+  bfp: 'fire',
+  police: 'police',
+  pnp: 'police'
 };
 
 /**
  * Canonicalizes Roboflow Philippine ID dataset labels (e.g., singular "driver" <-> "drivers",
- * "postal", and "umid") into canonical registration ID type keys.
+ * "phlpost" <-> "postal", "doh" <-> "rhu", "ephilid"/"psa" <-> "philsys", "senior_citizen"/"osca" <-> "senior")
+ * into canonical registration ID type keys.
  */
 export const canonicalizePhilippineIdClass = (rawClass?: string | null): string => {
   if (typeof rawClass !== 'string') {
@@ -62,7 +89,11 @@ export const canonicalizePhilippineIdClass = (rawClass?: string | null): string 
   if (!normalized) {
     return '';
   }
-  return ROBOFLOW_CLASS_ALIAS_MAP[normalized] ?? normalized;
+  if (ROBOFLOW_CLASS_ALIAS_MAP[normalized]) {
+    return ROBOFLOW_CLASS_ALIAS_MAP[normalized];
+  }
+  const underscored = normalized.replace(/[\s-]+/g, '_');
+  return ROBOFLOW_CLASS_ALIAS_MAP[underscored] ?? normalized;
 };
 
 /**
@@ -159,13 +190,15 @@ const VALID_OCR_ERROR_CODES: ReadonlySet<string> = new Set<OcrErrorCode>([
   'FAKE_OR_AI_GENERATED_ID',
   'NON_ID_DOCUMENT',
   'UNREADABLE_OR_BLANK_IMAGE',
+  'INSUFFICIENT_VISIBLE_TEXT',
   'PROVIDER_UNAVAILABLE',
   'MODEL_NOT_FOUND',
   'RATE_LIMITED',
   'TIMEOUT',
   'NETWORK_ERROR',
   'INVALID_RESPONSE',
-  'EXTRACTION_FAILED'
+  'EXTRACTION_FAILED',
+  'REQUEST_FAILED'
 ]);
 
 const FAILOVER_HTTP_STATUSES: ReadonlySet<number> = new Set([404, 429, 500, 502, 503, 529]);
@@ -180,7 +213,8 @@ const SEMANTIC_REJECTION_ERROR_CODES: ReadonlySet<string> = new Set<OcrErrorCode
   'DUPLICATE_FRONT_BACK_IMAGE',
   'FAKE_OR_AI_GENERATED_ID',
   'NON_ID_DOCUMENT',
-  'UNREADABLE_OR_BLANK_IMAGE'
+  'UNREADABLE_OR_BLANK_IMAGE',
+  'INSUFFICIENT_VISIBLE_TEXT'
 ]);
 
 const PENDING_MANUAL_REVIEW_ERROR_CODES: ReadonlySet<string> = new Set<OcrErrorCode>([
@@ -248,20 +282,83 @@ const resolveOcrEndpoint = (path: string): string => {
 export const calculateAgeFromIsoDob = (dobString: string): string =>
   computeAgeFromIsoDob(dobString);
 
+const detectMimeFromImageBytes = (bytes: Uint8Array, fallbackMime: string): string => {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return fallbackMime;
+};
+
+const decodeBase64ToUint8Array = (rawBase64: string): Uint8Array => {
+  const cleaned = rawBase64.replace(/\s+/g, '');
+  if (!cleaned || typeof atob !== 'function') {
+    return new Uint8Array(0);
+  }
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+};
+
 const dataUrlToBlob = (dataUrl: string): Blob => {
   try {
-    const parts = dataUrl.split(',');
-    const mimeMatch = parts[0]?.match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'image/png';
-    const base64 = parts[1] ?? '';
-    const binary = typeof atob === 'function' ? atob(base64) : '';
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
+    const trimmed = dataUrl.trim();
+    if (!trimmed) {
+      return new Blob([], { type: 'image/jpeg' });
     }
-    return new Blob([bytes], { type: mime });
+
+    if (trimmed.startsWith('data:') && trimmed.includes(',')) {
+      const commaIdx = trimmed.indexOf(',');
+      const header = trimmed.slice(0, commaIdx);
+      const payload = trimmed.slice(commaIdx + 1);
+      const mimeMatch = header.match(/^data:([^;,]+)/i);
+      const parsedMime = mimeMatch?.[1]?.trim() || 'image/jpeg';
+
+      if (/;base64/i.test(header)) {
+        const bytes = decodeBase64ToUint8Array(payload);
+        const mime = detectMimeFromImageBytes(bytes, parsedMime);
+        return new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+      }
+
+      const decoded = decodeURIComponent(payload);
+      const bytes = new Uint8Array(decoded.length);
+      for (let i = 0; i < decoded.length; i++) {
+        bytes[i] = decoded.charCodeAt(i);
+      }
+      return new Blob([bytes.buffer as ArrayBuffer], { type: parsedMime });
+    }
+
+    // Raw base64 string without "data:...;base64," prefix
+    const rawPayload = trimmed.includes(',') ? trimmed.slice(trimmed.indexOf(',') + 1) : trimmed;
+    const bytes = decodeBase64ToUint8Array(rawPayload);
+    const mime = detectMimeFromImageBytes(bytes, 'image/jpeg');
+    return new Blob([bytes.buffer as ArrayBuffer], { type: mime });
   } catch {
-    return new Blob([], { type: 'image/png' });
+    return new Blob([], { type: 'image/jpeg' });
   }
 };
 
@@ -374,9 +471,9 @@ const drawSourceToJpegDataUrl = async (
 };
 
 /**
- * Downscales oversized ID image data URLs so the longest edge is <= maxDim (default 1568px),
- * encoding as image/jpeg at the specified quality. Images already <= maxDim or non-DOM contexts
- * return the original dataUrl completely untouched to preserve exact bytes.
+ * Downscales oversized ID image data URLs so the longest edge is <= maxDim (default 1568px)
+ * and base64 length stays <= 3.5MB, encoding as image/jpeg at the specified quality.
+ * Images already <= maxDim and <= 3.5MB (or non-DOM contexts) return the original dataUrl untouched.
  */
 export const downscaleIdImageDataUrl = async (
   dataUrl: string,
@@ -407,6 +504,47 @@ export const downscaleIdImageDataUrl = async (
     return dataUrl;
   }
 
+  const encodeWithinSizeBudget = async (
+    source: CanvasImageSource,
+    srcW: number,
+    srcH: number
+  ): Promise<string | null> => {
+    const needsDimScale = Math.max(srcW, srcH) > maxDim;
+    const needsSizeScale = trimmed.length > MAX_BASE64_DATA_URL_LENGTH;
+    if (!needsDimScale && !needsSizeScale) {
+      return dataUrl;
+    }
+
+    const primaryDims = needsDimScale
+      ? computeDownscaledDimensions(srcW, srcH, maxDim)
+      : { width: srcW, height: srcH };
+    const primaryEncoded = await drawSourceToJpegDataUrl(
+      source,
+      primaryDims.width,
+      primaryDims.height,
+      clampedQuality
+    );
+    if (!primaryEncoded) {
+      return null;
+    }
+    if (primaryEncoded.length <= MAX_BASE64_DATA_URL_LENGTH) {
+      return primaryEncoded;
+    }
+
+    const secondaryDims = computeDownscaledDimensions(
+      primaryDims.width,
+      primaryDims.height,
+      Math.min(maxDim, 1280)
+    );
+    const secondaryEncoded = await drawSourceToJpegDataUrl(
+      source,
+      secondaryDims.width,
+      secondaryDims.height,
+      Math.min(clampedQuality, 0.72)
+    );
+    return secondaryEncoded ?? primaryEncoded;
+  };
+
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
@@ -416,18 +554,9 @@ export const downscaleIdImageDataUrl = async (
         const srcW = bitmap.width;
         const srcH = bitmap.height;
         if (srcW > 0 && srcH > 0) {
-          if (Math.max(srcW, srcH) <= maxDim) {
-            return dataUrl;
-          }
-          const dims = computeDownscaledDimensions(srcW, srcH, maxDim);
-          const scaled = await drawSourceToJpegDataUrl(
-            bitmap,
-            dims.width,
-            dims.height,
-            clampedQuality
-          );
-          if (scaled) {
-            return scaled;
+          const encoded = await encodeWithinSizeBudget(bitmap, srcW, srcH);
+          if (encoded) {
+            return encoded;
           }
         }
       }
@@ -465,24 +594,128 @@ export const downscaleIdImageDataUrl = async (
 
       const srcW = loadedImg.naturalWidth || loadedImg.width || 0;
       const srcH = loadedImg.naturalHeight || loadedImg.height || 0;
-      if (srcW <= 0 || srcH <= 0 || Math.max(srcW, srcH) <= maxDim) {
+      if (srcW <= 0 || srcH <= 0) {
         return dataUrl;
       }
 
-      const dims = computeDownscaledDimensions(srcW, srcH, maxDim);
-      const scaled = await drawSourceToJpegDataUrl(
-        loadedImg,
-        dims.width,
-        dims.height,
-        clampedQuality
-      );
-      return scaled ?? dataUrl;
+      const encoded = await encodeWithinSizeBudget(loadedImg, srcW, srcH);
+      return encoded ?? dataUrl;
     } catch {
       return dataUrl;
     }
   }
 
   return dataUrl;
+};
+
+const downscaleIdImageBlob = async (
+  blob: Blob,
+  maxDim: number = 1568,
+  quality: number = 0.86
+): Promise<Blob> => {
+  if (blob.size <= 0) {
+    return blob;
+  }
+
+  const hasCanvasSurface =
+    typeof OffscreenCanvas !== 'undefined' ||
+    (typeof document !== 'undefined' && typeof document.createElement === 'function');
+  if (!hasCanvasSurface) {
+    return blob;
+  }
+
+  const clampedQuality = Number.isFinite(quality)
+    ? Math.max(0.1, Math.min(1.0, quality))
+    : 0.86;
+
+  const encodeBlobWithinBudget = async (
+    source: CanvasImageSource,
+    srcW: number,
+    srcH: number
+  ): Promise<Blob> => {
+    const needsDimScale = Math.max(srcW, srcH) > maxDim;
+    const needsSizeScale = blob.size > MAX_BINARY_UPLOAD_BYTES;
+    if (!needsDimScale && !needsSizeScale) {
+      return blob;
+    }
+
+    const primaryDims = needsDimScale
+      ? computeDownscaledDimensions(srcW, srcH, maxDim)
+      : { width: srcW, height: srcH };
+    const primaryUrl = await drawSourceToJpegDataUrl(
+      source,
+      primaryDims.width,
+      primaryDims.height,
+      clampedQuality
+    );
+    if (!primaryUrl) {
+      return blob;
+    }
+    const primaryBlob = dataUrlToBlob(primaryUrl);
+    if (primaryBlob.size > 0 && primaryBlob.size <= MAX_BINARY_UPLOAD_BYTES) {
+      return primaryBlob;
+    }
+
+    const secondaryDims = computeDownscaledDimensions(
+      primaryDims.width,
+      primaryDims.height,
+      Math.min(maxDim, 1280)
+    );
+    const secondaryUrl = await drawSourceToJpegDataUrl(
+      source,
+      secondaryDims.width,
+      secondaryDims.height,
+      Math.min(clampedQuality, 0.72)
+    );
+    if (!secondaryUrl) {
+      return primaryBlob.size > 0 ? primaryBlob : blob;
+    }
+    const secondaryBlob = dataUrlToBlob(secondaryUrl);
+    return secondaryBlob.size > 0 ? secondaryBlob : primaryBlob.size > 0 ? primaryBlob : blob;
+  };
+
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(blob);
+      const srcW = bitmap.width;
+      const srcH = bitmap.height;
+      if (srcW > 0 && srcH > 0) {
+        return await encodeBlobWithinBudget(bitmap, srcW, srcH);
+      }
+    } catch {
+      // Fall through to dataUrl path
+    } finally {
+      bitmap?.close?.();
+    }
+  }
+
+  try {
+    const dataUrl = await blobToDataUrl(blob, blob.type || 'image/jpeg');
+    const downscaledDataUrl = await downscaleIdImageDataUrl(dataUrl, maxDim, clampedQuality);
+    if (downscaledDataUrl === dataUrl && blob.size <= MAX_BINARY_UPLOAD_BYTES) {
+      return blob;
+    }
+    const converted = dataUrlToBlob(downscaledDataUrl);
+    return converted.size > 0 ? converted : blob;
+  } catch {
+    return blob;
+  }
+};
+
+const prepareUploadImageBlob = async (
+  imageInput: File | Blob | string
+): Promise<Blob> => {
+  if (typeof imageInput === 'string') {
+    const trimmed = imageInput.trim();
+    if (trimmed.startsWith('data:image/') && trimmed.includes(',')) {
+      const scaledDataUrl = await downscaleIdImageDataUrl(trimmed);
+      return dataUrlToBlob(scaledDataUrl);
+    }
+    const rawBlob = dataUrlToBlob(trimmed);
+    return downscaleIdImageBlob(rawBlob);
+  }
+  return downscaleIdImageBlob(imageInput);
 };
 
 const hasNonEmptyImageInput = (
@@ -987,7 +1220,8 @@ export const parseClaudeOcrApiResponse = (
   const lastName = sanitized.lastName ?? '';
   const suffix = sanitized.suffix ?? '';
   const sex = normalizeVisibleSex(sanitized.sex ?? '');
-  const dob = sanitized.dob ?? '';
+  const rawDob = sanitized.dob ?? '';
+  const dob = normalizeFlexibleDobToIso(rawDob) || rawDob;
   const age = computeAgeFromIsoDob(dob);
   const idNumber = sanitized.idNumber ?? '';
   const licenseNumber = sanitized.licenseNumber ?? idNumber;
@@ -1110,10 +1344,21 @@ export const parseClaudeOcrApiResponse = (
   };
 };
 
+const resolveImageExtensionFromMime = (mimeType: string): string => {
+  const normalized = (mimeType || '').trim().toLowerCase();
+  if (normalized === 'image/webp' || normalized.endsWith('/webp')) {
+    return 'webp';
+  }
+  if (normalized === 'image/png' || normalized.endsWith('/png')) {
+    return 'png';
+  }
+  return 'jpg';
+};
+
 /**
  * Claude Sonnet Vision OCR Provider Strategy.
  * Invokes /api/identity/ocr/extract with primary model 'claude-sonnet-4-6' and automatic failover
- * to 'claude-sonnet-5-5' on HTTP 404/429/500/502/503/529. Never returns hardcoded specimen fallback PII.
+ * to 'claude-haiku-4-5-20251001' on HTTP 404. Never returns hardcoded specimen fallback PII.
  */
 export class ClaudeSonnetOcrProvider implements IAiOcrProvider {
   public static readonly downscaleIdImageDataUrl = downscaleIdImageDataUrl;
@@ -1123,7 +1368,7 @@ export class ClaudeSonnetOcrProvider implements IAiOcrProvider {
   private readonly endpointUrl: string;
   private readonly timeoutMs: number;
 
-  public constructor(endpointUrl?: string, timeoutMs: number = 30_000) {
+  public constructor(endpointUrl?: string, timeoutMs: number = 65_000) {
     this.endpointUrl = endpointUrl ?? resolveOcrEndpoint('/api/identity/ocr/extract');
     this.timeoutMs = timeoutMs;
   }
@@ -1137,10 +1382,10 @@ export class ClaudeSonnetOcrProvider implements IAiOcrProvider {
     targetModel: string
   ): FormData => {
     const formData = new FormData();
-    const frontExt = frontBlob.type === 'image/jpeg' ? 'jpg' : 'png';
+    const frontExt = resolveImageExtensionFromMime(frontBlob.type);
     formData.append('frontImage', frontBlob, `front-id.${frontExt}`);
     if (backBlob) {
-      const backExt = backBlob.type === 'image/jpeg' ? 'jpg' : 'png';
+      const backExt = resolveImageExtensionFromMime(backBlob.type);
       formData.append('backImage', backBlob, `back-id.${backExt}`);
     }
     formData.append('idType', request.idType.trim());
@@ -1227,25 +1472,12 @@ export class ClaudeSonnetOcrProvider implements IAiOcrProvider {
       });
     }
 
-    const [frontClean, backClean] = await Promise.all([
-      typeof request.frontImage === 'string'
-        ? downscaleIdImageDataUrl(request.frontImage.trim())
-        : Promise.resolve<string | null>(null),
-      hasNonEmptyImageInput(request.backImage) && typeof request.backImage === 'string'
-        ? downscaleIdImageDataUrl(request.backImage.trim())
-        : Promise.resolve<string | null>(null)
+    const [frontBlob, backBlob] = await Promise.all([
+      prepareUploadImageBlob(request.frontImage),
+      hasNonEmptyImageInput(request.backImage)
+        ? prepareUploadImageBlob(request.backImage)
+        : Promise.resolve<Blob | null>(null)
     ]);
-
-    const frontBlob: Blob =
-      typeof request.frontImage === 'string'
-        ? dataUrlToBlob(frontClean ?? request.frontImage)
-        : request.frontImage;
-
-    const backBlob: Blob | null = hasNonEmptyImageInput(request.backImage)
-      ? typeof request.backImage === 'string'
-        ? dataUrlToBlob(backClean ?? request.backImage)
-        : request.backImage
-      : null;
 
     try {
       const firstFormData = this.buildMultipartFormData(

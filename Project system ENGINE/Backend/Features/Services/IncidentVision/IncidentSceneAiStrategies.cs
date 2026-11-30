@@ -881,11 +881,12 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
         string preferredModel = ResolveIncidentVisionModel();
         var (imageBytes, base64Data, mediaType) = IncidentVisionPayloadHelper.ExtractBase64Image(input.ImageDataUrl);
 
-        if (imageBytes.Length > MaxAnthropicImageBytes)
+        if (imageBytes.Length > MaxAnthropicImageBytes || base64Data.Length > MaxAnthropicImageBytes)
         {
             _logger.LogWarning(
-                "Claude Incident Vision skipped online request because image payload ({Length} bytes) exceeds Anthropic 5 MB limit; using deterministic scene fallback.",
-                imageBytes.Length);
+                "Claude Incident Vision skipped online request because image payload ({RawLength} bytes, {Base64Length} base64 chars) exceeds Anthropic 5 MB limit; using deterministic scene fallback.",
+                imageBytes.Length,
+                base64Data.Length);
             return BuildFallbackSceneAnalysis(preferredModel, input);
         }
 
@@ -1300,7 +1301,7 @@ public class DualStageIncidentSceneAiStrategy(
         if (memoryCache is not null && !string.IsNullOrWhiteSpace(request.ImageDataUrl))
         {
             byte[] keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes(
-                $"{request.ImageDataUrl.Trim()}|{request.CategoryHint ?? string.Empty}|{request.TitleHint ?? string.Empty}|{request.NoteHint ?? string.Empty}"));
+                $"{request.ImageDataUrl.Trim()}|{request.CategoryHint ?? string.Empty}"));
             cacheKey = $"resqtrack:scene_vision:{Convert.ToHexString(keyBytes)}";
             if (memoryCache.TryGetValue(cacheKey, out IncidentImageAiAnalysisResponseDto? cached) && cached is not null)
             {
@@ -1377,7 +1378,7 @@ public class DualStageIncidentSceneAiStrategy(
             AiVerificationStatus: decision.AiVerificationStatus,
             ClaudeRanOnline: stage2.RanOnline);
 
-        if (memoryCache is not null && !string.IsNullOrEmpty(cacheKey) && stage2.RanOnline)
+        if (memoryCache is not null && !string.IsNullOrEmpty(cacheKey) && stage2.RanOnline && isGenuineIncident)
         {
             memoryCache.Set(cacheKey, result, TimeSpan.FromMinutes(5));
         }

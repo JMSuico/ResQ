@@ -127,5 +127,8 @@ public class Report
     [MaxLength(40)]
     public string? PointerIconType { get; set; }
 
+    [MaxLength(32)]
+    public string? CaptureSource { get; set; }
+
     public string? AiAnalysisJson { get; set; }
 }

@@ -141,13 +141,21 @@ public class SessionVerificationMiddleware(RequestDelegate next)
             return;
         }
 
-        if (path == "/api/standby-ai/auto-dispatch-responder" &&
-            user.Role != UserRole.LDRRMO_Admin &&
-            user.Role != UserRole.Responder)
+        if (path == "/api/standby-ai/auto-dispatch-responder")
         {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new { message = "Only LDRRMO Administrators and Responders may use auto-dispatch." });
-            return;
+            if (user.Role != UserRole.LDRRMO_Admin && user.Role != UserRole.Responder)
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { message = "Only LDRRMO Administrators and Responders may use auto-dispatch." });
+                return;
+            }
+
+            if (user.Role == UserRole.Responder && await RequestsApplyDispatchAsync(context.Request))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { message = "Only LDRRMO Administrators may apply unit auto-dispatch mutations." });
+                return;
+            }
         }
 
         // Attach authenticated user identity to HttpContext items

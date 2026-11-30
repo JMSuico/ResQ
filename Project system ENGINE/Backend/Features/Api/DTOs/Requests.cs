@@ -111,7 +111,8 @@ public record CreateReportRequest(
     string? ClaudeUncertaintyNotes = null,
     string? PointerIconType = null,
     List<Guid>? TaggedColleagueIds = null,
-    string? RoboflowModelId = null
+    string? RoboflowModelId = null,
+    string? CaptureSource = null
 );
 
 public record SubmitClosureEvidenceRequest(
@@ -132,7 +133,8 @@ public record AnalyzeIncidentImageRequest(
     string ImageDataUrl,
     string? TitleHint = null,
     string? NoteHint = null,
-    string? CategoryHint = null
+    string? CategoryHint = null,
+    string? CaptureSource = null
 );
 
 public record DistressBeaconRequest(

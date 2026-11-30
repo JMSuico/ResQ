@@ -160,7 +160,9 @@ public class ClaudeAutoApproveGovIdStrategy : IStandbyGovIdAutoApproveStrategy
 
         if (request.ApplyToDatabase && user != null)
         {
-            ApplyVerifiedUserState(user, govIdType!, resolvedProvider);
+            DateTime approvedAtUtc = DateTime.UtcNow;
+            ApplyVerifiedUserState(user, govIdType!, resolvedProvider, approvedAtUtc);
+            await AddAutoApprovalAuditLogAsync(user, govIdType!, resolvedProvider, confidence, approvedAtUtc, ct);
             await _db.SaveChangesAsync(ct);
         }
 
@@ -260,13 +262,15 @@ public class ClaudeAutoApproveGovIdStrategy : IStandbyGovIdAutoApproveStrategy
         return Math.Round(Math.Clamp(score, 0.0, 1.0), 2);
     }
 
-    private static void ApplyVerifiedUserState(User user, string govIdType, string providerUsed) =>
+    private static void ApplyVerifiedUserState(User user, string govIdType, string providerUsed, DateTime approvedAtUtc) =>
         (
             user.Status,
             user.IdentityVerificationStatus,
             user.FacialVerificationStatus,
             user.IdentityVerificationProvider,
             user.FaceVerified,
+            user.AutoApprovedByAi,
+            user.AutoApprovedAtUtc,
             user.GovernmentIdType,
             user.ValidIdType,
             user.UpdatedAt
@@ -276,10 +280,44 @@ public class ClaudeAutoApproveGovIdStrategy : IStandbyGovIdAutoApproveStrategy
             "Verified",
             providerUsed.Length <= 60 ? providerUsed : providerUsed[..60],
             true,
+            true,
+            approvedAtUtc,
             string.IsNullOrWhiteSpace(user.GovernmentIdType) ? govIdType : user.GovernmentIdType,
             string.IsNullOrWhiteSpace(user.ValidIdType) ? govIdType : user.ValidIdType,
-            DateTime.UtcNow
+            approvedAtUtc
         );
+
+    private async Task AddAutoApprovalAuditLogAsync(
+        User user,
+        string govIdType,
+        string providerUsed,
+        double confidence,
+        DateTime timestamp,
+        CancellationToken ct)
+    {
+        const string action = "ACCOUNT_AUTO_APPROVED_AI";
+        string prevHash = await _db.AuditLogs
+            .OrderByDescending(a => a.Timestamp)
+            .Select(a => a.CurrentHash)
+            .FirstOrDefaultAsync(ct)
+            ?? "0000000000000000000000000000000000000000000000000000000000000000";
+
+        string payload =
+            $"UserId: {user.Id}, Email: {user.Email}, GovIdType: {govIdType}, " +
+            $"Provider: {providerUsed}, Confidence: {confidence:F2}, Strategy: {StrategyKey}";
+        string currentHash = AuditHelper.ComputeChainedHash(prevHash, timestamp, user.Id, action, payload);
+
+        _db.AuditLogs.Add(new AuditLog
+        {
+            ActorUserId = user.Id,
+            Action = action,
+            TargetEntity = nameof(User),
+            Payload = payload,
+            PreviousHash = prevHash,
+            CurrentHash = currentHash,
+            Timestamp = timestamp
+        });
+    }
 
     private static string? ResolveFirstNonEmpty(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
