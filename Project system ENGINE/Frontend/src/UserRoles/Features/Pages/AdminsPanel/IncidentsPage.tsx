@@ -55,7 +55,8 @@ import {
   SearchBar,
   Dropdown,
   TableCardToggle,
-  ViewMode
+  ViewMode,
+  isIncidentAlreadyDispatched
 } from '@/Shared';
 import { usePagination, useTableDraggable, useDebounce, useValueRefreshAuto } from '@/Hooks';
 import {
@@ -63,7 +64,7 @@ import {
   calculateDynamicEtaMinutes,
   KATIPUNAN_BASE_COORDS
 } from '@/Libs/Map/mapAccuracy';
-import { resolveStreetAddressSync, isRawCoordinateLabel } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
 import {
@@ -119,65 +120,14 @@ const getAgencyVisibilityTokens = (inc: ExtendedReportItem): string[] => {
   return agencies.length === 3 ? ['ALL'] : agencies;
 };
 
-const DISPATCHED_STATUSES = new Set([
-  'allocated',
-  'dispatched',
-  'enroute',
-  'en_route',
-  'onscene',
-  'on_scene',
-  'responded'
-]);
-
-const ACTIVE_DISPATCH_REQ_STATUSES = new Set([
-  'DEPLOY',
-  'TO BE DEPLOYED',
-  'RESPONDED'
-]);
-
-const isIncidentAlreadyDispatched = (
-  rep: ExtendedReportItem,
-  dispatchRequests: DispatchRequestRecord[]
-): boolean => {
-  const statusNorm = (rep.status || '').trim().toLowerCase();
-  if (
-    statusNorm === 'resolved' ||
-    statusNorm === 'closed' ||
-    statusNorm === 'completed' ||
-    statusNorm === 'done' ||
-    statusNorm === 'rejected' ||
-    statusNorm === 'declined' ||
-    Boolean(rep.resolvedAt) ||
-    Boolean(rep.closedAt)
-  ) {
-    return false;
-  }
-  if (
-    Boolean(rep.allocatedUnitId) ||
-    Boolean(rep.allocatedUnitCode) ||
-    (rep.dispatchedUnits?.length ?? 0) > 0 ||
-    DISPATCHED_STATUSES.has(statusNorm)
-  ) {
-    return true;
-  }
-  return dispatchRequests.some((req) => {
-    const reqStatus = (req.status || '').trim().toUpperCase();
-    if (!ACTIVE_DISPATCH_REQ_STATUSES.has(reqStatus)) return false;
-    return (
-      req.incidentId === rep.id ||
-      (Boolean(rep.referenceCode) && req.incidentCode === rep.referenceCode) ||
-      req.incidentCode === rep.id
-    );
-  });
-};
-
 const toIncidentPinData = (rep: ExtendedReportItem): IncidentPinData => {
   const lat = Number(rep.currentLatitude ?? rep.latitude ?? KATIPUNAN_BASE_COORDS.latitude);
   const lng = Number(rep.currentLongitude ?? rep.longitude ?? KATIPUNAN_BASE_COORDS.longitude);
-  const resolvedPlace =
-    (!isRawCoordinateLabel(rep.locationLabel) ? rep.locationLabel : undefined) ||
-    (!isRawCoordinateLabel(rep.location) ? rep.location : undefined) ||
-    resolveStreetAddressSync(lat, lng);
+  const resolvedPlace = resolveDisplayLocationLabel(
+    rep.locationLabel || rep.location,
+    lat,
+    lng
+  );
   const dispatchedUnits: DispatchedUnitSummary[] | undefined = rep.dispatchedUnits;
 
   return {
@@ -1146,11 +1096,11 @@ export const IncidentsPage: FC = () => {
                           </span>
                           <span className="text-xs text-[#670626] truncate max-w-[210px] flex items-center gap-1">
                             <MapPin className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
-                            {!isRawCoordinateLabel(inc.locationLabel)
-                              ? inc.locationLabel
-                              : !isRawCoordinateLabel(inc.location)
-                              ? inc.location
-                              : resolveStreetAddressSync(inc.latitude, inc.longitude)}
+                            {resolveDisplayLocationLabel(
+                              inc.locationLabel || inc.location,
+                              Number(inc.currentLatitude ?? inc.latitude),
+                              Number(inc.currentLongitude ?? inc.longitude)
+                            )}
                           </span>
                         </div>
                       </td>
@@ -1376,11 +1326,11 @@ export const IncidentsPage: FC = () => {
                     )}
                     <span className="text-xs text-[#A83B4D] truncate flex items-center gap-1">
                       <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
-                      {!isRawCoordinateLabel(inc.locationLabel)
-                        ? inc.locationLabel
-                        : !isRawCoordinateLabel(inc.location)
-                        ? inc.location
-                        : resolveStreetAddressSync(inc.latitude, inc.longitude)}
+                      {resolveDisplayLocationLabel(
+                        inc.locationLabel || inc.location,
+                        Number(inc.currentLatitude ?? inc.latitude),
+                        Number(inc.currentLongitude ?? inc.longitude)
+                      )}
                     </span>
                     <div className="flex items-center gap-2 text-xs font-mono text-[#670626]/80">
                       <span>IP: {inc.submittedIpAddress || 'Unavailable'}</span>

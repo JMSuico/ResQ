@@ -37,7 +37,10 @@ import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  resolveDisplayLocationLabel,
+  resolveStreetAddressSync
+} from '@/Libs/Map/addressResolver';
 import { getReportStatusProgression } from '@/Utils/reportStatusProgression';
 import { CivilianButton } from './Shared/CivilianButton';
 
@@ -125,7 +128,7 @@ export const CivilianDashboard: React.FC = () => {
   const { dispatchReportEvent } = useReportEventBus();
 
   const currentStreetAddress = useMemo(
-    () => resolvedAddress || resolveStreetAddressSync(coords.latitude, coords.longitude),
+    () => resolveDisplayLocationLabel(resolvedAddress, coords.latitude, coords.longitude),
     [resolvedAddress, coords.latitude, coords.longitude]
   );
 
@@ -347,7 +350,7 @@ export const CivilianDashboard: React.FC = () => {
       ...myReports.map((r) => {
         const lat = Number(r.currentLatitude ?? r.latitude);
         const lng = Number(r.currentLongitude ?? r.longitude);
-        const resolvedStreet = r.locationLabel || resolveStreetAddressSync(lat, lng);
+        const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, lat, lng);
         return {
           id: `my-report-${r.id}`,
           lat,

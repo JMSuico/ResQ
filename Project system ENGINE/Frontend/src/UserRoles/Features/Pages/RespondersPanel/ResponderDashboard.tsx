@@ -22,7 +22,7 @@ import {
   toManilaParts,
   RoleAnalyticsDashboardDto
 } from '@/Endpoints/analyticsApi';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel, resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 import {
   isIncidentVisibleToViewer,
   isMedicAllowedCategory,
@@ -412,8 +412,11 @@ export const ResponderDashboard: React.FC = () => {
               ? d.imageUrl
               : '';
 
-          const resolvedAddr =
-            d.locationLabel || resolveStreetAddressSync(d.latitude, d.longitude);
+          const resolvedAddr = resolveDisplayLocationLabel(
+            d.locationLabel,
+            d.latitude,
+            d.longitude
+          );
           const isNonIncident =
             (d.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
             resolvePointerCategory({
@@ -1522,8 +1525,11 @@ export const ResponderDashboard: React.FC = () => {
                 !item.allocatedUnitCode &&
                 !isTerminalDone;
               const canSubmitClosure = !isTerminalDone && !isAwaitingVerification;
-              const resolvedStreet =
-                item.locationLabel || resolveStreetAddressSync(item.latitude, item.longitude);
+              const resolvedStreet = resolveDisplayLocationLabel(
+                item.locationLabel,
+                item.latitude,
+                item.longitude
+              );
 
               return (
                 <div
@@ -1663,7 +1669,7 @@ export const ResponderDashboard: React.FC = () => {
                   <th className="p-3.5">Priority</th>
                   <th className="p-3.5">Category</th>
                   <th className="p-3.5">Headline</th>
-                  <th className="p-3.5">Street Address &amp; GPS</th>
+                  <th className="p-3.5">Plus Code &amp; GPS</th>
                   <th className="p-3.5">Status</th>
                   <th className="p-3.5 text-right">Actions</th>
                 </tr>
@@ -1693,8 +1699,11 @@ export const ResponderDashboard: React.FC = () => {
                     !item.allocatedUnitCode &&
                     !isTerminalDone;
                   const canSubmitClosure = !isTerminalDone && !isAwaitingVerification;
-                  const resolvedStreet =
-                    item.locationLabel || resolveStreetAddressSync(item.latitude, item.longitude);
+                  const resolvedStreet = resolveDisplayLocationLabel(
+                    item.locationLabel,
+                    item.latitude,
+                    item.longitude
+                  );
 
                   return (
                     <tr
@@ -1878,9 +1887,11 @@ export const ResponderDashboard: React.FC = () => {
           !selectedIncident.verifiedAt &&
           !selectedIncident.allocatedUnitCode &&
           !isSelectedTerminal;
-        const selectedResolvedStreet =
-          selectedIncident.locationLabel ||
-          resolveStreetAddressSync(selectedIncident.latitude, selectedIncident.longitude);
+        const selectedResolvedStreet = resolveDisplayLocationLabel(
+          selectedIncident.locationLabel,
+          selectedIncident.latitude,
+          selectedIncident.longitude
+        );
 
         return (
         <ResponderModalCard
@@ -1951,7 +1962,7 @@ export const ResponderDashboard: React.FC = () => {
               </div>
               <div className="clay-well p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/10 sm:col-span-3">
                 <span className="text-[#A83B4D] block text-xs font-bold">
-                  GPS &amp; Street Address
+                  GPS &amp; Plus Code
                 </span>
                 <span className="text-emerald-800 font-bold">
                   {formatGpsCoord(selectedIncident.latitude, selectedIncident.longitude)}

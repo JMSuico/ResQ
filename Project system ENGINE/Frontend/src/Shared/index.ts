@@ -24,5 +24,6 @@ export * from './BackupOptionsModal';
 export * from './ColleagueMentionPicker';
 export * from './ResponderClosureEvidenceModal';
 export * from './radarPointerCategories';
+export * from './dispatchStateHelpers';
 export * from './PageErrorBoundary';
 export * from './Header';

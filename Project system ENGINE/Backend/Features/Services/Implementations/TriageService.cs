@@ -561,7 +561,7 @@ public class TriageService(
         if (tx is not null)
             await tx.CommitAsync(ct);
 
-        ReportResponse reportResponse = BuildReportResponse(report, activeUnits);
+        ReportResponse reportResponse = ReportService.MapToResponse(report, dispatchedUnits: activeUnits);
         string summaryMessage = activeUnits.Count == 0
             ? "All unit deployments cancelled for this incident."
             : $"Deployment updated ({activeUnits.Count} active unit(s), {addedUnitIds.Count} added, {cancelledUnitIds.Count} cancelled).";
@@ -712,7 +712,10 @@ public class TriageService(
             Status = "TO BE DEPLOYED",
             LocationLabel = Truncate(
                 string.IsNullOrWhiteSpace(report.LocationLabel)
-                    ? "Katipunan, Zamboanga del Norte (7109)"
+                    ? OpenLocationCodeHelper.FormatWithPlusCode(
+                        report.CurrentLatitude ?? report.Latitude,
+                        report.CurrentLongitude ?? report.Longitude,
+                        "Katipunan, Zamboanga del Norte (7109)")
                     : report.LocationLabel,
                 255),
             Latitude = report.CurrentLatitude ?? report.Latitude,
@@ -753,126 +756,6 @@ public class TriageService(
          string.Equals(raw, "Medic (RHU)", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(raw, "Fire (BFP)", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(raw, "PNP / Traffic", StringComparison.OrdinalIgnoreCase));
-
-    private static ReportResponse BuildReportResponse(Report report, List<DispatchedUnitSummaryDto> activeUnits)
-    {
-        var (aiAutoApproved, aiVerificationStatus) = ExtractAiApprovalMetadata(report);
-        bool isNonIncidentReport =
-            (!string.IsNullOrWhiteSpace(report.ClaudeIncidentCategory) &&
-             ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(report.ClaudeIncidentCategory)) ||
-            string.Equals(report.PointerIconType?.Trim(), "non-incident", StringComparison.OrdinalIgnoreCase);
-
-        string resolvedIcon = isNonIncidentReport
-            ? "non-incident"
-            : (!string.IsNullOrWhiteSpace(report.ClaudeModelUsed) && !string.IsNullOrWhiteSpace(report.PointerIconType)
-                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(
-                    report.PointerIconType,
-                    report.ClaudeIncidentCategory ?? (Enum.IsDefined(report.Category) ? report.Category : IncidentCategory.VehicularAccident).ToString())
-                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
-                    report.ClaudeIncidentCategory ?? (Enum.IsDefined(report.Category) ? report.Category : IncidentCategory.VehicularAccident).ToString(),
-                    report.Title,
-                    report.Note,
-                    report.PointerIconType));
-
-        return new(
-            report.Id,
-            report.ReferenceCode,
-            report.ReporterId,
-            report.ReporterName,
-            report.ReporterRole,
-            report.Title,
-            report.Note,
-            Enum.IsDefined(report.Category) ? report.Category : IncidentCategory.VehicularAccident,
-            Enum.IsDefined(report.Severity) ? report.Severity : IncidentSeverity.Medium,
-            Enum.IsDefined(report.Status) ? report.Status : ReportStatus.Reported,
-            report.Latitude,
-            report.Longitude,
-            report.LocationLabel,
-            !string.IsNullOrWhiteSpace(report.ImageCapturePath),
-            !string.IsNullOrWhiteSpace(report.ImageCapturePath) ? $"/api/reports/{report.Id}/image" : null,
-            report.AllocatedUnitId,
-            report.AllocatedUnitCode,
-            report.CreatedAt,
-            report.VerifiedAt,
-            report.ResolvedAt,
-            report.GpsAccuracyMeters,
-            report.IsHardwareGeolocated,
-            report.IsBlurry,
-            report.RequiresManualVerification,
-            report.RecommendedAgencyUnit,
-            report.CurrentLatitude ?? report.Latitude,
-            report.CurrentLongitude ?? report.Longitude,
-            report.LastBeaconAt,
-            report.BeaconCount,
-            report.SubmittedIpAddress,
-            report.ReporterContactNumber,
-            report.RoboflowModelId,
-            report.RoboflowPrediction,
-            report.RoboflowConfidence,
-            report.RoboflowNeedsReview,
-            report.ClaudeModelUsed,
-            report.ClaudeIncidentCategory,
-            report.ClaudeSituationSummary,
-            report.ClaudeVisibleHazards,
-            report.ClaudeUncertaintyNotes,
-            resolvedIcon,
-            aiAutoApproved,
-            aiVerificationStatus,
-            FeedbackRating: null,
-            FeedbackComment: null,
-            report.ClosedAt,
-            report.ClosureSummary,
-            report.ClosureApprovalMode,
-            DeserializeTaggedColleagues(report.TaggedColleaguesJson),
-            report.CaptureSource,
-            report.VisibilityScope,
-            ReportService.ToInvolvedAgencies(report.VisibilityScope),
-            Enum.IsDefined(report.InvestigationStatus) ? report.InvestigationStatus : InvestigationStatus.Unspecified,
-            report.InvestigationStatusUpdatedAt,
-            activeUnits);
-    }
-
-    private static (bool AiAutoApproved, string AiVerificationStatus) ExtractAiApprovalMetadata(Report report)
-    {
-        if (!string.IsNullOrWhiteSpace(report.AiAnalysisJson))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(report.AiAnalysisJson);
-                JsonElement root = doc.RootElement;
-                bool approved = root.TryGetProperty("autoApprovedByAi", out JsonElement appProp) &&
-                                appProp.ValueKind is JsonValueKind.True or JsonValueKind.False &&
-                                appProp.GetBoolean();
-                string status = root.TryGetProperty("verificationStatus", out JsonElement statusProp) &&
-                                statusProp.ValueKind == JsonValueKind.String &&
-                                !string.IsNullOrWhiteSpace(statusProp.GetString())
-                    ? statusProp.GetString()!
-                    : (approved ? ClaudeIncidentAutoApprovalStrategy.StatusAutoApproved : "AWAITING_MANUAL_REVIEW");
-                return (approved, status);
-            }
-            catch (JsonException)
-            {
-                // Ignore malformed historical JSON and fall back cleanly.
-            }
-        }
-
-        return (false, "AWAITING_MANUAL_REVIEW");
-    }
-
-    private static List<TaggedColleagueDto>? DeserializeTaggedColleagues(string? json)
-    {
-        if (string.IsNullOrWhiteSpace(json))
-            return null;
-
-        try
-        {
-            return JsonSerializer.Deserialize<List<TaggedColleagueDto>>(json);
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
 
     private static string Truncate(string value, int maxLength) =>
         value.Length > maxLength ? value[..maxLength] : value;

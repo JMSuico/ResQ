@@ -1486,7 +1486,7 @@ public class ReportService(
             f.Comment,
             f.CreatedAtUtc);
 
-    private static ReportResponse MapToResponse(
+    internal static ReportResponse MapToResponse(
         Report r,
         int? feedbackRating = null,
         string? feedbackComment = null,

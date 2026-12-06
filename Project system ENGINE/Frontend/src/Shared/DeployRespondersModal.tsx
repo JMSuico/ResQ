@@ -28,7 +28,19 @@ import {
 } from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
-import { calculateHaversineDistanceKm, calculateDynamicEtaMinutes } from '@/Libs/Map/mapAccuracy';
+import {
+  isTerminalDispatchStatus,
+  isActiveDispatchRecord,
+  normalizeIncidentId,
+  normalizeDispatchedAgency,
+  summarizeDispatchedAgencies
+} from './dispatchStateHelpers';
+import {
+  calculateHaversineDistanceKm,
+  calculateDynamicEtaMinutes,
+  isValidGeoCoords
+} from '@/Libs/Map/mapAccuracy';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import {
   DutyUnit,
   getDutyRoster,
@@ -117,38 +129,6 @@ const computeReadinessScore = (status: string | undefined): number => {
   if (s === 'standby') return 80;
   if (s === 'dispatched') return 35; // Already active on scene
   return 10;
-};
-
-const TERMINAL_DISPATCH_STATUSES = new Set([
-  'CANCELLED',
-  'CANCELED',
-  'DECLINED',
-  'CLOSED'
-]);
-
-const isTerminalDispatchStatus = (status?: string | null): boolean =>
-  TERMINAL_DISPATCH_STATUSES.has((status || '').trim().toUpperCase());
-
-const isActiveDispatchRecord = (req: DispatchRequestRecord): boolean => {
-  const upper = (req.status || '').trim().toUpperCase();
-  if (isTerminalDispatchStatus(upper)) return false;
-  if (upper === 'PENDING' && req.direction !== 'ADMIN_ORDER') return false;
-  return true;
-};
-
-const normalizeIncidentId = (id?: string | null): string =>
-  (id || '').trim().replace(/^(my-report-|community-report-)/i, '');
-
-const normalizeAgencyLabel = (agency?: string | null, fallbackCode?: string | null): string => {
-  const upper = (agency || '').trim().toUpperCase();
-  if (upper === 'BFP') return 'FIRE';
-  if (upper) return upper;
-  const codeUpper = (fallbackCode || '').trim().toUpperCase();
-  if (codeUpper.startsWith('RHU') || codeUpper.startsWith('MED')) return 'RHU';
-  if (codeUpper.startsWith('PNP') || codeUpper.startsWith('POL')) return 'PNP';
-  if (codeUpper.startsWith('FIRE') || codeUpper.startsWith('BFP')) return 'FIRE';
-  if (codeUpper.startsWith('LDRRMO') || codeUpper.startsWith('RES')) return 'LDRRMO';
-  return 'UNIT';
 };
 
 export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
@@ -362,7 +342,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
       if (!key) return;
       byKey.set(key, {
         ...item,
-        agency: normalizeAgencyLabel(item.agency, item.unitCode)
+        agency: normalizeDispatchedAgency(item.agency, item.unitCode)
       });
     });
 
@@ -392,7 +372,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         unitId: resolvedUnitId,
         unitCode: resolvedUnitCode,
         unitName: matchedUnit?.unitName || req.responderName || resolvedUnitCode,
-        agency: normalizeAgencyLabel(matchedUnit?.agency, resolvedUnitCode),
+        agency: normalizeDispatchedAgency(matchedUnit?.agency, resolvedUnitCode),
         unitStatus: matchedUnit?.status || 'Dispatched',
         dispatchRequestId: req.id,
         dispatchRequestCode: req.incidentCode,
@@ -417,7 +397,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
             unitId: fallbackId,
             unitCode: fallbackCode,
             unitName: matchedUnit?.unitName || fallbackCode,
-            agency: normalizeAgencyLabel(matchedUnit?.agency || incident.recommendedAgency, fallbackCode),
+            agency: normalizeDispatchedAgency(matchedUnit?.agency || incident.recommendedAgency, fallbackCode),
             unitStatus: matchedUnit?.status || 'Dispatched',
             dispatchStatus: 'DEPLOY',
             isPrimary: true
@@ -454,14 +434,10 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     [deployedUnitIdSet, deployedUnitCodeSet]
   );
 
-  const deployedAgencyBreakdown = useMemo(() => {
-    const counts = new Map<string, number>();
-    deployedUnits.forEach((u) => {
-      const ag = normalizeAgencyLabel(u.agency, u.unitCode);
-      counts.set(ag, (counts.get(ag) || 0) + 1);
-    });
-    return Array.from(counts.entries()).map(([agency, count]) => ({ agency, count }));
-  }, [deployedUnits]);
+  const deployedAgencyBreakdown = useMemo(
+    () => summarizeDispatchedAgencies(deployedUnits),
+    [deployedUnits]
+  );
 
   const isModifyMode = mode === 'modify' || deployedUnits.length > 0;
 
@@ -544,7 +520,19 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
   const unassignedCount = evaluatedUnits.filter((u) => u.isUnassignedEver).length;
   const highWorkloadCount = evaluatedUnits.filter((u) => u.dispatchCount >= 2).length;
 
-  const incTitle = incident ? (incident.title || incident.type || incident.place || 'Incident') : 'Incident';
+  const resolvedIncidentLocation = useMemo(() => {
+    if (!incident) return 'Katipunan Municipal Sector';
+    const incLat = Number(incident.lat);
+    const incLng = Number(incident.lng);
+    if (isValidGeoCoords(incLat, incLng)) {
+      return resolveDisplayLocationLabel(incident.place || incident.locationLabel, incLat, incLng);
+    }
+    return incident.place || incident.locationLabel || 'Katipunan Municipal Sector';
+  }, [incident]);
+
+  const incTitle = incident
+    ? (incident.title || incident.type || resolvedIncidentLocation || 'Incident')
+    : 'Incident';
 
   // Cancel a specific currently deployed responder unit
   const handleCancelDeployedUnit = async (unit: DispatchedUnitSummary) => {
@@ -716,7 +704,9 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                   incidentTitle: incTitle,
                   category: incident.category || 'General',
                   severity: incident.severity || 'Medium',
-                  location: incident.place || 'Katipunan Sector',
+                  location: isValidGeoCoords(incLat, incLng)
+                    ? resolveDisplayLocationLabel(incident.place || incident.locationLabel, incLat, incLng)
+                    : incident.place || 'Katipunan Sector',
                   coordinates: `${safeLat.toFixed(4)}° N, ${safeLng.toFixed(4)}° E`,
                   latitude: safeLat,
                   longitude: safeLng,
@@ -748,7 +738,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
             unitId: u.id,
             unitCode: u.unitCode,
             unitName: u.unitName,
-            agency: normalizeAgencyLabel(u.agency, u.unitCode),
+            agency: normalizeDispatchedAgency(u.agency, u.unitCode),
             unitStatus: 'Dispatched',
             dispatchStatus: 'TO BE DEPLOYED',
             isPrimary: mergedMap.size === 0
@@ -873,7 +863,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                 </span>
               </div>
               <span className="text-[#7A4E59] text-xs flex items-center gap-1.5 mt-0.5">
-                <span>{incident.place || 'Katipunan Municipal Sector'}</span>
+                <span>{resolvedIncidentLocation}</span>
                 <span>•</span>
                 <span className="text-[#670626] font-bold">{Number(incident.lat).toFixed(4)}° N, {Number(incident.lng).toFixed(4)}° E</span>
               </span>

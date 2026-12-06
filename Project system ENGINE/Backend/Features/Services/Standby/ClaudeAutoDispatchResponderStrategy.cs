@@ -201,7 +201,10 @@ public class ClaudeAutoDispatchResponderStrategy(
                             Status = "TO BE DEPLOYED",
                             LocationLabel = TruncateField(
                                 string.IsNullOrWhiteSpace(targetReport.LocationLabel)
-                                    ? "Katipunan, Zamboanga del Norte (7109)"
+                                    ? OpenLocationCodeHelper.FormatWithPlusCode(
+                                        targetReport.CurrentLatitude ?? targetReport.Latitude,
+                                        targetReport.CurrentLongitude ?? targetReport.Longitude,
+                                        "Katipunan, Zamboanga del Norte (7109)")
                                     : targetReport.LocationLabel,
                                 255),
                             Latitude = targetReport.CurrentLatitude ?? targetReport.Latitude,

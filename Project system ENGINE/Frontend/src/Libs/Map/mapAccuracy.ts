@@ -22,12 +22,10 @@ export interface BarangayReference {
   latitude: number;
   longitude: number;
   displayName: string;
-  streetHint: string;
   aliases: readonly string[];
 }
 
-export interface StreetCorridor {
-  name: string;
+export interface KatipunanBarangayZone {
   barangay: string;
   minLat: number;
   maxLat: number;
@@ -134,7 +132,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Uno (Poblacion)',
     latitude: 8.5142,
     longitude: 123.2815,
-    streetHint: 'Katipunan Municipal Boulevard',
     aliases: ['barangay uno', 'brgy. uno', 'brgy uno', 'poblacion uno', 'uno (poblacion)', 'uno (poblacion coastal)']
   },
   {
@@ -142,7 +139,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Dos (Poblacion)',
     latitude: 8.5132,
     longitude: 123.2855,
-    streetHint: 'Padre Zamora St / Dipolog-Sindangan National Highway',
     aliases: ['barangay dos', 'brgy. dos', 'brgy dos', 'poblacion dos', 'dos (poblacion)', 'dos (poblacion central)']
   },
   {
@@ -150,7 +146,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. New Tambo',
     latitude: 8.5107,
     longitude: 123.2716,
-    streetHint: 'New Tambo Barangay Road',
     aliases: ['new tambo']
   },
   {
@@ -158,7 +153,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Dr. Jose Rizal (Lower Mias)',
     latitude: 8.5089,
     longitude: 123.2940,
-    streetHint: 'Sitio Riverside',
     aliases: ['dr. jose rizal', 'dr jose rizal', 'jose rizal', 'lower mias']
   },
   {
@@ -166,7 +160,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Daanglungsod',
     latitude: 8.5092,
     longitude: 123.3065,
-    streetHint: 'Purok Mabini',
     aliases: ['daanglungsod', 'daang lungsod']
   },
   {
@@ -174,7 +167,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. San Antonio',
     latitude: 8.5208,
     longitude: 123.3018,
-    streetHint: 'Dicayas-Katipunan Highway Bridge',
     aliases: ['san antonio']
   },
   {
@@ -182,7 +174,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Mias',
     latitude: 8.4971,
     longitude: 123.2803,
-    streetHint: 'Mias Provincial Road',
     aliases: ['mias']
   },
   {
@@ -190,7 +181,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Basagan',
     latitude: 8.4865,
     longitude: 123.2735,
-    streetHint: 'Basagan Interior Road',
     aliases: ['basagan']
   },
   {
@@ -198,7 +188,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Seres',
     latitude: 8.4745,
     longitude: 123.2685,
-    streetHint: 'Seres Barangay Road',
     aliases: ['seres']
   },
   {
@@ -206,7 +195,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Situbo',
     latitude: 8.4585,
     longitude: 123.2625,
-    streetHint: 'Situbo Highland Trail',
     aliases: ['situbo']
   },
   {
@@ -214,7 +202,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Miatan',
     latitude: 8.4955,
     longitude: 123.2985,
-    streetHint: 'Miatan Access Road',
     aliases: ['miatan']
   },
   {
@@ -222,7 +209,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Loyuran',
     latitude: 8.4825,
     longitude: 123.2925,
-    streetHint: 'Loyuran Provincial Road',
     aliases: ['loyuran']
   },
   {
@@ -230,7 +216,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Balok',
     latitude: 8.4685,
     longitude: 123.2845,
-    streetHint: 'Balok Barangay Road',
     aliases: ['balok']
   },
   {
@@ -238,7 +223,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Tuburan',
     latitude: 8.5188,
     longitude: 123.2915,
-    streetHint: 'Tuburan Barangay Road',
     aliases: ['tuburan']
   },
   {
@@ -246,7 +230,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Dabiak',
     latitude: 8.4620,
     longitude: 123.2750,
-    streetHint: 'Dabiak Barangay Road',
     aliases: ['dabiak']
   },
   {
@@ -254,7 +237,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Malugas',
     latitude: 8.4785,
     longitude: 123.3040,
-    streetHint: 'Malugas Barangay Road',
     aliases: ['malugas']
   },
   {
@@ -262,7 +244,6 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Sitog',
     latitude: 8.4495,
     longitude: 123.2590,
-    streetHint: 'Sitog Barangay Road',
     aliases: ['sitog']
   },
   {
@@ -270,15 +251,13 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
     displayName: 'Brgy. Sinuyak',
     latitude: 8.4885,
     longitude: 123.2640,
-    streetHint: 'Sinuyak Barangay Road',
     aliases: ['sinuyak']
   }
 ];
 
-// Canonical Katipunan street corridor bounding boxes
-export const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
+// Canonical Katipunan barangay disambiguation bounding boxes (administrative barangay boundaries only)
+export const KATIPUNAN_BARANGAY_ZONES: KatipunanBarangayZone[] = [
   {
-    name: 'Katipunan Municipal Boulevard',
     barangay: 'Barangay Uno (Poblacion)',
     minLat: 8.5100,
     maxLat: 8.5192,
@@ -288,7 +267,6 @@ export const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
     centerLng: 123.2815
   },
   {
-    name: 'Padre Zamora St / Dipolog-Sindangan National Highway',
     barangay: 'Barangay Dos (Poblacion)',
     minLat: 8.5105,
     maxLat: 8.5160,
@@ -298,7 +276,6 @@ export const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
     centerLng: 123.2855
   },
   {
-    name: 'Dicayas-Katipunan Highway Bridge',
     barangay: 'Barangay San Antonio',
     minLat: 8.5165,
     maxLat: 8.5235,
@@ -308,7 +285,6 @@ export const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
     centerLng: 123.3018
   },
   {
-    name: 'Purok Mabini',
     barangay: 'Barangay Daanglungsod',
     minLat: 8.5050,
     maxLat: 8.5140,
@@ -318,7 +294,6 @@ export const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
     centerLng: 123.3065
   },
   {
-    name: 'Sitio Riverside',
     barangay: 'Barangay Dr. Jose Rizal (Lower Mias)',
     minLat: 8.5030,
     maxLat: 8.5110,
@@ -328,7 +303,6 @@ export const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
     centerLng: 123.2940
   },
   {
-    name: 'New Tambo Barangay Road',
     barangay: 'Barangay New Tambo',
     minLat: 8.5070,
     maxLat: 8.5145,
@@ -400,29 +374,29 @@ export const isValidGeoCoords = (lat: number, lng: number): boolean =>
   !(lat === 0 && lng === 0);
 
 /**
- * Returns all Katipunan street corridors containing (lat, lng), ordered closest to corridor center first.
+ * Returns all Katipunan barangay disambiguation zones containing (lat, lng), ordered closest to center first.
  */
-export const findMatchingKatipunanCorridors = (
+export const findMatchingKatipunanBarangayZones = (
   lat: number,
   lng: number
-): Array<{ corridor: StreetCorridor; distanceKm: number }> => {
+): Array<{ zone: KatipunanBarangayZone; distanceKm: number }> => {
   if (!isValidGeoCoords(lat, lng)) return [];
 
-  const matches: Array<{ corridor: StreetCorridor; distanceKm: number }> = [];
-  for (const corridor of KATIPUNAN_CORRIDORS) {
+  const matches: Array<{ zone: KatipunanBarangayZone; distanceKm: number }> = [];
+  for (const zone of KATIPUNAN_BARANGAY_ZONES) {
     if (
-      lat >= corridor.minLat &&
-      lat <= corridor.maxLat &&
-      lng >= corridor.minLng &&
-      lng <= corridor.maxLng
+      lat >= zone.minLat &&
+      lat <= zone.maxLat &&
+      lng >= zone.minLng &&
+      lng <= zone.maxLng
     ) {
       const distanceKm = calculateHaversineDistanceKm(
         lat,
         lng,
-        corridor.centerLat,
-        corridor.centerLng
+        zone.centerLat,
+        zone.centerLng
       );
-      matches.push({ corridor, distanceKm });
+      matches.push({ zone, distanceKm });
     }
   }
 
@@ -430,14 +404,14 @@ export const findMatchingKatipunanCorridors = (
 };
 
 /**
- * Returns the closest Katipunan street corridor containing (lat, lng), or null when outside corridors.
+ * Returns the closest Katipunan barangay zone containing (lat, lng), or null when outside zones.
  */
-export const findBestKatipunanCorridor = (
+export const findBestKatipunanBarangayZone = (
   lat: number,
   lng: number
-): StreetCorridor | null => {
-  const matches = findMatchingKatipunanCorridors(lat, lng);
-  return matches.length > 0 ? matches[0].corridor : null;
+): KatipunanBarangayZone | null => {
+  const matches = findMatchingKatipunanBarangayZones(lat, lng);
+  return matches.length > 0 ? matches[0].zone : null;
 };
 
 /**
@@ -476,11 +450,11 @@ export const getKatipunanBarangay = (lat: number, lng: number): string => {
     return 'Katipunan, Zamboanga del Norte';
   }
 
-  const corridor = findBestKatipunanCorridor(lat, lng);
-  if (corridor) {
-    const corridorBrgy = KATIPUNAN_BARANGAYS.find((b) => b.name === corridor.barangay);
-    if (corridorBrgy) {
-      return `${corridorBrgy.displayName}, Katipunan, ZDN`;
+  const zone = findBestKatipunanBarangayZone(lat, lng);
+  if (zone) {
+    const zoneBrgy = KATIPUNAN_BARANGAYS.find((b) => b.name === zone.barangay);
+    if (zoneBrgy) {
+      return `${zoneBrgy.displayName}, Katipunan, ZDN`;
     }
   }
 

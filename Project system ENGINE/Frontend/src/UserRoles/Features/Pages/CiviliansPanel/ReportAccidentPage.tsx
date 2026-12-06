@@ -54,8 +54,10 @@ import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import {
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
+  resolveDisplayLocationLabel,
   resolveStreetAddressSync
 } from '@/Libs/Map/addressResolver';
+import { isValidGeoCoords, KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
 import {
   computeLaplacianVariance,
   calculateDynamicClarityThreshold,
@@ -266,16 +268,17 @@ export const ReportAccidentPage: React.FC = () => {
   const { dispatchReportEvent } = useReportEventBus();
   const navigate = useNavigate();
 
-  const autoResolvedStreet = useMemo(() => {
-    if (
-      resolvedAddress &&
-      !isRawCoordinateLabel(resolvedAddress) &&
-      !isStaleOrGenericAddressForCoords(resolvedAddress, coords.latitude, coords.longitude)
-    ) {
-      return resolvedAddress;
-    }
-    return resolveStreetAddressSync(coords.latitude, coords.longitude);
-  }, [resolvedAddress, coords.latitude, coords.longitude]);
+  const safeLat = isValidGeoCoords(coords.latitude, coords.longitude)
+    ? coords.latitude
+    : KATIPUNAN_BASE_COORDS.latitude;
+  const safeLng = isValidGeoCoords(coords.latitude, coords.longitude)
+    ? coords.longitude
+    : KATIPUNAN_BASE_COORDS.longitude;
+
+  const autoResolvedStreet = useMemo(
+    () => resolveDisplayLocationLabel(resolvedAddress, safeLat, safeLng),
+    [resolvedAddress, safeLat, safeLng]
+  );
 
   const [title, setTitle] = useState<string>('');
   const [note, setNote] = useState<string>('');
@@ -283,7 +286,7 @@ export const ReportAccidentPage: React.FC = () => {
   const [hasUserSelectedCategory, setHasUserSelectedCategory] = useState<boolean>(false);
   const [severity, setSeverity] = useState<string>('Critical');
   const [locationLabel, setLocationLabel] = useState<string>(() =>
-    resolveStreetAddressSync(coords.latitude, coords.longitude)
+    resolveStreetAddressSync(safeLat, safeLng)
   );
   const [hasEditedLocation, setHasEditedLocation] = useState<boolean>(false);
 
@@ -293,16 +296,12 @@ export const ReportAccidentPage: React.FC = () => {
       trimmed &&
       (hasEditedLocation ||
         (!isRawCoordinateLabel(trimmed) &&
-          !isStaleOrGenericAddressForCoords(trimmed, coords.latitude, coords.longitude)))
+          !isStaleOrGenericAddressForCoords(trimmed, safeLat, safeLng)))
     ) {
       return trimmed;
     }
-    return (
-      autoResolvedStreet ||
-      resolveStreetAddressSync(coords.latitude, coords.longitude) ||
-      'Katipunan, ZN'
-    );
-  }, [locationLabel, hasEditedLocation, coords.latitude, coords.longitude, autoResolvedStreet]);
+    return autoResolvedStreet || resolveStreetAddressSync(safeLat, safeLng);
+  }, [locationLabel, hasEditedLocation, safeLat, safeLng, autoResolvedStreet]);
   const [reporterContactNumber, setReporterContactNumber] = useState<string>(() =>
     getInitialStoredContact()
   );
@@ -641,12 +640,7 @@ export const ReportAccidentPage: React.FC = () => {
   const handleForceResync = (): void => {
     setIsResyncing(true);
     setHasEditedLocation(false);
-    const immediateStreet =
-      resolvedAddress &&
-      !isRawCoordinateLabel(resolvedAddress) &&
-      !isStaleOrGenericAddressForCoords(resolvedAddress, coords.latitude, coords.longitude)
-        ? resolvedAddress
-        : resolveStreetAddressSync(coords.latitude, coords.longitude);
+    const immediateStreet = resolveDisplayLocationLabel(resolvedAddress, safeLat, safeLng);
     setLocationLabel(immediateStreet);
     refreshLocation();
     refreshGps();
@@ -973,9 +967,19 @@ export const ReportAccidentPage: React.FC = () => {
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[#A83B4D]">Street Address</span>
+              <span className="text-[#A83B4D]">Plus Code Location</span>
               <span className="text-[#670626] font-bold text-right">
-                {submittedReport.locationLabel || autoResolvedStreet}
+                {hasEditedLocation
+                  ? submittedReport.locationLabel || autoResolvedStreet
+                  : resolveDisplayLocationLabel(
+                      submittedReport.locationLabel,
+                      Number.isFinite(Number(submittedReport.latitude))
+                        ? Number(submittedReport.latitude)
+                        : safeLat,
+                      Number.isFinite(Number(submittedReport.longitude))
+                        ? Number(submittedReport.longitude)
+                        : safeLng
+                    )}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
@@ -1213,7 +1217,7 @@ export const ReportAccidentPage: React.FC = () => {
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label className="text-sm font-bold text-[#670626]">
-                Street Address / Landmark
+                Plus Code Location
               </label>
               {hasEditedLocation && (
                 <button
@@ -1224,7 +1228,7 @@ export const ReportAccidentPage: React.FC = () => {
                   }}
                   className="text-xs font-mono font-bold text-[#A83B4D] hover:text-[#670626] underline cursor-pointer"
                 >
-                  Use GPS Street Address
+                  Use GPS Plus Code
                 </button>
               )}
             </div>
@@ -1236,7 +1240,7 @@ export const ReportAccidentPage: React.FC = () => {
                 setHasEditedLocation(true);
                 setLocationLabel(e.target.value);
               }}
-              placeholder="e.g. National Highway, Brgy. Dos, Katipunan, ZN"
+              placeholder="e.g. G77M+VMP, Barangay Dos (Poblacion), Katipunan, Zamboanga del Norte"
               className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
             />
           </div>

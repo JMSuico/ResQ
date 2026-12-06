@@ -39,7 +39,7 @@ import {
   buildAgencyWorkloadFromReports,
   AnalyticsSummaryDto
 } from '@/Endpoints/analyticsApi';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import {
   SatelliteCommandMap,
   MapMarker,
@@ -53,14 +53,13 @@ import {
   resolveIncidentInvolvedAgencies
 } from '@/Shared/radarPointerCategories';
 import { LinearCurveyChart, BarGraphChart, PieGraphChart } from '@/Shared/Charts';
-import { Dropdown } from '@/Shared';
+import { Dropdown, isIncidentAlreadyDispatched } from '@/Shared';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import {
   calculateHaversineDistanceKm,
   calculateDynamicEtaMinutes,
-  KATIPUNAN_BASE_COORDS,
-  getKatipunanBarangay
+  KATIPUNAN_BASE_COORDS
 } from '@/Libs/Map/mapAccuracy';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
@@ -343,65 +342,10 @@ const getAgencyVisibilityTokens = (rep: ReportItem): string[] => {
   return agencies.length === 3 ? ['ALL'] : agencies;
 };
 
-const DISPATCHED_STATUSES = new Set([
-  'allocated',
-  'dispatched',
-  'enroute',
-  'en_route',
-  'onscene',
-  'on_scene',
-  'responded'
-]);
-
-const ACTIVE_DISPATCH_REQ_STATUSES = new Set([
-  'DEPLOY',
-  'TO BE DEPLOYED',
-  'RESPONDED'
-]);
-
-const isIncidentAlreadyDispatched = (
-  rep: ReportItem,
-  dispatchRequests: DispatchRequestRecord[]
-): boolean => {
-  const statusNorm = (rep.status || '').trim().toLowerCase();
-  if (
-    statusNorm === 'resolved' ||
-    statusNorm === 'closed' ||
-    statusNorm === 'completed' ||
-    statusNorm === 'done' ||
-    statusNorm === 'rejected' ||
-    statusNorm === 'declined' ||
-    Boolean(rep.resolvedAt) ||
-    Boolean(rep.closedAt)
-  ) {
-    return false;
-  }
-  if (
-    Boolean(rep.allocatedUnitId) ||
-    Boolean(rep.allocatedUnitCode) ||
-    (rep.dispatchedUnits?.length ?? 0) > 0 ||
-    DISPATCHED_STATUSES.has(statusNorm)
-  ) {
-    return true;
-  }
-  return dispatchRequests.some((req) => {
-    const reqStatus = (req.status || '').trim().toUpperCase();
-    if (!ACTIVE_DISPATCH_REQ_STATUSES.has(reqStatus)) return false;
-    return (
-      req.incidentId === rep.id ||
-      (Boolean(rep.referenceCode) && req.incidentCode === rep.referenceCode) ||
-      req.incidentCode === rep.id
-    );
-  });
-};
-
 const toIncidentPinData = (rep: ReportItem): IncidentPinData => {
   const lat = Number(rep.currentLatitude ?? rep.latitude ?? KATIPUNAN_BASE_COORDS.latitude);
   const lng = Number(rep.currentLongitude ?? rep.longitude ?? KATIPUNAN_BASE_COORDS.longitude);
-  const resolvedPlace =
-    rep.locationLabel ||
-    getKatipunanBarangay(lat, lng) ||
-    resolveStreetAddressSync(lat, lng);
+  const resolvedPlace = resolveDisplayLocationLabel(rep.locationLabel, lat, lng);
   const dispatchedUnits: DispatchedUnitSummary[] | undefined = rep.dispatchedUnits;
 
   return {
@@ -669,7 +613,7 @@ export const AdminDashboard: FC = () => {
       type: 'fixture' as const,
       category: fix.category,
       agency: fix.assignedUnitType,
-      locationLabel: resolveStreetAddressSync(fix.latitude, fix.longitude)
+      locationLabel: resolveDisplayLocationLabel(undefined, fix.latitude, fix.longitude)
     })),
     ...reports.map((rep) => ({
       id: rep.id,
@@ -696,7 +640,11 @@ export const AdminDashboard: FC = () => {
       isBlurry: Boolean(rep.isBlurry),
       requiresManualVerification: rep.requiresManualVerification,
       gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
-      locationLabel: rep.locationLabel || resolveStreetAddressSync(Number(rep.currentLatitude ?? rep.latitude), Number(rep.currentLongitude ?? rep.longitude)),
+      locationLabel: resolveDisplayLocationLabel(
+        rep.locationLabel,
+        Number(rep.currentLatitude ?? rep.latitude),
+        Number(rep.currentLongitude ?? rep.longitude)
+      ),
       description: rep.note || undefined,
       allocatedUnitId: rep.allocatedUnitId,
       allocatedUnitCode: rep.allocatedUnitCode,
@@ -712,7 +660,7 @@ export const AdminDashboard: FC = () => {
         type: 'gps' as const,
         agency: u.agency,
         status: u.status,
-        locationLabel: resolveStreetAddressSync(u.baseLatitude, u.baseLongitude)
+        locationLabel: resolveDisplayLocationLabel(undefined, u.baseLatitude, u.baseLongitude)
       }))
   ], [fixtures, reports, roster]);
 
@@ -1042,7 +990,11 @@ export const AdminDashboard: FC = () => {
               </select>
               <p className="text-xs text-[#670626]/80 flex items-center gap-1 truncate">
                 <MapPin className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
-                {focusedIncident.locationLabel || getKatipunanBarangay(focusedIncident.latitude, focusedIncident.longitude)}
+                {resolveDisplayLocationLabel(
+                  focusedIncident.locationLabel,
+                  Number(focusedIncident.currentLatitude ?? focusedIncident.latitude),
+                  Number(focusedIncident.currentLongitude ?? focusedIncident.longitude)
+                )}
               </p>
             </div>
           )}
@@ -1291,7 +1243,11 @@ export const AdminDashboard: FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-3.5 text-xs text-[#670626]/90 truncate max-w-[170px]">
-                      {inc.locationLabel || getKatipunanBarangay(inc.latitude, inc.longitude)}
+                      {resolveDisplayLocationLabel(
+                        inc.locationLabel,
+                        Number(inc.currentLatitude ?? inc.latitude),
+                        Number(inc.currentLongitude ?? inc.longitude)
+                      )}
                     </td>
                     <td className="py-3 px-3.5 text-right">
                       {statusBadge.label === 'Done' || statusBadge.label === 'Rejected' ? (
@@ -1381,7 +1337,11 @@ export const AdminDashboard: FC = () => {
                       ))}
                     </div>
                     <p className="text-xs text-[#670626]/80 mt-1">
-                      {inc.locationLabel || getKatipunanBarangay(inc.latitude, inc.longitude)}
+                      {resolveDisplayLocationLabel(
+                        inc.locationLabel,
+                        Number(inc.currentLatitude ?? inc.latitude),
+                        Number(inc.currentLongitude ?? inc.longitude)
+                      )}
                     </p>
                     {nearest && (
                       <div className="flex items-center gap-2 mt-1.5 text-xs font-mono text-[#670626]">

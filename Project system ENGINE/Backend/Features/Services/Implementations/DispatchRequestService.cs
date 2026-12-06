@@ -101,6 +101,11 @@ public class DispatchRequestService(
             direction,
             string.Equals(originUnit, "LDRRMO", StringComparison.Ordinal) ? "RHU" : "LDRRMO");
 
+        string sanitizedLocationLabel = InputSanitizer.Sanitize(request.LocationLabel);
+        string resolvedLocationLabel = string.IsNullOrWhiteSpace(sanitizedLocationLabel)
+            ? OpenLocationCodeHelper.FormatWithPlusCode(request.Latitude, request.Longitude, "Katipunan, Zamboanga del Norte (7109)")
+            : sanitizedLocationLabel;
+
         var record = new DispatchRequestRecord
         {
             RequestCode = requestCode,
@@ -111,7 +116,7 @@ public class DispatchRequestService(
             Description = Truncate(InputSanitizer.Sanitize(request.Description ?? string.Empty), 2000),
             Severity = Truncate(InputSanitizer.Sanitize(string.IsNullOrWhiteSpace(request.Severity) ? "High" : request.Severity), 32),
             Status = Truncate(initialStatus, 32),
-            LocationLabel = Truncate(InputSanitizer.Sanitize(request.LocationLabel ?? "Katipunan, Zamboanga del Norte (7109)"), 255),
+            LocationLabel = Truncate(resolvedLocationLabel, 255),
             Latitude = request.Latitude,
             Longitude = request.Longitude,
             IpAddress = TruncateOptional(InputSanitizer.Sanitize(request.IpAddress ?? ipAddress), 64),
