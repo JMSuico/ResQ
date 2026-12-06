@@ -1,5 +1,5 @@
 // [Layer: Shared]
-// radarPointerCategories.ts -- Deterministic 16-category tactical radar pointer registry,
+// radarPointerCategories.ts -- Deterministic 17-category tactical radar pointer registry (10 non-medic + 7 medic-allowed),
 // high-contrast vector SVG beacon/vehicle icon helpers, medic vs non-medic role permission filters,
 // localStorage settings sync, and 5-minute verification countdown helpers.
 // Universal lambda expressions (=>). 100% pure vector SVG / Lucide icons (zero emojis, zero 'any').
@@ -22,6 +22,7 @@ import {
   Stethoscope,
   Skull,
   ShieldPlus,
+  User,
   LucideIcon
 } from 'lucide-react';
 import iconVehicle4wPlus from '@/images assets/VEHICLE_4W_PLUS.png';
@@ -42,7 +43,51 @@ import iconDeadBody from '@/images assets/DEAD_BODY.png';
 import iconOnSafeHealing from '@/images assets/ON_SAFE_HEALING.png';
 import iconStructuralFire from '@/images assets/STRUCTURAL_FIRE.png';
 
-export type RadarPointerIconKey = 'car-crash' | 'fire' | 'medical' | 'crime';
+export type RadarPointerIconKey = 'car-crash' | 'fire' | 'medical' | 'crime' | 'non-incident';
+
+export type ResponderAgencyToken = 'RHU' | 'FIRE' | 'PNP';
+
+export type CanonicalSeverity = 'Critical' | 'High' | 'Medium' | 'Low';
+
+export const AGENCY_BRAND_COLORS: Record<'RHU' | 'FIRE' | 'PNP' | 'LDRRMO', string> = {
+  RHU: '#0284C7',
+  FIRE: '#EA580C',
+  PNP: '#1D4ED8',
+  LDRRMO: '#670626'
+};
+
+export const WORKING_PROGRESS_COLOR = '#D97706';
+
+export const normalizeIncidentSeverity = (raw?: string | null): CanonicalSeverity => {
+  const s = (raw || '').trim().toLowerCase();
+  if (s === 'critical' || s === 'crit') return 'Critical';
+  if (s === 'high' || s === 'severe') return 'High';
+  if (s === 'medium' || s === 'moderate' || s === 'med') return 'Medium';
+  if (s === 'low' || s === 'routine') return 'Low';
+  return 'Medium';
+};
+
+export const resolveSeverityColorHex = (severity?: string | null): string => {
+  const canonical = normalizeIncidentSeverity(severity);
+  if (canonical === 'Critical') return '#DC2626';
+  if (canonical === 'High') return '#EA580C';
+  if (canonical === 'Medium') return '#F59E0B';
+  return '#10B981';
+};
+
+export const resolveSeverityBadgeClasses = (severity?: string | null): string => {
+  const canonical = normalizeIncidentSeverity(severity);
+  if (canonical === 'Critical') {
+    return 'bg-rose-100 text-[#670626] border border-[#670626]/35';
+  }
+  if (canonical === 'High') {
+    return 'bg-orange-100 text-orange-900 border border-orange-700/35';
+  }
+  if (canonical === 'Medium') {
+    return 'bg-amber-100 text-amber-900 border border-amber-700/35';
+  }
+  return 'bg-emerald-100 text-emerald-900 border border-emerald-700/35';
+};
 
 export type RadarPointerCategoryCode =
   | 'VEHICLE_4W_PLUS'
@@ -61,7 +106,8 @@ export type RadarPointerCategoryCode =
   | 'CRITICAL_CONDITIONS'
   | 'UNDER_MEDICAL_CARE'
   | 'DEAD_BODY'
-  | 'ON_SAFE_HEALING';
+  | 'ON_SAFE_HEALING'
+  | 'NON_INCIDENT';
 
 export interface RadarPointerCategoryMeta {
   index: number;
@@ -73,11 +119,11 @@ export interface RadarPointerCategoryMeta {
   iconName: string;
   color: string;
   respondedColor: string;
-  severityLevel: 'Critical' | 'High' | 'Moderate' | 'Low';
+  severityLevel: CanonicalSeverity;
   agency: string;
   description: string;
   svgPathMarkup: string;
-  iconImageUrl: string;
+  iconImageUrl?: string;
 }
 
 export interface MedicPointerSettings {
@@ -133,9 +179,31 @@ export const SVG_POLICE_CRUISER =
 export const SVG_COMMAND_UNIT =
   '<path d="M12 2 4 5v6c0 5 3.5 9.2 8 10.8 4.5-1.6 8-5.8 8-10.8V5l-8-3z"/><circle cx="12" cy="11" r="2.5"/><path d="M12 6.5v2"/><path d="M12 13.5v2"/><path d="M7.5 11h2"/><path d="M14.5 11h2"/>';
 
+export const SVG_NON_INCIDENT =
+  '<circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/>';
+
+export const NON_INCIDENT_POINTER_META: RadarPointerCategoryMeta = {
+  index: 0,
+  code: 'NON_INCIDENT',
+  label: 'Non-Incident / Normal Scene',
+  shortLabel: 'Non-Incident',
+  isMedicAllowed: false,
+  icon: User,
+  iconName: 'User',
+  color: '#64748B',
+  respondedColor: RESPONDED_GREEN_COLOR,
+  severityLevel: 'Low',
+  agency: 'LDRRMO',
+  description: 'Normal human face, selfie, or non-emergency scene flagged as non-incident.',
+  svgPathMarkup: SVG_NON_INCIDENT,
+  iconImageUrl: undefined
+};
+
+export const NON_INCIDENT_META: RadarPointerCategoryMeta = NON_INCIDENT_POINTER_META;
+
 export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
   // ============================================================================
-  // 1-9: VIEW-ONLY NON-MEDIC CATEGORIES (isMedicAllowed: false)
+  // 1-9 & 17: VIEW-ONLY NON-MEDIC CATEGORIES (10 total, isMedicAllowed: false)
   // ============================================================================
   {
     index: 1,
@@ -163,7 +231,7 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     iconName: 'Bike',
     color: '#D97706',
     respondedColor: RESPONDED_GREEN_COLOR,
-    severityLevel: 'Moderate',
+    severityLevel: 'Medium',
     agency: 'PNP / Traffic',
     description: 'Two-wheel motorcycle or scooter road collision or slide.',
     svgPathMarkup: '<circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/>',
@@ -283,7 +351,7 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
   },
 
   // ============================================================================
-  // 10-16: MEDIC-ALLOWED CATEGORIES (isMedicAllowed: true)
+  // 10-16: MEDIC-ALLOWED CATEGORIES (7 total, isMedicAllowed: true)
   // ============================================================================
   {
     index: 10,
@@ -311,7 +379,7 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     iconName: 'BriefcaseMedical',
     color: '#0891B2',
     respondedColor: RESPONDED_GREEN_COLOR,
-    severityLevel: 'Moderate',
+    severityLevel: 'Medium',
     agency: 'RHU MEDIC',
     description: 'Active field wound dressing, splinting, and primary trauma stabilization.',
     svgPathMarkup: '<path d="M12 11v4"/><path d="M14 13h-4"/><path d="M16 6V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/><path d="M18 6v14"/><path d="M6 6v14"/><rect width="20" height="14" x="2" y="6" rx="2"/>',
@@ -359,7 +427,7 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     iconName: 'Stethoscope',
     color: '#0284C7',
     respondedColor: RESPONDED_GREEN_COLOR,
-    severityLevel: 'Moderate',
+    severityLevel: 'Medium',
     agency: 'RHU MEDIC',
     description: 'Patient actively receiving paramedic monitoring and IV stabilization.',
     svgPathMarkup: '<path d="M4.8 2.3A.3.3 0 1 0 5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6V4a2 2 0 0 0-2-2h-1a.2.2 0 1 0 .3.3"/><path d="M8 15v1a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6v-4"/><circle cx="20" cy="10" r="2"/>',
@@ -397,6 +465,9 @@ export const RADAR_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = [
     svgPathMarkup: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M9 12h6"/><path d="M12 9v6"/>',
     iconImageUrl: iconOnSafeHealing
   },
+  // ============================================================================
+  // 17: NON-MEDIC FIRE CATEGORY (10th non-medic category, isMedicAllowed: false)
+  // ============================================================================
   {
     index: 17,
     code: 'STRUCTURAL_FIRE',
@@ -426,6 +497,43 @@ export const MEDIC_ALLOWED_POINTER_CATEGORIES: RadarPointerCategoryMeta[] = RADA
 const findPointerCategory = (code: RadarPointerCategoryCode): RadarPointerCategoryMeta =>
   RADAR_POINTER_CATEGORIES.find((c) => c.code === code) || RADAR_POINTER_CATEGORIES[12];
 
+const hasNonIncidentCue = (rawText: string): boolean => {
+  const lower = rawText.toLowerCase();
+  return (
+    lower.includes('nonincident') ||
+    lower.includes('non-incident') ||
+    lower.includes('non incident') ||
+    lower.includes('non_incident') ||
+    lower.includes('non-accident') ||
+    lower.includes('non accident') ||
+    lower.includes('normal human face') ||
+    lower.includes('human face') ||
+    lower.includes('selfie') ||
+    lower.includes('portrait') ||
+    lower.includes('ai_non_incident_flagged')
+  );
+};
+
+const isNonIncidentInput = (input: {
+  category?: string | null;
+  detectedCategory?: string | null;
+  pointerCategory?: string | null;
+  type?: string | null;
+  title?: string | null;
+  description?: string | null;
+  pointerIconType?: string | null;
+  aiVerificationStatus?: string | null;
+}): boolean => {
+  const iconHint = (input.pointerIconType || '').trim().toLowerCase();
+  if (iconHint === 'non-incident' || iconHint === 'nonincident') return true;
+  const aiStatus = (input.aiVerificationStatus || '').trim().toLowerCase();
+  if (aiStatus === 'ai_non_incident_flagged' || hasNonIncidentCue(aiStatus)) return true;
+  const combined = `${input.detectedCategory || ''} ${input.pointerCategory || ''} ${input.category || ''} ${
+    input.type || ''
+  } ${input.title || ''} ${input.description || ''}`;
+  return hasNonIncidentCue(combined);
+};
+
 const hasRoadRageKeyword = (lowerText: string): boolean =>
   lowerText.includes('road rage') ||
   lowerText.includes('road_rage') ||
@@ -433,14 +541,16 @@ const hasRoadRageKeyword = (lowerText: string): boolean =>
   lowerText.includes('confrontation');
 
 const hasFireKeyword = (lowerText: string): boolean =>
-  /\bfire\b/.test(lowerText) ||
-  /\bburn(?:ing|t|s)?\b/.test(lowerText) ||
-  /\bflame(?:s)?\b/.test(lowerText) ||
-  /\barson\b/.test(lowerText) ||
-  /\bsmoke\b/.test(lowerText) ||
-  /\bexplosion\b/.test(lowerText) ||
-  lowerText.includes('structuralfire') ||
-  lowerText.includes('structural fire');
+  !/\bnon[-\s]?fire\b/.test(lowerText) &&
+  !/\bno\s+fire\b/.test(lowerText) &&
+  (/\bfire\b/.test(lowerText) ||
+    /\bburn(?:ing|t|s)?\b/.test(lowerText) ||
+    /\bflame(?:s)?\b/.test(lowerText) ||
+    /\barson\b/.test(lowerText) ||
+    /\bsmoke\b/.test(lowerText) ||
+    /\bexplosion\b/.test(lowerText) ||
+    lowerText.includes('structuralfire') ||
+    lowerText.includes('structural fire'));
 
 const hasCrimeKeyword = (lowerText: string): boolean =>
   hasRoadRageKeyword(lowerText) ||
@@ -470,21 +580,55 @@ const hasCrimeKeyword = (lowerText: string): boolean =>
   /\bpolice\b/.test(lowerText) ||
   /\bpnp\b/.test(lowerText);
 
-const hasVehicularKeyword = (lowerText: string): boolean =>
-  lowerText.includes('vehicle') ||
-  lowerText.includes('vehicular') ||
-  /\bcar\b/.test(lowerText) ||
-  /\bcars\b/.test(lowerText) ||
-  /\bcrash(?:es|ed|ing)?\b/.test(lowerText) ||
-  lowerText.includes('collision') ||
-  lowerText.includes('pileup') ||
-  /\btraffic\b/.test(lowerText) ||
-  /\bmotor(?:cycle|bike)?\b/.test(lowerText) ||
-  /\b4w\b/.test(lowerText) ||
-  lowerText.includes('4 wheel') ||
-  /\btruck\b/.test(lowerText) ||
-  /\bbus\b/.test(lowerText) ||
-  /\baccident\b/.test(lowerText);
+const hasVehicularKeyword = (lowerText: string): boolean => {
+  if (hasNonIncidentCue(lowerText)) return false;
+  return (
+    lowerText.includes('vehicle') ||
+    lowerText.includes('vehicular') ||
+    /\bcar\b/.test(lowerText) ||
+    /\bcars\b/.test(lowerText) ||
+    /\bcrash(?:es|ed|ing)?\b/.test(lowerText) ||
+    lowerText.includes('collision') ||
+    lowerText.includes('pileup') ||
+    /\btraffic\b/.test(lowerText) ||
+    /\bmotor(?:cycle|bike)?\b/.test(lowerText) ||
+    /\bscooter\b/.test(lowerText) ||
+    /\b4w\b/.test(lowerText) ||
+    lowerText.includes('4 wheel') ||
+    /\btruck\b/.test(lowerText) ||
+    /\bbus\b/.test(lowerText) ||
+    (!lowerText.includes('non-accident') &&
+      !lowerText.includes('no accident') &&
+      /\baccident\b/.test(lowerText))
+  );
+};
+
+const hasMedicalKeyword = (lowerText: string): boolean =>
+  lowerText.includes('medicalemergency') ||
+  lowerText.includes('medical emergency') ||
+  lowerText.includes('minor injur') ||
+  lowerText.includes('abrasion') ||
+  lowerText.includes('sprain') ||
+  lowerText.includes('first aid') ||
+  lowerText.includes('bandag') ||
+  lowerText.includes('splint') ||
+  lowerText.includes('hospital emergency') ||
+  lowerText.includes('ambulance') ||
+  lowerText.includes('under medical care') ||
+  lowerText.includes('under_medical_care') ||
+  lowerText.includes('triage') ||
+  lowerText.includes('dead body') ||
+  lowerText.includes('dead_body') ||
+  lowerText.includes('deceased') ||
+  lowerText.includes('fatality') ||
+  lowerText.includes('cadaver') ||
+  lowerText.includes('safe healing') ||
+  lowerText.includes('on_safe_healing') ||
+  lowerText.includes('critical condition') ||
+  lowerText.includes('critical_conditions') ||
+  lowerText.includes('cardiac') ||
+  lowerText.includes('trauma') ||
+  lowerText.includes('medical');
 
 const isCrimePointerMeta = (meta: RadarPointerCategoryMeta): boolean =>
   meta.code === 'ROAD_RAGE' ||
@@ -503,6 +647,9 @@ export const getPointerCategoryByCode = (code?: string | null): RadarPointerCate
   if (!code) return undefined;
   const normalized = code.trim().toUpperCase();
   const compact = normalized.replace(/[\s_-]+/g, '');
+  if (compact === 'NONINCIDENT' || compact === 'NORMALHUMANFACE') {
+    return NON_INCIDENT_POINTER_META;
+  }
   return RADAR_POINTER_CATEGORIES.find(
     (c) =>
       c.code === normalized ||
@@ -512,68 +659,153 @@ export const getPointerCategoryByCode = (code?: string | null): RadarPointerCate
   );
 };
 
+const matchMedicCategoryText = (text: string): RadarPointerCategoryMeta => {
+  if (text.includes('minor injur') || text.includes('abrasion') || text.includes('sprain')) {
+    return findPointerCategory('MINOR_INJURIES');
+  }
+  if (text.includes('first aid') || text.includes('bandag') || text.includes('splint')) {
+    return findPointerCategory('FIRST_AIDING');
+  }
+  if (text.includes('hospital emergency') || text.includes('ambulance') || text.includes('transport')) {
+    return findPointerCategory('HOSPITAL_EMERGENCY');
+  }
+  if (
+    text.includes('under medical care') ||
+    text.includes('under_medical_care') ||
+    text.includes('monitoring') ||
+    text.includes('triage')
+  ) {
+    return findPointerCategory('UNDER_MEDICAL_CARE');
+  }
+  if (
+    text.includes('dead body') ||
+    text.includes('dead_body') ||
+    text.includes('deceased') ||
+    text.includes('fatality') ||
+    text.includes('cadaver')
+  ) {
+    return findPointerCategory('DEAD_BODY');
+  }
+  if (
+    text.includes('safe healing') ||
+    text.includes('on_safe_healing') ||
+    text.includes('recovered') ||
+    text.includes('cleared')
+  ) {
+    return findPointerCategory('ON_SAFE_HEALING');
+  }
+  return findPointerCategory('CRITICAL_CONDITIONS');
+};
+
 export const resolvePointerCategory = (
   input?:
     | {
         category?: string;
+        detectedCategory?: string | null;
         pointerCategory?: string;
         type?: string;
         title?: string;
         description?: string;
         severity?: string;
         pointerIconType?: string | null;
+        aiVerificationStatus?: string | null;
         id?: string;
       }
     | string
     | null
 ): RadarPointerCategoryMeta => {
   if (!input) {
-    return findPointerCategory('CRITICAL_CONDITIONS');
+    return NON_INCIDENT_POINTER_META;
   }
 
   if (typeof input === 'string') {
+    if (hasNonIncidentCue(input)) {
+      return NON_INCIDENT_POINTER_META;
+    }
     const direct = getPointerCategoryByCode(input);
     if (direct) return direct;
     return matchCategoryText(input);
   }
 
+  // Non-incident / normal human face / selfie / non-accident checks ALWAYS run first
+  if (isNonIncidentInput(input)) {
+    return NON_INCIDENT_POINTER_META;
+  }
+
   const iconHint = (input.pointerIconType || '').trim().toLowerCase();
-  const combinedText = `${input.pointerCategory || ''} ${input.category || ''} ${input.type || ''} ${
-    input.title || ''
-  } ${input.description || ''} ${input.severity || ''}`.trim();
+  const combinedText = `${input.detectedCategory || ''} ${input.pointerCategory || ''} ${
+    input.category || ''
+  } ${input.type || ''} ${input.title || ''} ${input.description || ''} ${input.severity || ''}`.trim();
   const lowerCombined = combinedText.toLowerCase();
 
-  // Explicit road rage / altercation always resolves to ROAD_RAGE (ShieldAlert / PNP Patrol) and NEVER Flame
+  // Explicit road rage / altercation always resolves to ROAD_RAGE (ShieldAlert / PNP Patrol) and NEVER Flame or car-crash
   if (hasRoadRageKeyword(lowerCombined)) {
     return findPointerCategory('ROAD_RAGE');
   }
 
-  if (iconHint === 'fire') {
+  const explicitCategoryMeta =
+    getPointerCategoryByCode(input.pointerCategory) ||
+    getPointerCategoryByCode(input.detectedCategory) ||
+    getPointerCategoryByCode(input.category) ||
+    getPointerCategoryByCode(input.type);
+  const directCode = explicitCategoryMeta || getPointerCategoryByCode(input.title);
+
+  const explicitCategoryCompact = `${input.pointerCategory || ''} ${input.detectedCategory || ''} ${
+    input.category || ''
+  } ${input.type || ''}`
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  const isExplicitFireCategory =
+    explicitCategoryMeta?.code === 'STRUCTURAL_FIRE' ||
+    explicitCategoryCompact.includes('structuralfire') ||
+    hasFireKeyword(lowerCombined) ||
+    /\bbfp\b/.test(lowerCombined);
+  const isExplicitCrimeCategory =
+    Boolean(explicitCategoryMeta && isCrimePointerMeta(explicitCategoryMeta)) ||
+    explicitCategoryCompact.includes('crimeorsecurity') ||
+    hasCrimeKeyword(lowerCombined);
+  const isExplicitMedicalCategory =
+    explicitCategoryCompact.includes('medicalemergency') ||
+    Boolean(explicitCategoryMeta && explicitCategoryMeta.isMedicAllowed);
+  const isExplicitVehicularCategory =
+    Boolean(explicitCategoryMeta && isVehicularPointerMeta(explicitCategoryMeta)) ||
+    explicitCategoryCompact.includes('vehicularaccident');
+
+  // Explicit category or title cues take precedence over stale pointerIconType (e.g. 'car-crash')
+  if (isExplicitFireCategory) {
     return findPointerCategory('STRUCTURAL_FIRE');
   }
 
-  const directCode =
-    getPointerCategoryByCode(input.pointerCategory) ||
-    getPointerCategoryByCode(input.category) ||
-    getPointerCategoryByCode(input.type) ||
-    getPointerCategoryByCode(input.title);
-
-  if (iconHint === 'crime') {
+  if (isExplicitCrimeCategory) {
     if (directCode && isCrimePointerMeta(directCode)) {
       return directCode;
     }
-    const matched = combinedText ? matchCategoryText(combinedText, input.id) : undefined;
+    const matched = combinedText ? matchCategoryText(combinedText) : undefined;
     if (matched && isCrimePointerMeta(matched)) {
       return matched;
     }
     return findPointerCategory('ROAD_RAGE');
   }
 
-  if (iconHint === 'car-crash') {
+  if (isExplicitMedicalCategory) {
+    if (explicitCategoryMeta && explicitCategoryMeta.isMedicAllowed) {
+      return explicitCategoryMeta;
+    }
+    if (directCode && directCode.isMedicAllowed) {
+      return directCode;
+    }
+    if (lowerCombined) {
+      return matchMedicCategoryText(lowerCombined);
+    }
+    return findPointerCategory('CRITICAL_CONDITIONS');
+  }
+
+  if (isExplicitVehicularCategory) {
     if (directCode && isVehicularPointerMeta(directCode)) {
       return directCode;
     }
-    const matched = combinedText ? matchCategoryText(combinedText, input.id) : undefined;
+    const matched = combinedText ? matchCategoryText(combinedText) : undefined;
     if (matched && isVehicularPointerMeta(matched)) {
       return matched;
     }
@@ -584,27 +816,60 @@ export const resolvePointerCategory = (
       : findPointerCategory('VEHICLE_4W_PLUS');
   }
 
+  if (iconHint === 'fire') {
+    return findPointerCategory('STRUCTURAL_FIRE');
+  }
+
+  if (iconHint === 'crime') {
+    if (directCode && isCrimePointerMeta(directCode)) {
+      return directCode;
+    }
+    const matched = combinedText ? matchCategoryText(combinedText) : undefined;
+    if (matched && isCrimePointerMeta(matched)) {
+      return matched;
+    }
+    return findPointerCategory('ROAD_RAGE');
+  }
+
   if (iconHint === 'medical') {
     if (directCode && directCode.isMedicAllowed) {
       return directCode;
     }
-    const matched = combinedText ? matchCategoryText(combinedText, input.id) : undefined;
-    if (matched && matched.isMedicAllowed) {
-      return matched;
+    if (lowerCombined) {
+      return matchMedicCategoryText(lowerCombined);
     }
     return findPointerCategory('CRITICAL_CONDITIONS');
+  }
+
+  if (iconHint === 'car-crash') {
+    if (directCode && isVehicularPointerMeta(directCode)) {
+      return directCode;
+    }
+    const matched = combinedText ? matchCategoryText(combinedText) : undefined;
+    if (matched && isVehicularPointerMeta(matched)) {
+      return matched;
+    }
+    const isMulti =
+      (input.severity || '').toLowerCase() === 'critical' || /\bmulti\b/.test(lowerCombined);
+    return isMulti
+      ? findPointerCategory('MULTI_VEHICLE_ACCIDENT')
+      : findPointerCategory('VEHICLE_4W_PLUS');
   }
 
   if (directCode) return directCode;
 
   if (combinedText) {
-    return matchCategoryText(combinedText, input.id);
+    return matchCategoryText(combinedText);
   }
 
-  return findPointerCategory('CRITICAL_CONDITIONS');
+  return NON_INCIDENT_POINTER_META;
 };
 
-const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCategoryMeta => {
+const matchCategoryText = (rawText: string): RadarPointerCategoryMeta => {
+  if (hasNonIncidentCue(rawText)) {
+    return NON_INCIDENT_POINTER_META;
+  }
+
   const text = rawText.toLowerCase();
 
   if (hasRoadRageKeyword(text)) {
@@ -640,8 +905,31 @@ const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCatego
   ) {
     return findPointerCategory('HOMICIDE');
   }
-  if (text.includes('many vehicle') || /\bmulti\b/.test(text) || text.includes('pileup')) {
+
+  // Check explicit MedicalEmergency category BEFORE generic 'car' / 'motor' text
+  if (text.includes('medicalemergency') || text.includes('medical emergency')) {
+    return matchMedicCategoryText(text);
+  }
+
+  // Specific vehicle subtypes BEFORE generic VEHICLE_4W_PLUS / 'vehicular'
+  if (
+    text.includes('many vehicle') ||
+    text.includes('multi-vehicle') ||
+    text.includes('multi vehicle') ||
+    /\bmulti\b/.test(text) ||
+    text.includes('pileup')
+  ) {
     return findPointerCategory('MULTI_VEHICLE_ACCIDENT');
+  }
+  if (
+    text.includes('motor accident') ||
+    text.includes('motorcycle') ||
+    text.includes('motorbike') ||
+    /\bscooter\b/.test(text) ||
+    /\bbike\b/.test(text) ||
+    /\bmotor\b/.test(text)
+  ) {
+    return findPointerCategory('MOTOR_ACCIDENT');
   }
   if (
     text.includes('4 wheel') ||
@@ -653,17 +941,10 @@ const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCatego
     text.includes('car crash') ||
     text.includes('collision') ||
     text.includes('road accident') ||
-    /\bcar\b/.test(text)
+    /\bcar\b/.test(text) ||
+    (!text.includes('non-accident') && !text.includes('no accident') && /\baccident\b/.test(text))
   ) {
     return findPointerCategory('VEHICLE_4W_PLUS');
-  }
-  if (
-    text.includes('motor accident') ||
-    text.includes('motorcycle') ||
-    /\bbike\b/.test(text) ||
-    /\bmotor\b/.test(text)
-  ) {
-    return findPointerCategory('MOTOR_ACCIDENT');
   }
   if (
     /\bcrime\b/.test(text) ||
@@ -678,70 +959,83 @@ const matchCategoryText = (rawText: string, seedId?: string): RadarPointerCatego
   ) {
     return findPointerCategory('ROAD_RAGE');
   }
-  if (text.includes('minor injur') || text.includes('abrasion') || text.includes('sprain')) {
-    return findPointerCategory('MINOR_INJURIES');
-  }
-  if (text.includes('first aid') || text.includes('bandag') || text.includes('splint')) {
-    return findPointerCategory('FIRST_AIDING');
-  }
-  if (text.includes('hospital emergency') || text.includes('ambulance') || text.includes('transport')) {
-    return findPointerCategory('HOSPITAL_EMERGENCY');
-  }
-  if (
-    text.includes('under medical care') ||
-    text.includes('under_medical_care') ||
-    text.includes('monitoring') ||
-    text.includes('triage')
-  ) {
-    return findPointerCategory('UNDER_MEDICAL_CARE');
-  }
-  if (
-    text.includes('dead body') ||
-    text.includes('dead_body') ||
-    text.includes('deceased') ||
-    text.includes('fatality') ||
-    text.includes('cadaver')
-  ) {
-    return findPointerCategory('DEAD_BODY');
-  }
-  if (
-    text.includes('safe healing') ||
-    text.includes('on_safe_healing') ||
-    text.includes('recovered') ||
-    text.includes('cleared')
-  ) {
-    return findPointerCategory('ON_SAFE_HEALING');
-  }
-  if (
-    text.includes('critical condition') ||
-    text.includes('critical_conditions') ||
-    text.includes('cardiac') ||
-    text.includes('trauma') ||
-    text.includes('medical')
-  ) {
-    return findPointerCategory('CRITICAL_CONDITIONS');
+  if (hasMedicalKeyword(text)) {
+    return matchMedicCategoryText(text);
   }
 
-  if (seedId) {
-    let hash = 0;
-    for (let i = 0; i < seedId.length; i += 1) {
-      hash = (hash * 31 + seedId.charCodeAt(i)) % RADAR_POINTER_CATEGORIES.length;
-    }
-    return RADAR_POINTER_CATEGORIES[Math.abs(hash) % RADAR_POINTER_CATEGORIES.length];
-  }
-
-  return findPointerCategory('CRITICAL_CONDITIONS');
+  return NON_INCIDENT_POINTER_META;
 };
 
 export const resolveAccuratePointerIconKey = (input?: {
   category?: string | null;
+  detectedCategory?: string | null;
   pointerCategory?: string | null;
   type?: string | null;
   title?: string | null;
   description?: string | null;
   pointerIconType?: string | null;
+  aiVerificationStatus?: string | null;
 } | null): RadarPointerIconKey => {
-  const iconHint = (input?.pointerIconType || '').trim().toLowerCase();
+  if (!input || isNonIncidentInput(input)) {
+    return 'non-incident';
+  }
+
+  const iconHint = (input.pointerIconType || '').trim().toLowerCase();
+  const norm = `${input.detectedCategory || ''} ${input.category || ''} ${input.pointerCategory || ''} ${
+    input.type || ''
+  } ${input.title || ''} ${input.description || ''}`.toLowerCase();
+  const catCompact = `${input.category || ''} ${input.detectedCategory || ''} ${input.pointerCategory || ''}`
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  const explicitCatMeta =
+    getPointerCategoryByCode(input.pointerCategory) ||
+    getPointerCategoryByCode(input.detectedCategory) ||
+    getPointerCategoryByCode(input.category) ||
+    getPointerCategoryByCode(input.type);
+
+  // 1. Road rage / altercation -> always Crime (PNP), never Fire or Vehicular
+  if (hasRoadRageKeyword(norm)) {
+    return 'crime';
+  }
+
+  // 2. Structural Fire (explicit category/title overrides stale pointerIconType)
+  if (
+    explicitCatMeta?.code === 'STRUCTURAL_FIRE' ||
+    catCompact.includes('structuralfire') ||
+    hasFireKeyword(norm) ||
+    /\bbfp\b/.test(norm)
+  ) {
+    return 'fire';
+  }
+
+  // 3. Crime / Security (explicit category/title overrides stale pointerIconType)
+  if (
+    (explicitCatMeta && isCrimePointerMeta(explicitCatMeta)) ||
+    catCompact.includes('crimeorsecurity') ||
+    hasCrimeKeyword(norm)
+  ) {
+    return 'crime';
+  }
+
+  // 4. Explicit Medical Category before generic vehicular text check
+  if (
+    catCompact.includes('medicalemergency') ||
+    (explicitCatMeta && explicitCatMeta.isMedicAllowed)
+  ) {
+    return 'medical';
+  }
+
+  // 5. Vehicular / Car Crash (word-boundary safe and immune to 'non-accident'/'no accident')
+  if (
+    (explicitCatMeta && isVehicularPointerMeta(explicitCatMeta)) ||
+    catCompact.includes('vehicularaccident') ||
+    hasVehicularKeyword(norm)
+  ) {
+    return 'car-crash';
+  }
+
+  // 6. Explicit pointerIconType hint when not contradicted by explicit category/title
   if (
     iconHint === 'car-crash' ||
     iconHint === 'fire' ||
@@ -751,172 +1045,275 @@ export const resolveAccuratePointerIconKey = (input?: {
     return iconHint;
   }
 
-  const norm = `${input?.category || ''} ${input?.pointerCategory || ''} ${input?.type || ''} ${
-    input?.title || ''
-  } ${input?.description || ''}`.toLowerCase();
-
-  // 1. Road rage / altercation -> always Crime (PNP), never Fire or Vehicular
-  if (hasRoadRageKeyword(norm)) {
-    return 'crime';
-  }
-
-  // 2. Structural Fire
-  if (hasFireKeyword(norm) || /\bbfp\b/.test(norm)) {
-    return 'fire';
-  }
-
-  // 3. Crime / Security
-  if (hasCrimeKeyword(norm)) {
-    return 'crime';
-  }
-
-  // 4. Explicit Medical Category before generic vehicular text check
-  const catLower = (input?.category || '').trim().toLowerCase();
-  const explicitCatMeta = getPointerCategoryByCode(input?.category);
-  if (
-    catLower === 'medicalemergency' ||
-    catLower === 'medical emergency' ||
-    (explicitCatMeta && explicitCatMeta.isMedicAllowed)
-  ) {
+  // 7. Medical / Trauma keywords
+  if (hasMedicalKeyword(norm)) {
     return 'medical';
   }
 
-  // 5. Vehicular / Car Crash (word-boundary safe so 'cardiac'/'under_medical_care' never match)
-  if (hasVehicularKeyword(norm)) {
-    return 'car-crash';
-  }
-
-  // 6. Medical / Trauma keywords or safe deterministic default
-  return 'medical';
+  return 'non-incident';
 };
 
-// Resolves crisp vector icon, semantic color, and accessible aria-label strictly aligned with car-crash | fire | medical | crime
+const RING_COLOR_BY_CATEGORY_CODE: Record<RadarPointerCategoryCode, string> = {
+  VEHICLE_4W_PLUS: '#FCD34D',
+  MOTOR_ACCIDENT: '#FCD34D',
+  MULTI_VEHICLE_ACCIDENT: '#FCA5A5',
+  ROAD_RAGE: '#FCA5A5',
+  CARNAPPING_MOTORNAPPING: '#C4B5FD',
+  ROAD_CHECKPOINTS: '#93C5FD',
+  SUICIDE: '#FCA5A5',
+  HOMICIDE: '#FCA5A5',
+  GENOCIDE: '#FCA5A5',
+  MINOR_INJURIES: '#7DD3FC',
+  FIRST_AIDING: '#67E8F9',
+  HOSPITAL_EMERGENCY: '#FDBA74',
+  CRITICAL_CONDITIONS: '#FCA5A5',
+  UNDER_MEDICAL_CARE: '#7DD3FC',
+  DEAD_BODY: '#FDA4AF',
+  ON_SAFE_HEALING: '#6EE7B7',
+  STRUCTURAL_FIRE: '#FDBA74',
+  NON_INCIDENT: '#CBD5E1'
+};
+
+// Resolves crisp vector icon, category-matched authentic color, and accessible aria-label aligned 1-to-1 with each category's PNG pin asset
 export const resolveIncidentBeaconVisual = (
   input: {
     category?: string;
+    detectedCategory?: string | null;
     pointerCategory?: string;
     type?: string;
     title?: string;
     description?: string;
     severity?: string;
     pointerIconType?: string | null;
+    aiVerificationStatus?: string | null;
   },
   meta: RadarPointerCategoryMeta,
   isResponded: boolean
 ): TacticalBeaconVisual => {
-  const iconHint = (input.pointerIconType || '').trim().toLowerCase();
-  const norm = `${input.category || ''} ${input.pointerCategory || ''} ${input.type || ''} ${
-    input.title || ''
-  } ${input.description || ''} ${meta.code || ''}`.toLowerCase();
-
-  const resolveCoreKind = (): {
-    bgColor: string;
-    ringColor: string;
-    svgMarkup: string;
-    ariaLabel: string;
-    kindLabel: string;
-  } => {
-    // Explicit pointerIconType alignment (car-crash | fire | medical | crime)
-    if (iconHint === 'fire') {
-      return {
-        bgColor: '#EA580C',
-        ringColor: '#FDBA74',
-        svgMarkup: SVG_BURNING_HOUSE,
-        ariaLabel: 'Structure Fire Beacon',
-        kindLabel: 'Structural Fire'
-      };
-    }
-    if (iconHint === 'crime') {
-      return {
-        bgColor: '#991B1B',
-        ringColor: '#FCA5A5',
-        svgMarkup: SVG_WEAPON_DANGER,
-        ariaLabel: 'Crime or Security Incident Beacon',
-        kindLabel: 'Crime / Security'
-      };
-    }
-    if (iconHint === 'car-crash') {
-      const isCritical =
-        (input.severity || '').toLowerCase() === 'critical' || /\bmulti\b/.test(norm);
-      return {
-        bgColor: isCritical ? '#DC2626' : '#D97706',
-        ringColor: isCritical ? '#FCA5A5' : '#FCD34D',
-        svgMarkup: SVG_CAR_CRASH,
-        ariaLabel: 'Vehicular Accident Beacon',
-        kindLabel: 'Vehicular Accident'
-      };
-    }
-    if (iconHint === 'medical') {
-      return {
-        bgColor: meta.isMedicAllowed ? meta.color || '#DC2626' : '#DC2626',
-        ringColor: '#FCA5A5',
-        svgMarkup: meta.isMedicAllowed ? meta.svgPathMarkup || SVG_MEDICAL_TRAUMA : SVG_MEDICAL_TRAUMA,
-        ariaLabel: `Medical Emergency Beacon: ${meta.label}`,
-        kindLabel: meta.shortLabel || 'Medical Emergency'
-      };
+  const resolveEffectiveMeta = (): RadarPointerCategoryMeta => {
+    if (isNonIncidentInput(input) || meta.code === 'NON_INCIDENT') {
+      return NON_INCIDENT_POINTER_META;
     }
 
-    // 1. Structural Fire (skip if road rage altercation)
-    if (!hasRoadRageKeyword(norm) && (hasFireKeyword(norm) || /\bbfp\b/.test(norm))) {
-      return {
-        bgColor: '#EA580C',
-        ringColor: '#FDBA74',
-        svgMarkup: SVG_BURNING_HOUSE,
-        ariaLabel: 'Structure Fire Beacon',
-        kindLabel: 'Structural Fire'
-      };
+    const hasInputSignal = Boolean(
+      input.category ||
+        input.detectedCategory ||
+        input.pointerCategory ||
+        input.type ||
+        input.title ||
+        input.description ||
+        input.pointerIconType ||
+        input.aiVerificationStatus
+    );
+    if (!hasInputSignal) {
+      return meta;
     }
 
-    // 2. Crime / Security / Armed Threat (includes Road Rage)
-    if (hasCrimeKeyword(norm)) {
-      return {
-        bgColor: '#991B1B',
-        ringColor: '#FCA5A5',
-        svgMarkup: SVG_WEAPON_DANGER,
-        ariaLabel: 'Crime or Security Incident Beacon',
-        kindLabel: 'Crime / Security'
-      };
-    }
-
-    // 3. Vehicular / Car Crash (word-boundary safe: 'cardiac' and 'under_medical_care' do not match)
-    if (hasVehicularKeyword(norm)) {
-      const isCritical =
-        (input.severity || '').toLowerCase() === 'critical' || /\bmulti\b/.test(norm);
-      return {
-        bgColor: isCritical ? '#DC2626' : '#D97706',
-        ringColor: isCritical ? '#FCA5A5' : '#FCD34D',
-        svgMarkup: SVG_CAR_CRASH,
-        ariaLabel: 'Vehicular Accident Beacon',
-        kindLabel: 'Vehicular Accident'
-      };
-    }
-
-    // 4. Medical / Trauma (default tactical medical silhouette, honoring medic sub-icons)
-    return {
-      bgColor: meta.isMedicAllowed ? meta.color || '#DC2626' : '#DC2626',
-      ringColor: '#FCA5A5',
-      svgMarkup: meta.isMedicAllowed ? meta.svgPathMarkup || SVG_MEDICAL_TRAUMA : SVG_MEDICAL_TRAUMA,
-      ariaLabel: `Medical Emergency Beacon: ${meta.label}`,
-      kindLabel: meta.shortLabel || 'Medical Emergency'
-    };
+    const resolved = resolvePointerCategory(input);
+    return resolved.code === 'NON_INCIDENT' ? meta : resolved;
   };
 
-  const resolved = resolveCoreKind();
+  const effectiveMeta = resolveEffectiveMeta();
+  const isNonIncident = effectiveMeta.code === 'NON_INCIDENT';
+  const bgColor = isNonIncident ? '#64748B' : effectiveMeta.color || '#DC2626';
+  const ringColor = isNonIncident
+    ? '#CBD5E1'
+    : RING_COLOR_BY_CATEGORY_CODE[effectiveMeta.code] || '#FCA5A5';
+  const svgMarkup = isNonIncident
+    ? SVG_NON_INCIDENT
+    : effectiveMeta.svgPathMarkup || SVG_MEDICAL_TRAUMA;
+  const ariaLabel = isNonIncident
+    ? 'Non-Incident Scene Beacon'
+    : effectiveMeta.isMedicAllowed
+    ? `Medical Emergency Beacon: ${effectiveMeta.label}`
+    : effectiveMeta.code === 'STRUCTURAL_FIRE'
+    ? 'Structure Fire Beacon'
+    : `${effectiveMeta.label} Beacon`;
+  const kindLabel = isNonIncident ? 'Non-Incident' : effectiveMeta.shortLabel || effectiveMeta.label;
+  const iconImageUrl = isNonIncident ? undefined : effectiveMeta.iconImageUrl;
+
   if (isResponded) {
     return {
       bgColor: RESPONDED_GREEN_COLOR,
       ringColor: '#34D399',
-      svgMarkup: resolved.svgMarkup,
-      ariaLabel: `Done incident: ${meta.label}`,
+      svgMarkup,
+      ariaLabel: `Done incident: ${effectiveMeta.label}`,
       kindLabel: 'Mark as Done',
-      iconImageUrl: meta.iconImageUrl
+      iconImageUrl
     };
   }
 
   return {
-    ...resolved,
-    iconImageUrl: meta.iconImageUrl
+    bgColor,
+    ringColor,
+    svgMarkup,
+    ariaLabel,
+    kindLabel,
+    iconImageUrl
   };
+};
+
+const CANONICAL_AGENCY_ORDER: readonly ResponderAgencyToken[] = ['RHU', 'FIRE', 'PNP'];
+
+const normalizeAgencyToken = (raw?: string | null): ResponderAgencyToken | null => {
+  const upper = (raw || '').trim().toUpperCase();
+  if (!upper) return null;
+  if (upper === 'RHU' || upper === 'MEDIC' || upper === 'MEDICAL' || upper === 'EMS') return 'RHU';
+  if (upper === 'FIRE' || upper === 'BFP') return 'FIRE';
+  if (upper === 'PNP' || upper === 'POLICE' || upper === 'SECURITY') return 'PNP';
+  return null;
+};
+
+const sortAgencyTokens = (tokens: ReadonlySet<ResponderAgencyToken>): ResponderAgencyToken[] =>
+  CANONICAL_AGENCY_ORDER.filter((token) => tokens.has(token));
+
+const addAgencyTokensFromText = (
+  rawText: string,
+  target: Set<ResponderAgencyToken>,
+  includeCategoryCues: boolean
+): void => {
+  const text = rawText.trim();
+  if (!text) return;
+  const lower = text.toLowerCase();
+
+  if (/\brhu\b|\bmedic(?:s|al)?\b|\bambulance\b|\bparamedic\b|\bems\b/i.test(text)) {
+    target.add('RHU');
+  }
+  if (
+    !/\bnon[-\s]?fire\b/i.test(text) &&
+    !/\bno\s+fire\b/i.test(text) &&
+    (/\bfire\b|\bbfp\b/i.test(text) || (includeCategoryCues && hasFireKeyword(lower)))
+  ) {
+    target.add('FIRE');
+  }
+  if (/\bpnp\b|\bpolice\b|\bpatrol\b|\bhpg\b|\bsoco\b/i.test(text)) {
+    target.add('PNP');
+  }
+
+  if (includeCategoryCues) {
+    if (
+      /\binjur(?:y|ies|ed)\b|\bfirst\s*aid\b|\bhospital\b|\bcardiac\b|\btrauma\b|\btriage\b/i.test(
+        text
+      )
+    ) {
+      target.add('RHU');
+    }
+    if (hasRoadRageKeyword(lower) || hasCrimeKeyword(lower)) {
+      target.add('PNP');
+    }
+  }
+};
+
+export const resolveIncidentInvolvedAgencies = (input: {
+  visibilityScope?: string | null;
+  involvedAgencies?: readonly string[] | null;
+  recommendedAgency?: string | null;
+  recommendedAgencyUnit?: string | null;
+  category?: string | null;
+  title?: string | null;
+  description?: string | null;
+  severity?: string | null;
+  allocatedUnitCode?: string | null;
+}): ResponderAgencyToken[] => {
+  const scopeCompact = (input.visibilityScope || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (scopeCompact === 'unassignedoradminonly') return [];
+  if (scopeCompact === 'mediconly') return ['RHU'];
+  if (scopeCompact === 'fireonly') return ['FIRE'];
+  if (scopeCompact === 'fireandmedic') return ['RHU', 'FIRE'];
+  if (scopeCompact === 'pnponly') return ['PNP'];
+  if (scopeCompact === 'pnpandmedic') return ['RHU', 'PNP'];
+  if (scopeCompact === 'fireandpnp') return ['FIRE', 'PNP'];
+  if (scopeCompact === 'allresponders') return ['RHU', 'FIRE', 'PNP'];
+
+  if (input.involvedAgencies && input.involvedAgencies.length > 0) {
+    const explicitSet = new Set<ResponderAgencyToken>();
+    input.involvedAgencies.forEach((raw) => {
+      const normalized = normalizeAgencyToken(raw);
+      if (normalized) explicitSet.add(normalized);
+    });
+    if (explicitSet.size > 0) {
+      return sortAgencyTokens(explicitSet);
+    }
+  }
+
+  const tokens = new Set<ResponderAgencyToken>();
+  const agencyHint = input.recommendedAgency || input.recommendedAgencyUnit || '';
+  addAgencyTokensFromText(agencyHint, tokens, false);
+  addAgencyTokensFromText(input.allocatedUnitCode || '', tokens, false);
+
+  if (!isNonIncidentInput({ category: input.category, title: input.title, description: input.description })) {
+    addAgencyTokensFromText(
+      `${input.title || ''} ${input.description || ''} ${input.category || ''}`,
+      tokens,
+      true
+    );
+  }
+
+  if (tokens.size === 0) {
+    const meta = resolvePointerCategory({
+      category: input.category || undefined,
+      title: input.title || undefined,
+      description: input.description || undefined,
+      severity: input.severity || undefined
+    });
+    if (meta.code !== 'NON_INCIDENT') {
+      addAgencyTokensFromText(meta.agency, tokens, false);
+    }
+  }
+
+  return sortAgencyTokens(tokens);
+};
+
+export const isIncidentVisibleToViewer = (
+  incident: {
+    id?: string;
+    visibilityScope?: string | null;
+    involvedAgencies?: readonly string[] | null;
+    recommendedAgency?: string | null;
+    recommendedAgencyUnit?: string | null;
+    category?: string | null;
+    title?: string | null;
+    description?: string | null;
+    severity?: string | null;
+    allocatedUnitCode?: string | null;
+    isOwnReport?: boolean;
+    isFixture?: boolean;
+  },
+  roleFilter?: string | null
+): boolean => {
+  if (incident.isFixture) {
+    return true;
+  }
+
+  const normalizedRole = (roleFilter || '').trim().toUpperCase();
+  if (!normalizedRole || normalizedRole.includes('LDRRMO') || normalizedRole.includes('ADMIN')) {
+    return true;
+  }
+
+  const agencies = resolveIncidentInvolvedAgencies(incident);
+
+  if (normalizedRole.includes('CIVILIAN')) {
+    return (
+      Boolean(incident.isOwnReport) ||
+      Boolean(incident.id && incident.id.startsWith('my-report-')) ||
+      agencies.length === 3
+    );
+  }
+
+  let viewerToken: ResponderAgencyToken | null = null;
+  if (normalizedRole.includes('RHU') || normalizedRole.includes('MEDIC')) {
+    viewerToken = 'RHU';
+  } else if (normalizedRole.includes('FIRE') || normalizedRole.includes('BFP')) {
+    viewerToken = 'FIRE';
+  } else if (normalizedRole.includes('PNP') || normalizedRole.includes('SECURITY')) {
+    viewerToken = 'PNP';
+  }
+
+  if (!viewerToken) {
+    return false;
+  }
+
+  return agencies.includes(viewerToken);
 };
 
 // Resolves agency vehicle badge for responder units (FIRE, RHU, PNP, LDRRMO)
@@ -935,7 +1332,7 @@ export const resolveResponderBadgeVisual = (
 
   if (norm.includes('fire') || norm.includes('bfp')) {
     return {
-      bgColor: '#EA580C',
+      bgColor: AGENCY_BRAND_COLORS.FIRE,
       accentColor: '#FED7AA',
       svgMarkup: SVG_FIRETRUCK,
       ariaLabel: `Fire Rescue Unit ${name || ''}`.trim(),
@@ -946,7 +1343,7 @@ export const resolveResponderBadgeVisual = (
 
   if (norm.includes('pnp') || norm.includes('police') || norm.includes('patrol')) {
     return {
-      bgColor: '#1D4ED8',
+      bgColor: AGENCY_BRAND_COLORS.PNP,
       accentColor: '#BFDBFE',
       svgMarkup: SVG_POLICE_CRUISER,
       ariaLabel: `Police Cruiser Unit ${name || ''}`.trim(),
@@ -957,7 +1354,7 @@ export const resolveResponderBadgeVisual = (
 
   if (norm.includes('ldrrmo') || norm.includes('command') || norm.includes('c2')) {
     return {
-      bgColor: '#670626',
+      bgColor: AGENCY_BRAND_COLORS.LDRRMO,
       accentColor: '#F7F1EA',
       svgMarkup: SVG_COMMAND_UNIT,
       ariaLabel: `LDRRMO Command Unit ${name || ''}`.trim(),
@@ -967,7 +1364,7 @@ export const resolveResponderBadgeVisual = (
   }
 
   return {
-    bgColor: '#0284C7',
+    bgColor: AGENCY_BRAND_COLORS.RHU,
     accentColor: '#BAE6FD',
     svgMarkup: SVG_AMBULANCE,
     ariaLabel: `RHU Medical Unit ${name || ''}`.trim(),
@@ -977,7 +1374,7 @@ export const resolveResponderBadgeVisual = (
 };
 
 export const isMedicAllowedCategory = (
-  input?:
+  categoryOrInput?:
     | {
         category?: string;
         pointerCategory?: string;
@@ -990,7 +1387,7 @@ export const isMedicAllowedCategory = (
       }
     | string
     | null
-): boolean => resolvePointerCategory(input).isMedicAllowed;
+): boolean => resolvePointerCategory(categoryOrInput).isMedicAllowed;
 
 export const getMedicPointerSettings = (): MedicPointerSettings => {
   const fallback: MedicPointerSettings = {

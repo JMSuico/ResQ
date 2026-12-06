@@ -6,6 +6,7 @@ using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
+using Backend.Features.Repositories.Implementations;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 using ResQTrack.Backend.Features.Services.Standby;
@@ -147,6 +148,9 @@ public class TriageService(
         if (unit.Status == DutyStatus.OffDuty) throw new InvalidOperationException($"Duty unit {unit.UnitCode} is currently OffDuty.");
 
         Guid? previousUnitId = report.AllocatedUnitId;
+        ResponderVisibilityScope effectiveCurrent = ReportRepository.ResolveEffectiveVisibilityScope(report);
+        int agencyMask = (int)ReportRepository.MapUnitTypeToMask(unit.Agency);
+        report.VisibilityScope = (ResponderVisibilityScope)((int)effectiveCurrent | agencyMask);
         report.AllocatedUnitId = unit.Id;
         report.AllocatedUnitCode = unit.UnitCode;
         report.Status = ReportStatus.Allocated;

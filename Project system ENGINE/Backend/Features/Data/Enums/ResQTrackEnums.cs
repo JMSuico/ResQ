@@ -73,3 +73,25 @@ public enum CaptureKind
     Report = 3,
     IdBack = 4
 }
+
+[Flags]
+public enum ResponderAgencyMask
+{
+    None = 0,
+    Medic = 1,
+    Fire = 2,
+    Pnp = 4,
+    All = Medic | Fire | Pnp
+}
+
+public enum ResponderVisibilityScope
+{
+    UnassignedOrAdminOnly = 0,
+    MedicOnly = 1,
+    FireOnly = 2,
+    FireAndMedic = 3,
+    PnpOnly = 4,
+    PnpAndMedic = 5,
+    FireAndPnp = 6,
+    AllResponders = 7
+}

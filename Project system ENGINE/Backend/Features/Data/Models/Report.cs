@@ -4,6 +4,8 @@
 
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Backend.Features.Data.Enums;
 
 namespace Backend.Features.Data.Models;
@@ -131,4 +133,6 @@ public class Report
     public string? CaptureSource { get; set; }
 
     public string? AiAnalysisJson { get; set; }
+
+    public ResponderVisibilityScope VisibilityScope { get; set; } = ResponderVisibilityScope.UnassignedOrAdminOnly;
 }

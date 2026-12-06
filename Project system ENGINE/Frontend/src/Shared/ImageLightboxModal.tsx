@@ -57,7 +57,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
   images,
   initialIndex = 0,
   timestamp,
-  title = 'Evidence Inspection (Up to 40 Captures)'
+  title = 'Evidence Inspection'
 }) => {
   const [zoomLevel, setZoomLevel] = useState<number>(DEFAULT_ZOOM);
   const [activeIndex, setActiveIndex] = useState<number>(initialIndex);
@@ -75,7 +75,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
             timestamp: formatDateTimeWithSecondsAmPm(
               timestamp || new Date(Date.now() - idx * 14000)
             ),
-            caption: `Evidence Capture #${idx + 1}`,
+            caption: `Capture #${idx + 1}`,
             type: isVideo ? 'video' : 'image'
           });
         } else if (item && item.url) {
@@ -85,7 +85,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
             timestamp: formatDateTimeWithSecondsAmPm(
               item.timestamp || timestamp || new Date(Date.now() - idx * 14000)
             ),
-            caption: item.caption || `Evidence Capture #${idx + 1}`,
+            caption: item.caption || `Capture #${idx + 1}`,
             type: isVideo ? 'video' : 'image'
           });
         }
@@ -95,7 +95,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
       list.push({
         url: imageUrl,
         timestamp: formatDateTimeWithSecondsAmPm(timestamp || new Date()),
-        caption: title || 'Primary Incident Evidence Capture',
+        caption: title || 'Incident Evidence',
         type: isVideo ? 'video' : 'image'
       });
     }
@@ -192,8 +192,8 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
       title={title}
       subtitle={
         activeItem
-          ? `Capture ${activeIndex + 1} of ${normalizedMedia.length} (Max ${MAX_EVIDENCE_MEDIA_SLOTS} Pictures/Videos Supported) • Timestamp: ${activeItem.timestamp}`
-          : 'Forensic Evidence Gallery'
+          ? `${activeIndex + 1}/${normalizedMedia.length} · ${activeItem.timestamp}`
+          : 'Evidence Gallery'
       }
       maxWidth="4xl"
       footer={
@@ -213,7 +213,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
               <div className="flex items-center gap-1 text-[#A83B4D] font-bold">
                 <Layers className="w-3.5 h-3.5" />
                 <span>
-                  {activeIndex + 1} / {normalizedMedia.length} (CAP: {MAX_EVIDENCE_MEDIA_SLOTS})
+                  {activeIndex + 1} / {normalizedMedia.length}
                 </span>
               </div>
             </div>
@@ -285,7 +285,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
               </div>
               <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold">
                 <Clock className="w-3.5 h-3.5 text-emerald-700" />
-                <span>CAPTURED: {activeItem.timestamp}</span>
+                <span>{activeItem.timestamp}</span>
               </div>
             </div>
 
@@ -352,7 +352,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
 
                 {/* Embedded Forensic Timestamp Overlay on Image */}
                 <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-lg bg-[#F7F1EA]/95 border border-[#E9D9D0] text-xs font-mono font-bold text-[#670626] shadow-lg pointer-events-none">
-                  {activeItem.timestamp} • SLOT {activeIndex + 1}/{MAX_EVIDENCE_MEDIA_SLOTS}
+                  {activeItem.timestamp} · {activeIndex + 1}/{normalizedMedia.length}
                 </div>
 
                 {normalizedMedia.length > 1 && (
@@ -401,7 +401,7 @@ export const ImageLightboxModal: FC<ImageLightboxModalProps> = ({
         ) : (
           <div className="w-full h-64 flex flex-col items-center justify-center text-[#7A4E59] bg-[#E9D9D0]/55 rounded-xl border border-[#D8C1B5]">
             <ImageOff className="w-12 h-12 mb-2 text-[#A83B4D]/60" />
-            <p className="text-sm font-mono">No image capture available for this record.</p>
+            <p className="text-sm font-mono">No media available.</p>
           </div>
         )}
       </div>

@@ -3,6 +3,7 @@
 // Invariant: C# .NET 10, xUnit 2.9.3, universal lambda expressions (=>), zero hardcoded real API keys, zero emojis.
 
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Backend.Features.Api.DTOs;
@@ -718,6 +719,169 @@ public class AiPipelineStabilityAndAutoDispatchTests
             Assert.Equal(DutyStatus.Dispatched, persistedUnit.Status);
             Assert.Contains(db.AuditLogs, a => a.Action == "REPORT_AI_AUTO_APPROVED");
             Assert.Contains(db.AuditLogs, a => a.Action == "UNIT_ALLOCATED_AUTO_DISPATCH");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void PointerIcon_MapsAll17RadarCodesAndPreservesVehicularOnMinorInjury()
+    {
+        MethodInfo? normalizeMethod = typeof(ClaudeHaikuIncidentVisionStrategy)
+            .GetMethod("NormalizeCategoryName", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(normalizeMethod);
+
+        (string Code, string ExpectedPointerIcon, string ExpectedCategory)[] radarCases =
+        [
+            ("ROAD_RAGE", "crime", nameof(IncidentCategory.CrimeOrSecurity)),
+            ("CARNAPPING_MOTORNAPPING", "crime", nameof(IncidentCategory.CrimeOrSecurity)),
+            ("ROAD_CHECKPOINTS", "crime", nameof(IncidentCategory.CrimeOrSecurity)),
+            ("SUICIDE", "crime", nameof(IncidentCategory.CrimeOrSecurity)),
+            ("HOMICIDE", "crime", nameof(IncidentCategory.CrimeOrSecurity)),
+            ("GENOCIDE", "crime", nameof(IncidentCategory.CrimeOrSecurity)),
+            ("MINOR_INJURIES", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("FIRST_AIDING", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("HOSPITAL_EMERGENCY", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("CRITICAL_CONDITIONS", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("UNDER_MEDICAL_CARE", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("DEAD_BODY", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("ON_SAFE_HEALING", "medical", nameof(IncidentCategory.MedicalEmergency)),
+            ("VEHICLE_4W_PLUS", "car-crash", nameof(IncidentCategory.VehicularAccident)),
+            ("MOTOR_ACCIDENT", "car-crash", nameof(IncidentCategory.VehicularAccident)),
+            ("MULTI_VEHICLE_ACCIDENT", "car-crash", nameof(IncidentCategory.VehicularAccident)),
+            ("STRUCTURAL_FIRE", "fire", nameof(IncidentCategory.StructuralFire))
+        ];
+
+        Assert.Equal(17, radarCases.Length);
+
+        foreach (var (code, expectedPointerIcon, expectedCategory) in radarCases)
+        {
+            string actualIcon = ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon(code);
+            string? actualNormalizedCategory = normalizeMethod.Invoke(null, [code]) as string;
+
+            Assert.Equal(expectedPointerIcon, actualIcon);
+            Assert.Equal(expectedCategory, actualNormalizedCategory);
+        }
+
+        string vehicularMinorInjuryIcon = ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+            "VehicularAccident",
+            "Two-Motorcycle Collision with Minor Injury",
+            "Minor abrasions");
+
+        Assert.Equal("car-crash", vehicularMinorInjuryIcon);
+    }
+
+    [Fact]
+    public async Task CreateReportAsync_LiveCamera_SyncsAiCategorySeverityAndMultiAgencyAutoDispatch()
+    {
+        using var db = CreateInMemoryDbContext();
+        User reporter = await SeedUserAsync(
+            db,
+            UserRole.Civilian,
+            ResponderUnitType.None,
+            AccountStatus.Verified,
+            "Live Camera Reporter",
+            "livecam_joint@resqtrack.gov.ph");
+        DutyUnit rhuUnit = await SeedDutyUnitAsync(db, "RHU-JOINT-01", ResponderUnitType.RHU, DutyStatus.OnDuty, 8.5142, 123.2862);
+        DutyUnit fireUnit = await SeedDutyUnitAsync(db, "FIRE-JOINT-01", ResponderUnitType.FIRE, DutyStatus.OnDuty, 8.5150, 123.2870);
+
+        db.Settings.Add(new Settings
+        {
+            Key = "autoDispatchMode",
+            Value = "true",
+            Category = "Dispatch",
+            Description = "Enable standby auto-dispatch upon AI report approval."
+        });
+        await db.SaveChangesAsync();
+
+        var claudeStub = new StubClaudeClient(_ =>
+            new ClaudeMessageAttemptResult(
+                Success: true,
+                RawText: """
+                    {
+                      "isGenuineIncident": true,
+                      "detectedCategory": "STRUCTURAL_FIRE",
+                      "recommendedSeverity": "Critical",
+                      "pointerIconType": "fire",
+                      "situationDescription": "Active residential blaze with heavy smoke plume captured on live camera.",
+                      "visibleHazards": "Open flames and dense smoke near adjacent structures.",
+                      "uncertaintyNotes": "Interior occupancy not visible from street angle.",
+                      "recommendedAgencyUnit": "FIRE (BFP)"
+                    }
+                    """,
+                ModelUsed: "claude-haiku-4-5-20251001",
+                ErrorCode: null,
+                ErrorMessage: null,
+                HttpStatusCode: 200,
+                UsedFallbackModel: false));
+
+        var dualStrategy = new DualStageIncidentSceneAiStrategy(
+            new StubAccidentDetectionStrategy(),
+            new ClaudeHaikuIncidentVisionStrategy(claudeStub, BuildClaudeOnlyConfig()),
+            new ClaudeIncidentAutoApprovalStrategy());
+
+        var reportService = new ReportService(
+            new ReportRepository(db),
+            new UserRepository(db),
+            new AuditLogRepository(db),
+            incidentVisionStrategy: dualStrategy,
+            incidentAutoApprovalStrategy: new ClaudeIncidentAutoApprovalStrategy(),
+            db: db,
+            closureAiStrategy: null,
+            alertRepo: null,
+            standbyDispatchStrategy: new ClaudeAutoDispatchResponderStrategy(db),
+            settingsRepo: new SettingsRepository(db),
+            configuration: BuildClaudeOnlyConfig());
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "resq_wave3_livecam_joint_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ReportResponse response = await reportService.CreateReportAsync(
+                reporter.Id,
+                new CreateReportRequest(
+                    Title: "Live Camera Fire Scene",
+                    Note: "Smoke and flames reported by bystander",
+                    Category: IncidentCategory.VehicularAccident,
+                    Severity: IncidentSeverity.Low,
+                    Latitude: 8.5142,
+                    Longitude: 123.2862,
+                    GpsAccuracyMeters: 8.5,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: true,
+                    LocationLabel: "Katipunan Poblacion",
+                    ImageDataUrl: TinyPngDataUrl,
+                    CaptureSource: "LIVE_CAMERA",
+                    RequestedResponderAgencies: ["RHU", "FIRE"],
+                    AutoSelectRespondersWithAi: true),
+                tempDir);
+
+            Report persistedReport = await db.Reports.FirstAsync(r => r.Id == response.Id);
+            DutyUnit persistedRhu = await db.DutyUnits.FirstAsync(u => u.Id == rhuUnit.Id);
+            DutyUnit persistedFire = await db.DutyUnits.FirstAsync(u => u.Id == fireUnit.Id);
+            List<DispatchRequestRecord> dispatchRequests = await db.DispatchRequests
+                .Where(d => d.IncidentId == response.Id)
+                .ToListAsync();
+
+            Assert.Equal(IncidentCategory.StructuralFire, response.Category);
+            Assert.Equal(IncidentSeverity.Critical, response.Severity);
+            Assert.Equal(IncidentCategory.StructuralFire, persistedReport.Category);
+            Assert.Equal(IncidentSeverity.Critical, persistedReport.Severity);
+            Assert.Equal("LIVE_CAMERA", persistedReport.CaptureSource);
+            Assert.Equal("Joint Dispatch: RHU + FIRE", persistedReport.RecommendedAgencyUnit);
+            Assert.Equal(ReportStatus.Allocated, persistedReport.Status);
+            Assert.NotNull(persistedReport.AllocatedUnitId);
+            Assert.Contains(persistedReport.AllocatedUnitId.Value, new[] { rhuUnit.Id, fireUnit.Id });
+            Assert.Equal(DutyStatus.Dispatched, persistedRhu.Status);
+            Assert.Equal(DutyStatus.Dispatched, persistedFire.Status);
+            Assert.Equal(2, dispatchRequests.Count);
+            Assert.Equal(1, dispatchRequests.Count(d => d.TargetUnit == "RHU"));
+            Assert.Equal(1, dispatchRequests.Count(d => d.TargetUnit == "FIRE"));
         }
         finally
         {

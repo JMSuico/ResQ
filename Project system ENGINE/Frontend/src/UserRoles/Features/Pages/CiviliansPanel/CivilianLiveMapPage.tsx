@@ -16,7 +16,7 @@ import {
   Clock
 } from 'lucide-react';
 import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
-import { getAllReports, getMyReports, ReportItem } from '@/Endpoints/reportsApi';
+import { getAllReports, getMyReports, ReportItem, ResponderVisibilityScope } from '@/Endpoints/reportsApi';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useSession } from '@/Hooks/useSession';
@@ -35,6 +35,12 @@ type MapLayerFilter = 'ALL' | 'MY_REPORTS' | 'SHELTERS';
 
 type ExtendedReportItem = ReportItem & {
   aiAutoApproved?: boolean;
+};
+
+type CivilianMapMarker = MapMarker & {
+  visibilityScope?: ResponderVisibilityScope;
+  involvedAgencies?: string[];
+  isOwnReport?: boolean;
 };
 
 export const CivilianLiveMapPage: React.FC = () => {
@@ -124,8 +130,8 @@ export const CivilianLiveMapPage: React.FC = () => {
   });
 
   // Build map markers based on active layer filter
-  const markers: MapMarker[] = useMemo(() => {
-    const list: MapMarker[] = [];
+  const markers: CivilianMapMarker[] = useMemo(() => {
+    const list: CivilianMapMarker[] = [];
     if (isHardwareGeolocated && coords.latitude && coords.longitude) {
       list.push({
         id: 'citizen-gps',
@@ -168,6 +174,9 @@ export const CivilianLiveMapPage: React.FC = () => {
           pointerIconType: r.pointerIconType ?? undefined,
           severity: r.severity,
           agency: r.recommendedAgencyUnit || undefined,
+          visibilityScope: r.visibilityScope,
+          involvedAgencies: r.involvedAgencies,
+          isOwnReport: true,
           locationLabel: resolvedStreet,
           evidenceUrl: r.hasImage ? (r.imageUrl || `/api/reports/${r.id}/image`) : undefined,
           reportedAt: r.createdAt || r.submittedAt || undefined,
@@ -191,7 +200,8 @@ export const CivilianLiveMapPage: React.FC = () => {
       allReports
         .filter((r) => {
           if (myReports.some((m) => m.id === r.id)) return false;
-          return getReportStatusProgression(r).currentStage >= 1;
+          if (getReportStatusProgression(r).currentStage < 1) return false;
+          return r.visibilityScope === 'AllResponders';
         })
         .forEach((r) => {
           const lat = Number(r.currentLatitude ?? r.latitude);
@@ -208,6 +218,9 @@ export const CivilianLiveMapPage: React.FC = () => {
             pointerIconType: r.pointerIconType ?? undefined,
             severity: r.severity,
             agency: r.recommendedAgencyUnit || undefined,
+            visibilityScope: r.visibilityScope,
+            involvedAgencies: r.involvedAgencies,
+            isOwnReport: false,
             locationLabel: resolvedStreet,
             evidenceUrl: r.hasImage ? (r.imageUrl || `/api/reports/${r.id}/image`) : undefined,
             reportedAt: r.createdAt || r.submittedAt || undefined,

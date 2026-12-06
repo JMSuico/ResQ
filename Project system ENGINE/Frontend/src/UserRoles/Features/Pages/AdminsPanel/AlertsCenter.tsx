@@ -34,6 +34,10 @@ import {
   AuthenticatedImage
 } from '@/Shared';
 import { usePagination, useTableDraggable, useDebounce, useValueRefreshAuto } from '@/Hooks';
+import {
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses
+} from '@/Shared/radarPointerCategories';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
 import { CLAY_SURFACE, CLAY_WELL, CLAY_INPUT } from './Shared/adminCommandHelpers';
@@ -79,7 +83,7 @@ export const AlertsCenter: FC = () => {
 
   const [broadcastTitle, setBroadcastTitle] = useState<string>('');
   const [broadcastMessage, setBroadcastMessage] = useState<string>('');
-  const [broadcastSeverity, setBroadcastSeverity] = useState<string>('Severe');
+  const [broadcastSeverity, setBroadcastSeverity] = useState<string>('High');
   const [broadcastImage, setBroadcastImage] = useState<File | null>(null);
   const [broadcastVideo, setBroadcastVideo] = useState<File | null>(null);
   const [broadcastExternalLink, setBroadcastExternalLink] = useState<string>('');
@@ -119,7 +123,7 @@ export const AlertsCenter: FC = () => {
       setAlerts((prev) =>
         prev.map((a) => (a.reportId === reportId ? { ...a, isRead: true } : a))
       );
-      showToast('Emergency advisory acknowledged and synchronized across Notification Bell.');
+      showToast('Advisory acknowledged.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to acknowledge advisory.';
       showToast(msg);
@@ -168,7 +172,7 @@ export const AlertsCenter: FC = () => {
       };
       await sendEmergencyBroadcast(payload);
 
-      showToast(`Official Advisory "${broadcastTitle}" delivered via the system Notification Bell.`);
+      showToast(`Advisory "${broadcastTitle}" sent.`);
       setIsBroadcastModalOpen(false);
       setBroadcastTitle('');
       setBroadcastMessage('');
@@ -186,7 +190,7 @@ export const AlertsCenter: FC = () => {
   const filteredAlerts = useMemo(() => {
     return alerts
       .filter((a) => {
-        if (severityFilter !== 'ALL' && (a.severity || '').toLowerCase() !== severityFilter.toLowerCase()) {
+        if (severityFilter !== 'ALL' && normalizeIncidentSeverity(a.severity) !== severityFilter) {
           return false;
         }
         if (!debouncedSearch) return true;
@@ -227,7 +231,11 @@ export const AlertsCenter: FC = () => {
   );
 
   const severeCount = useMemo(
-    () => alerts.filter((a) => a.severity === 'Severe' || a.severity === 'Critical').length,
+    () =>
+      alerts.filter((a) => {
+        const sev = normalizeIncidentSeverity(a.severity);
+        return sev === 'High' || sev === 'Critical';
+      }).length,
     [alerts]
   );
 
@@ -286,9 +294,6 @@ export const AlertsCenter: FC = () => {
             <Bell className="w-6 h-6 text-[#A83B4D] animate-pulse" />
             Emergency Broadcasts
           </h1>
-          <p className="text-sm text-[#A83B4D] font-mono mt-0.5">
-            Official advisories via Notification Bell
-          </p>
         </div>
 
         <div className="flex items-center gap-3">
@@ -321,7 +326,7 @@ export const AlertsCenter: FC = () => {
 
         <div className={`tactical-card ${CLAY_SURFACE} p-4 border-l-4 border-l-amber-600 min-w-0 overflow-hidden`}>
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold truncate">Severe Warnings</p>
+            <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold truncate">High / Critical Warnings</p>
             <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0" />
           </div>
           <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5 truncate">{severeCount} Critical</h3>
@@ -366,7 +371,7 @@ export const AlertsCenter: FC = () => {
           <SearchBar
             value={searchRaw}
             onChange={setSearchRaw}
-            placeholder="Search advisories, reference code, broadcast title…"
+            placeholder="Search advisories…"
           />
         </div>
 
@@ -381,7 +386,7 @@ export const AlertsCenter: FC = () => {
             options={[
               { value: 'ALL', label: 'All Severities' },
               { value: 'Critical', label: 'Critical' },
-              { value: 'Severe', label: 'Severe' },
+              { value: 'High', label: 'High' },
               { value: 'Medium', label: 'Medium' },
               { value: 'Low', label: 'Low' }
             ]}
@@ -444,21 +449,17 @@ export const AlertsCenter: FC = () => {
                         {a.title || 'Emergency Advisory'}
                       </span>
                       <span className="text-xs text-[#670626]/80 truncate max-w-[260px] block mt-0.5">
-                        {a.message || 'Official LDRRMO safety notification issued.'}
+                        {a.message || 'Official advisory.'}
                       </span>
                     </td>
 
                     <td className="py-3.5 px-4">
                       <span
-                        className={`inline-block px-2.5 py-1 rounded-md font-mono text-xs font-bold uppercase ${
-                          a.severity === 'Critical' || a.severity === 'Severe'
-                            ? 'bg-[#670626] text-[#F7F1EA]'
-                            : a.severity === 'High'
-                            ? 'bg-[#A83B4D] text-[#F7F1EA]'
-                            : 'bg-[#F7F1EA] text-[#670626] border border-[#670626]/20'
-                        }`}
+                        className={`inline-block px-2.5 py-1 rounded-md font-mono text-xs font-bold uppercase ${resolveSeverityBadgeClasses(
+                          a.severity
+                        )}`}
                       >
-                        {a.severity || 'Severe'}
+                        {normalizeIncidentSeverity(a.severity)}
                       </span>
                     </td>
 
@@ -484,7 +485,7 @@ export const AlertsCenter: FC = () => {
 
                     <td className="py-3.5 px-4">
                       <span className="font-mono text-xs font-bold text-[#670626]">
-                        {a.isRead ? 'Acknowledged' : 'Active in Notification Bell'}
+                        {a.isRead ? 'Acknowledged' : 'Active'}
                       </span>
                     </td>
 
@@ -511,7 +512,7 @@ export const AlertsCenter: FC = () => {
                 {paginatedItems.length === EMPTY_COUNT && (
                   <tr>
                     <td colSpan={7} className="text-center py-8 text-sm text-[#A83B4D] font-mono">
-                      No matching advisories.
+                      No advisories.
                     </td>
                   </tr>
                 )}
@@ -535,13 +536,17 @@ export const AlertsCenter: FC = () => {
                   </span>
                   <h3 className="font-bold text-[#670626] text-base mt-0.5">{a.title || 'Advisory'}</h3>
                 </div>
-                <span className="px-2.5 py-0.5 rounded-md font-mono text-xs font-bold uppercase bg-[#670626] text-[#F7F1EA]">
-                  {a.severity || 'Severe'}
+                <span
+                  className={`px-2.5 py-0.5 rounded-md font-mono text-xs font-bold uppercase ${resolveSeverityBadgeClasses(
+                    a.severity
+                  )}`}
+                >
+                  {normalizeIncidentSeverity(a.severity)}
                 </span>
               </div>
 
               <p className="text-sm text-[#670626]/85 line-clamp-3 leading-relaxed">
-                {a.message || 'Official LDRRMO safety notification issued.'}
+                {a.message || 'Official advisory.'}
               </p>
 
               {a.imageUrl && (
@@ -579,7 +584,7 @@ export const AlertsCenter: FC = () => {
           ))}
           {paginatedItems.length === EMPTY_COUNT && (
             <div className={`col-span-full ${CLAY_SURFACE} p-8 text-center text-sm text-[#A83B4D] font-mono`}>
-              No matching advisories.
+              No advisories.
             </div>
           )}
         </div>
@@ -635,7 +640,6 @@ export const AlertsCenter: FC = () => {
           isOpen={isBroadcastModalOpen}
           onClose={() => setIsBroadcastModalOpen(false)}
           title="New Emergency Advisory"
-          subtitle="Sent via Notification Bell to all portals"
           className="max-w-2xl"
         >
           <form onSubmit={handleSendBroadcast} className="space-y-4">
@@ -654,7 +658,7 @@ export const AlertsCenter: FC = () => {
                 type="text"
                 value={broadcastTitle}
                 onChange={(e) => setBroadcastTitle(e.target.value)}
-                placeholder="e.g., Flash Flood Advisory: Katipunan River Basin & Coastal Barangays"
+                placeholder="Advisory headline…"
                 className={CLAY_INPUT}
               />
             </div>
@@ -667,7 +671,7 @@ export const AlertsCenter: FC = () => {
                 rows={3}
                 value={broadcastMessage}
                 onChange={(e) => setBroadcastMessage(e.target.value)}
-                placeholder="Specify protective action directives and designated Katipunan evacuation safe zones…"
+                placeholder="Advisory message…"
                 className={CLAY_INPUT}
               />
             </div>
@@ -677,7 +681,7 @@ export const AlertsCenter: FC = () => {
                 Alert Severity Status
               </label>
               <div className="grid grid-cols-4 gap-2">
-                {['Low', 'Medium', 'Severe', 'Critical'].map((sev) => (
+                {['Low', 'Medium', 'High', 'Critical'].map((sev) => (
                   <button
                     key={sev}
                     type="button"

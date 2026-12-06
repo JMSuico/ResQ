@@ -1,15 +1,21 @@
 // [Layer: Shared]
 // Responsibility: WebRTC live camera modal with anti-spoofing single-snap, zero-retake enforcement,
 // clean un-watermarked AI analysis frame capture, slim translucent telemetry badge, Laplacian clarity check,
-// and real-time Roboflow + Claude Haiku 4.5 incident pre-verification indicator.
+// and real-time Claude Haiku 4.5 incident pre-verification with responder dispatch selection.
 // Universal lambda expressions (=>). ZERO 'any', ZERO emojis.
 
 import React, { FC, useState, useRef, useEffect, useCallback } from 'react';
-import { Camera, AlertTriangle, CheckCircle2, Check, RefreshCw, Sparkles } from 'lucide-react';
+import { Camera, AlertTriangle, CheckCircle2, Check, RefreshCw, Sparkles, Users, Cpu, User } from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
 import { useGpsLocation } from '../Hooks/useGpsLocation';
 import { analyzeIncidentImage, IncidentImageAiAnalysisResponse } from '@/Endpoints/reportsApi';
+import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
+import {
+  AGENCY_BRAND_COLORS,
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses
+} from '@/Shared/radarPointerCategories';
 import {
   computeLaplacianVariance,
   calculateDynamicClarityThreshold,
@@ -17,6 +23,18 @@ import {
   CANVAS_WIDTH,
   CANVAS_HEIGHT
 } from '@/Libs/Vision/cameraClarityHelper';
+
+export type CanonicalResponderAgency = 'RHU' | 'FIRE' | 'PNP' | 'LDRRMO';
+
+const RESPONDER_AGENCY_OPTIONS: ReadonlyArray<{
+  code: CanonicalResponderAgency;
+  label: string;
+}> = [
+  { code: 'RHU', label: 'RHU Medic' },
+  { code: 'FIRE', label: 'BFP Fire' },
+  { code: 'PNP', label: 'PNP Police' },
+  { code: 'LDRRMO', label: 'LDRRMO Rescue' }
+];
 
 export type CameraCaptureAiPreview = IncidentImageAiAnalysisResponse & {
   autoApproveEligible?: boolean;
@@ -36,6 +54,9 @@ export interface CameraCaptureMetadata {
   captureSource?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD';
   analysisImageDataUrl?: string;
   aiPreview?: CameraCaptureAiPreview;
+  responderSelectionMode?: 'AI_AUTO' | 'MANUAL';
+  selectedResponderAgencies?: string[];
+  selectedResponderUnitIds?: string[];
 }
 
 export interface CameraCaptureModalProps {
@@ -54,7 +75,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   onClose,
   onCapture,
   title = 'Reports Incident Camera',
-  instructionText = 'Take a live photo of the incident scene for AI verification.',
+  instructionText = 'Take a live scene photo for AI verification.',
   categoryHint,
   titleHint,
   noteHint
@@ -63,6 +84,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
   const isMountedOpenRef = useRef<boolean>(false);
+  const hasAttemptedRosterRef = useRef<boolean>(false);
 
   const { coords, isHardwareGeolocated, signalQuality } = useGpsLocation();
 
@@ -77,6 +99,10 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   const [isBlurry, setIsBlurry] = useState<boolean>(false);
   const [isAnalyzingAi, setIsAnalyzingAi] = useState<boolean>(false);
   const [aiPreview, setAiPreview] = useState<CameraCaptureAiPreview | null>(null);
+  const [responderSelectionMode, setResponderSelectionMode] = useState<'AI_AUTO' | 'MANUAL'>('AI_AUTO');
+  const [selectedResponderAgencies, setSelectedResponderAgencies] = useState<string[]>([]);
+  const [selectedResponderUnitIds, setSelectedResponderUnitIds] = useState<string[]>([]);
+  const [availableDutyUnits, setAvailableDutyUnits] = useState<DutyUnit[]>([]);
 
   const stopActiveStream = useCallback((): void => {
     if (activeStreamRef.current) {
@@ -92,7 +118,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     setIsUsingFallback(false);
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Live camera unavailable on this browser. Close this modal and use Upload Incident Photo.');
+        throw new Error('Camera unavailable — use Upload Photo.');
       }
 
       const mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -124,7 +150,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       const msg =
         err instanceof Error
           ? err.message
-          : 'Live camera permission denied or unavailable. Close this modal and use Upload Incident Photo.';
+          : 'Camera unavailable — use Upload Photo.';
       setCameraError(msg);
       setIsUsingFallback(true);
       setStream(null);
@@ -144,6 +170,11 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       setIsAnalyzingAi(false);
       setAiPreview(null);
       setActiveThreshold(DEFAULT_CLARITY_THRESHOLD);
+      setResponderSelectionMode('AI_AUTO');
+      setSelectedResponderAgencies([]);
+      setSelectedResponderUnitIds([]);
+      setAvailableDutyUnits([]);
+      hasAttemptedRosterRef.current = false;
       return;
     }
 
@@ -154,6 +185,27 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       stopActiveStream();
     };
   }, [isOpen, startCamera, stopActiveStream]);
+
+  useEffect(() => {
+    if (!isOpen || !capturedUrl || isAnalyzingAi || hasAttemptedRosterRef.current) {
+      return;
+    }
+    hasAttemptedRosterRef.current = true;
+    const loadRosterSafely = async (): Promise<void> => {
+      try {
+        const units = await getDutyRoster();
+        if (isMountedOpenRef.current && Array.isArray(units)) {
+          setAvailableDutyUnits(units.filter((u) => u.status !== 'OffDuty'));
+        }
+      } catch {
+        // Civilians may receive 401/403 on roster endpoint; gracefully ignore
+        if (isMountedOpenRef.current) {
+          setAvailableDutyUnits([]);
+        }
+      }
+    };
+    void loadRosterSafely();
+  }, [isOpen, capturedUrl, isAnalyzingAi]);
 
   const runLiveAiPreCheck = useCallback(async (cleanDataUrl: string) => {
     setIsAnalyzingAi(true);
@@ -182,15 +234,13 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
 
   const handleCaptureFrame = useCallback(() => {
     if (isUsingFallback || !stream || !videoRef.current) {
-      setCameraError(
-        'Live camera stream is unavailable. Allow camera access and retry, or close this dialog to use Upload Incident Photo.'
-      );
+      setCameraError('Camera unavailable — use Upload Photo.');
       return;
     }
 
     const videoEl = videoRef.current;
     if (videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
-      setCameraError('Camera stream is warming up; try capturing again in a moment.');
+      setCameraError('Camera starting — try again.');
       return;
     }
 
@@ -267,15 +317,40 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     void runLiveAiPreCheck(cleanDataUrl);
   }, [coords, isHardwareGeolocated, signalQuality, isUsingFallback, stream, stopActiveStream, runLiveAiPreCheck]);
 
+  const isAiNonIncident = Boolean(
+    aiPreview &&
+      (aiPreview.isGenuineIncident === false ||
+        aiPreview.detectedCategory === 'NonIncident' ||
+        aiPreview.pointerIconType === 'non-incident')
+  );
+
+  const isAiFaceScene = Boolean(
+    isAiNonIncident &&
+      ['face', 'portrait', 'selfie'].some((kw) =>
+        (aiPreview?.situationDescription || '').toLowerCase().includes(kw)
+      )
+  );
+
   const isAiAutoApproveReady = Boolean(
     aiPreview &&
-      aiPreview.isGenuineIncident === true &&
+      !isAiNonIncident &&
       !isBlurry &&
-      aiPreview.detectedCategory !== 'NonIncident' &&
       (typeof aiPreview.autoApproveEligible === 'boolean'
         ? aiPreview.autoApproveEligible
         : !aiPreview.roboflowNeedsReview)
   );
+
+  const toggleResponderAgency = (agencyCode: string): void => {
+    setSelectedResponderAgencies((prev) =>
+      prev.includes(agencyCode) ? prev.filter((item) => item !== agencyCode) : [...prev, agencyCode]
+    );
+  };
+
+  const toggleResponderUnit = (unitId: string): void => {
+    setSelectedResponderUnitIds((prev) =>
+      prev.includes(unitId) ? prev.filter((item) => item !== unitId) : [...prev, unitId]
+    );
+  };
 
   const handleConfirmAndSend = () => {
     if (!capturedUrl || !cleanAnalysisUrl || isUsingFallback) return;
@@ -283,6 +358,10 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     const requiresManualVerification = aiPreview
       ? isBlurry || !isAiAutoApproveReady
       : isBlurry;
+
+    const hasManualSelections =
+      responderSelectionMode === 'MANUAL' &&
+      (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0);
 
     onCapture(capturedUrl, {
       isBlurry,
@@ -296,7 +375,12 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       isHardwareGeolocated,
       captureSource: 'LIVE_CAMERA',
       analysisImageDataUrl: cleanAnalysisUrl,
-      aiPreview: aiPreview ?? undefined
+      aiPreview: aiPreview ?? undefined,
+      responderSelectionMode: hasManualSelections ? 'MANUAL' : responderSelectionMode,
+      selectedResponderAgencies:
+        responderSelectionMode === 'MANUAL' ? selectedResponderAgencies : [],
+      selectedResponderUnitIds:
+        responderSelectionMode === 'MANUAL' ? selectedResponderUnitIds : []
     });
 
     onClose();
@@ -309,6 +393,9 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     setCleanAnalysisUrl(null);
     setAiPreview(null);
     setIsAnalyzingAi(false);
+    setResponderSelectionMode('AI_AUTO');
+    setSelectedResponderAgencies([]);
+    setSelectedResponderUnitIds([]);
     onClose();
   };
 
@@ -328,10 +415,9 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
               <div className="w-12 h-12 rounded-full bg-[#670626]/60 border border-[#A83B4D]/50 flex items-center justify-center text-[#F7F1EA]">
                 <Camera className="w-6 h-6" />
               </div>
-              <p className="text-sm font-semibold text-[#F7F1EA]">Live Camera Required</p>
+              <p className="text-sm font-semibold text-[#F7F1EA]">Camera Unavailable</p>
               <p className="text-xs text-[#E9D9D0]/85 max-w-sm">
-                {cameraError ||
-                  'Camera permission was denied or no live video device is available. Allow camera access and retry, or close this dialog and use Upload Incident Photo.'}
+                {cameraError || 'Camera unavailable — use Upload Photo.'}
               </p>
             </div>
           )}
@@ -351,9 +437,9 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
               <div className="px-4 py-2.5 rounded-xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/30 shadow-lg flex items-center gap-2.5">
                 <RefreshCw className="w-4 h-4 animate-spin text-[#670626] flex-shrink-0" />
                 <div className="text-left">
-                  <p className="text-xs font-mono font-black uppercase">AI Processing &amp; Verifying Incident...</p>
+                  <p className="text-xs font-mono font-black uppercase">AI Verifying Scene...</p>
                   <p className="text-[11px] font-mono text-[#A83B4D]">
-                    Checking Scene Clarity -&gt; Running Roboflow &amp; Claude Haiku 4.5 Verification...
+                    Clarity &amp; Scene Vision
                   </p>
                 </div>
               </div>
@@ -384,7 +470,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
                       : `Clear Photo (${blurrinessScore} / ${activeThreshold})`}
                   </p>
                   <p className="text-xs opacity-90">
-                    {isBlurry ? 'Low clarity — flagged for duty officer review.' : 'Scene clarity verified.'}
+                    {isBlurry ? 'Low clarity — Command Review.' : 'Clarity OK'}
                   </p>
                 </div>
               </div>
@@ -393,45 +479,180 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
                   isBlurry ? 'bg-amber-200/80 text-amber-950' : 'bg-emerald-200/80 text-emerald-950'
                 }`}
               >
-                {isBlurry ? 'Officer Review' : 'Clarity OK'}
+                {isBlurry ? 'Command Review' : 'Clarity OK'}
               </span>
             </div>
 
             {isAnalyzingAi && (
               <div className="p-3 rounded-xl bg-[#E9D9D0] border border-[#670626]/25 text-[#670626] text-xs font-mono font-bold flex items-center gap-2.5">
                 <RefreshCw className="w-4 h-4 animate-spin flex-shrink-0" />
-                <span>AI Analyzing... Roboflow &amp; Claude Haiku 4.5 scene verification in progress.</span>
+                <span>AI Verifying Scene...</span>
               </div>
             )}
 
             {!isAnalyzingAi && aiPreview && (
               <div
-                className={`p-3 rounded-xl border text-xs font-mono flex items-center justify-between gap-2 ${
-                  aiPreview.isGenuineIncident === true && aiPreview.detectedCategory !== 'NonIncident'
+                className={`p-3 rounded-xl border text-xs font-mono flex flex-col gap-1.5 ${
+                  !isAiNonIncident
                     ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
                     : 'bg-amber-50 border-amber-300 text-amber-950'
                 }`}
               >
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 flex-shrink-0" />
-                  <span className="font-bold">
-                    {aiPreview.isGenuineIncident === true && aiPreview.detectedCategory !== 'NonIncident'
-                      ? `AI Verified Incident (${aiPreview.detectedCategory} / ${aiPreview.recommendedSeverity})`
-                      : 'Non-incident or no emergency detected — flagged for duty officer triage'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 flex-shrink-0">
-                  {aiPreview.claudeRanOnline === false && (
-                    <span className="px-2 py-0.5 rounded bg-amber-200/80 text-amber-950 font-bold uppercase">
-                      Claude Haiku 4.5: Fallback
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isAiNonIncident ? (
+                      <User className="w-4 h-4 flex-shrink-0" />
+                    ) : (
+                      <Sparkles className="w-4 h-4 flex-shrink-0" />
+                    )}
+                    <span className="font-bold truncate">
+                      {!isAiNonIncident
+                        ? `AI Verified (${aiPreview.detectedCategory})`
+                        : isAiFaceScene
+                        ? 'Normal Human Face — Non-Incident'
+                        : 'Non-incident · Command Review'}
                     </span>
-                  )}
-                  <span className="px-2 py-0.5 rounded bg-white/75 font-bold uppercase">
-                    {isAiAutoApproveReady
-                      ? 'AI Auto-Approve Ready'
-                      : aiPreview.aiVerificationStatus || 'Awaiting Triage'}
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    {isAiNonIncident && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/80 border border-amber-300 font-bold lowercase">
+                        <User className="w-3 h-3" />
+                        <span>non-incident</span>
+                      </span>
+                    )}
+                    <span
+                      className={`px-2 py-0.5 rounded font-bold uppercase ${resolveSeverityBadgeClasses(
+                        isAiNonIncident ? 'Low' : aiPreview.recommendedSeverity
+                      )}`}
+                    >
+                      {normalizeIncidentSeverity(isAiNonIncident ? 'Low' : aiPreview.recommendedSeverity)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white/75 font-bold uppercase">
+                      {isAiAutoApproveReady
+                        ? 'AI Verified'
+                        : isAiNonIncident
+                        ? 'Non-Incident'
+                        : aiPreview.aiVerificationStatus || 'Command Review'}
+                    </span>
+                  </div>
+                </div>
+                {isAiNonIncident && aiPreview.situationDescription && (
+                  <p className="font-sans text-xs text-amber-950/90 leading-snug">
+                    {aiPreview.situationDescription}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {!isAnalyzingAi && (
+              <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/20 flex flex-col gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-black uppercase text-[#670626] flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-[#670626]" />
+                    <span>Dispatch Target</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-[#A83B4D] font-bold">
+                    {responderSelectionMode === 'AI_AUTO' ? 'AI Auto-Dispatch' : 'Select Unit(s)'}
                   </span>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setResponderSelectionMode('AI_AUTO')}
+                    className={`px-3 py-2 rounded-lg border text-left font-mono transition-colors cursor-pointer flex items-center gap-2 ${
+                      responderSelectionMode === 'AI_AUTO'
+                        ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] font-bold'
+                        : 'bg-[#E9D9D0] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                    }`}
+                  >
+                    <Cpu className="w-3.5 h-3.5 flex-shrink-0" />
+                    <span className="truncate">AI Auto-Dispatch</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setResponderSelectionMode('MANUAL')}
+                    className={`px-3 py-2 rounded-lg border text-left font-mono transition-colors cursor-pointer flex items-center gap-2 ${
+                      responderSelectionMode === 'MANUAL'
+                        ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] font-bold'
+                        : 'bg-[#E9D9D0] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 flex-shrink-0" />
+                    <span className="truncate">Select Unit(s)</span>
+                  </button>
+                </div>
+
+                {responderSelectionMode === 'AI_AUTO' ? (
+                  <div className="px-3 py-2 rounded-lg bg-[#E9D9D0]/70 border border-[#670626]/15 font-mono text-[#670626] flex items-center justify-between gap-2">
+                    <span className="text-[#A83B4D] font-bold">AI Unit(s):</span>
+                    <span className="font-bold text-right">
+                      {aiPreview?.recommendedAgencyUnit || 'Nearest available unit'}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      {RESPONDER_AGENCY_OPTIONS.map((opt) => {
+                        const isSelected = selectedResponderAgencies.includes(opt.code);
+                        const brandColor = AGENCY_BRAND_COLORS[opt.code];
+                        return (
+                          <button
+                            key={opt.code}
+                            type="button"
+                            onClick={() => toggleResponderAgency(opt.code)}
+                            style={
+                              isSelected
+                                ? { backgroundColor: brandColor, borderColor: brandColor, color: '#FFFFFF' }
+                                : { borderColor: brandColor }
+                            }
+                            className={`px-2.5 py-1.5 rounded-lg border font-mono font-bold text-xs transition-all cursor-pointer flex items-center gap-1.5 ${
+                              isSelected ? 'shadow-sm' : 'bg-white text-[#670626] hover:bg-[#E9D9D0]'
+                            }`}
+                          >
+                            {isSelected && <Check className="w-3 h-3" />}
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {availableDutyUnits.length > 0 && (
+                      <div className="flex flex-col gap-1.5 pt-1 border-t border-[#670626]/15">
+                        <span className="text-[11px] font-mono font-bold text-[#A83B4D] uppercase">
+                          Active Units (Optional)
+                        </span>
+                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                          {(selectedResponderAgencies.length > 0
+                            ? availableDutyUnits.filter((u) =>
+                                selectedResponderAgencies.some(
+                                  (ag) => u.agency.toUpperCase() === ag || (ag === 'FIRE' && u.agency.toUpperCase() === 'BFP')
+                                )
+                              )
+                            : availableDutyUnits
+                          ).map((unit) => {
+                            const isUnitSelected = selectedResponderUnitIds.includes(unit.id);
+                            return (
+                              <button
+                                key={unit.id}
+                                type="button"
+                                onClick={() => toggleResponderUnit(unit.id)}
+                                className={`px-2 py-1 rounded-md border text-[11px] font-mono font-bold cursor-pointer transition-colors ${
+                                  isUnitSelected
+                                    ? 'bg-[#670626] text-[#F7F1EA] border-[#670626]'
+                                    : 'bg-[#E9D9D0] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                                }`}
+                              >
+                                {unit.unitCode} · {unit.agency}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

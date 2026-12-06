@@ -35,7 +35,9 @@ namespace ResQTrack.Backend.Features.Services.Standby
         string? Severity = null,
         string? RequiredAgencyType = null,
         bool ApplyDispatch = false,
-        Guid? TargetReportId = null);
+        Guid? TargetReportId = null,
+        IReadOnlyList<string>? RequestedAgencies = null,
+        IReadOnlyList<Guid>? RequestedUnitIds = null);
 
     public record StandbyCandidateScoreDto(
         int ResponderUnitId,
@@ -52,6 +54,17 @@ namespace ResQTrack.Backend.Features.Services.Standby
         string SelectionReason,
         Guid? UnitId = null);
 
+    public record StandbyDispatchUnitSummary(
+        Guid UnitId,
+        string UnitCode,
+        string UnitName,
+        string AgencyType,
+        double DistanceKm,
+        double CompositeScore,
+        bool IsPrimary = false,
+        Guid? DispatchRequestId = null,
+        string? DispatchRequestCode = null);
+
     public record StandbyAutoDispatchResult(
         bool Success,
         string StrategyName,
@@ -60,7 +73,8 @@ namespace ResQTrack.Backend.Features.Services.Standby
         StandbyCandidateScoreDto? SelectedUnit,
         IReadOnlyList<StandbyCandidateScoreDto> RankedCandidates,
         string TacticalAiReasoning,
-        DateTime EvaluatedAtUtc);
+        DateTime EvaluatedAtUtc,
+        IReadOnlyList<StandbyDispatchUnitSummary>? DispatchedUnits = null);
 
     public interface IStandbyGovIdAutoApproveStrategy
     {

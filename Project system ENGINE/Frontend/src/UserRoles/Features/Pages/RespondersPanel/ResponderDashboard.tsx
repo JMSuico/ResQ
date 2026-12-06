@@ -12,6 +12,7 @@ import {
   getAllReports,
   getAgencyReports,
   ReportItem,
+  ResponderVisibilityScope,
   TaggedColleagueItem,
   ClosureEvidenceSubmissionResult
 } from '@/Endpoints/reportsApi';
@@ -21,6 +22,14 @@ import {
   RoleAnalyticsDashboardDto
 } from '@/Endpoints/analyticsApi';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  isIncidentVisibleToViewer,
+  isMedicAllowedCategory,
+  NON_INCIDENT_POINTER_META,
+  normalizeIncidentSeverity,
+  resolvePointerCategory,
+  resolveSeverityBadgeClasses
+} from '@/Shared/radarPointerCategories';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import {
   getDutyRoster,
@@ -70,8 +79,6 @@ import {
   Clock,
   HeartPulse,
   Maximize2,
-  Eye,
-  EyeOff,
   CheckCircle2,
   XCircle,
   Filter,
@@ -81,7 +88,8 @@ import {
   Users,
   ChevronLeft,
   ChevronRight,
-  Image as ImageIcon
+  Image as ImageIcon,
+  User
 } from 'lucide-react';
 
 export type FieldStatusType = 'AVAILABLE' | 'EN ROUTE' | 'ON SCENE' | 'RETURNING';
@@ -92,6 +100,8 @@ export interface TacticalRadarPointer {
   title: string;
   category: string;
   pointerIconType?: string | null;
+  visibilityScope?: ResponderVisibilityScope | string | null;
+  involvedAgencies?: string[];
   isMedicAllowed: boolean;
   severity: 'Critical' | 'High' | 'Medium' | 'Low';
   status: string;
@@ -112,36 +122,52 @@ export interface TacticalRadarPointer {
   agency: 'RHU' | 'FIRE' | 'PNP' | 'MDRRMO' | 'JOINT';
 }
 
-const TWO_MINUTES_MS = 2 * 60 * 1000;
-
-// 7 Medic-Allowed Categories
-export const MEDIC_ALLOWED_CATEGORIES: readonly string[] = [
-  'Medical Emergency',
-  'Vehicular Accident',
-  'Cardiac Arrest / Resuscitation',
-  'Trauma / Severe Bleeding',
-  'Obstetric / Childbirth Emergency',
-  'Drowning / Water Rescue Medical',
-  'Mass Casualty Incident'
-];
-
-const classifyIsMedicCategory = (category: unknown, title?: unknown): boolean => {
-  const catStr = String(category ?? '').trim();
-  const titleStr = String(title ?? '').trim();
-  const combined = `${catStr} ${titleStr}`.toLowerCase();
+const isSolvedStatus = (
+  status?: string | null,
+  resolvedAt?: string | null,
+  closedAt?: string | null
+): boolean => {
+  const st = (status || '').trim().toLowerCase();
   return (
-    MEDIC_ALLOWED_CATEGORIES.some((c) => c.toLowerCase() === catStr.toLowerCase()) ||
-    combined.includes('medical') ||
-    combined.includes('accident') ||
-    combined.includes('cardiac') ||
-    combined.includes('trauma') ||
-    combined.includes('bleeding') ||
-    combined.includes('obstetric') ||
-    combined.includes('childbirth') ||
-    combined.includes('drowning') ||
-    combined.includes('casualty') ||
-    combined.includes('patient') ||
-    combined.includes('ambulance')
+    st === 'resolved' ||
+    st === 'closed' ||
+    st === 'completed' ||
+    st === 'rejected' ||
+    st === 'declined' ||
+    Boolean(resolvedAt || closedAt)
+  );
+};
+
+const renderPointerIconPill = (
+  pointerIconType?: string | null,
+  category?: string | null,
+  title?: string | null,
+  description?: string | null
+): React.ReactNode => {
+  const resolved = resolvePointerCategory({
+    category: category ?? undefined,
+    title: title ?? undefined,
+    description: description ?? undefined,
+    pointerIconType
+  });
+  const isNonIncident =
+    (pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+    resolved.code === 'NON_INCIDENT';
+
+  if (isNonIncident) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-bold">
+        <User className="w-3 h-3" />
+        <span>{NON_INCIDENT_POINTER_META.shortLabel}</span>
+      </span>
+    );
+  }
+
+  if (!pointerIconType) return null;
+  return (
+    <span className="px-2 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] font-bold uppercase">
+      {pointerIconType}
+    </span>
   );
 };
 
@@ -211,22 +237,6 @@ const isSubmittedStatus = (status?: string | null): boolean => {
     normalized === 'immediate response' ||
     normalized === 'active'
   );
-};
-
-const computeTwoMinFadeSecondsLeft = (
-  resolvedAt?: string | null,
-  closedAt?: string | null,
-  status?: string | null,
-  nowMs: number = Date.now()
-): number | null => {
-  const st = (status || '').trim().toLowerCase();
-  const isDone = st === 'resolved' || st === 'closed' || st === 'completed' || Boolean(resolvedAt || closedAt);
-  if (!isDone) return null;
-  const doneIso = closedAt || resolvedAt;
-  if (!doneIso) return 0;
-  const doneMs = new Date(doneIso).getTime();
-  if (Number.isNaN(doneMs)) return 0;
-  return Math.max(0, Math.floor((doneMs + TWO_MINUTES_MS - nowMs) / 1000));
 };
 
 const formatQueueStatusBadge = (
@@ -301,7 +311,6 @@ export const ResponderDashboard: React.FC = () => {
   const [isUpdatingStatus, setIsUpdatingStatus] = useState<boolean>(false);
 
   const [radarSortMode, setRadarSortMode] = useState<'ALL' | 'UNIT_SCOPE'>('ALL');
-  const [palePointerEnabled, setPalePointerEnabled] = useState<boolean>(true);
   const [mapCenterOverride, setMapCenterOverride] = useState<{ lat: number; lng: number } | null>(
     null
   );
@@ -313,7 +322,6 @@ export const ResponderDashboard: React.FC = () => {
   const debouncedSearch = useDebounce(searchQuery, 250);
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [selectedIncident, setSelectedIncident] = useState<ReportItem | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [isPcrModalOpen, setIsPcrModalOpen] = useState<boolean>(false);
   const [isBlotterModalOpen, setIsBlotterModalOpen] = useState<boolean>(false);
   const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
@@ -380,72 +388,98 @@ export const ResponderDashboard: React.FC = () => {
 
   const allRadarPointers: TacticalRadarPointer[] = useMemo(
     () =>
-      allReports.map((d) => {
-        const isMedic = classifyIsMedicCategory(d.category, d.title);
-        const refCode = d.referenceCode || `INC-${d.id.slice(0, 6).toUpperCase()}`;
-        const cleanImage =
-          d.imageUrl && !String(d.imageUrl).toLowerCase().includes('unsplash.com')
-            ? d.imageUrl
-            : '';
+      allReports
+        .filter((d) => !isSolvedStatus(d.status, d.resolvedAt, d.closedAt))
+        .map((d) => {
+          const isMedic = isMedicAllowedCategory({
+            category: d.category,
+            title: d.title,
+            description: d.note,
+            severity: d.severity,
+            pointerIconType: d.pointerIconType
+          });
+          const refCode = d.referenceCode || `INC-${d.id.slice(0, 6).toUpperCase()}`;
+          const cleanImage =
+            d.imageUrl && !String(d.imageUrl).toLowerCase().includes('unsplash.com')
+              ? d.imageUrl
+              : '';
 
-        const resolvedAddr =
-          d.locationLabel || resolveStreetAddressSync(d.latitude, d.longitude);
+          const resolvedAddr =
+            d.locationLabel || resolveStreetAddressSync(d.latitude, d.longitude);
+          const isNonIncident =
+            (d.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+            resolvePointerCategory({
+              category: d.category,
+              title: d.title,
+              description: d.note,
+              pointerIconType: d.pointerIconType
+            }).code === 'NON_INCIDENT';
 
-        return {
-          id: d.id,
-          referenceCode: refCode,
-          title: d.title,
-          category: String(d.category ?? '').trim() || 'Incident',
-          pointerIconType: d.pointerIconType ?? null,
-          isMedicAllowed: isMedic,
-          severity:
-            d.severity === 'Critical' ||
-            d.severity === 'High' ||
-            d.severity === 'Medium' ||
-            d.severity === 'Low'
-              ? d.severity
-              : 'High',
-          status: d.status || 'Submitted',
-          latitude: d.latitude,
-          longitude: d.longitude,
-          physicalAddress: resolvedAddr,
-          locationLabel: resolvedAddr,
-          resolvedAt: d.resolvedAt ?? null,
-          closedAt: d.closedAt ?? null,
-          aiVerificationStatus: d.aiVerificationStatus ?? null,
-          closureSummary: d.closureSummary ?? null,
-          closureApprovalMode: d.closureApprovalMode ?? null,
-          taggedColleagues: d.taggedColleagues,
-          ipAddress: d.submittedIpAddress || 'Unavailable',
-          imageUrl: cleanImage,
-          note: d.note || 'No field notes.',
-          createdAt: d.createdAt,
-          agency: resolvePointerAgency(
-            d.recommendedAgencyUnit || d.allocatedUnitCode,
-            isMedic,
-            d.category
-          )
-        };
-      }),
+          return {
+            id: d.id,
+            referenceCode: refCode,
+            title: d.title,
+            category: isNonIncident
+              ? NON_INCIDENT_POINTER_META.shortLabel
+              : String(d.category ?? '').trim() || 'Incident',
+            pointerIconType: d.pointerIconType ?? null,
+            visibilityScope: d.visibilityScope ?? null,
+            involvedAgencies: d.involvedAgencies,
+            isMedicAllowed: isMedic,
+            severity: normalizeIncidentSeverity(d.severity),
+            status: d.status || 'Submitted',
+            latitude: d.latitude,
+            longitude: d.longitude,
+            physicalAddress: resolvedAddr,
+            locationLabel: resolvedAddr,
+            resolvedAt: d.resolvedAt ?? null,
+            closedAt: d.closedAt ?? null,
+            aiVerificationStatus: d.aiVerificationStatus ?? null,
+            closureSummary: d.closureSummary ?? null,
+            closureApprovalMode: d.closureApprovalMode ?? null,
+            taggedColleagues: d.taggedColleagues,
+            ipAddress: d.submittedIpAddress || 'Unavailable',
+            imageUrl: cleanImage,
+            note: d.note || 'No notes.',
+            createdAt: d.createdAt,
+            agency: resolvePointerAgency(
+              d.recommendedAgencyUnit || d.allocatedUnitCode,
+              isMedic,
+              d.category
+            )
+          };
+        }),
     [allReports]
   );
 
   const isPointerInUnitScope = useCallback(
-    (ptr: TacticalRadarPointer): boolean => {
-      if (ptr.agency === 'JOINT') return true;
-      if (activeUnit === 'RHU') return ptr.isMedicAllowed || ptr.agency === 'RHU';
-      if (activeUnit === 'FIRE') return ptr.agency === 'FIRE';
-      return ptr.agency === 'PNP';
-    },
+    (ptr: TacticalRadarPointer): boolean =>
+      isIncidentVisibleToViewer(
+        {
+          id: ptr.id,
+          visibilityScope: ptr.visibilityScope,
+          involvedAgencies: ptr.involvedAgencies,
+          recommendedAgency: ptr.agency,
+          category: ptr.category,
+          title: ptr.title,
+          description: ptr.note
+        },
+        activeUnit
+      ),
     [activeUnit]
   );
 
+  const scopedRadarPointers = useMemo(
+    () => allRadarPointers.filter(isPointerInUnitScope),
+    [allRadarPointers, isPointerInUnitScope]
+  );
+
   const visibleRadarPointers = useMemo(() => {
-    if (radarSortMode === 'UNIT_SCOPE') {
-      return allRadarPointers.filter(isPointerInUnitScope);
+    if (radarSortMode === 'UNIT_SCOPE' && isRhuMedic) {
+      return scopedRadarPointers.filter((ptr) => ptr.isMedicAllowed);
     }
-    return allRadarPointers;
-  }, [allRadarPointers, radarSortMode, isPointerInUnitScope]);
+    return scopedRadarPointers;
+  }, [scopedRadarPointers, radarSortMode, isRhuMedic]);
 
   const hasAppliedInitialParamsRef = useRef<boolean>(false);
 
@@ -465,7 +499,7 @@ export const ResponderDashboard: React.FC = () => {
       return;
     }
 
-    if (focusIncidentId && allRadarPointers.length === 0) {
+    if (focusIncidentId && visibleRadarPointers.length === 0) {
       if (expandMapParam === 'true') {
         setIsExpandMapOpen(true);
       }
@@ -476,13 +510,13 @@ export const ResponderDashboard: React.FC = () => {
       setIsExpandMapOpen(true);
     }
 
-    if (focusIncidentId && allRadarPointers.length > 0) {
+    if (focusIncidentId && visibleRadarPointers.length > 0) {
       const target =
-        allRadarPointers.find(
+        visibleRadarPointers.find(
           (p) =>
             p.id === focusIncidentId ||
             p.referenceCode.toLowerCase() === focusIncidentId.toLowerCase()
-        ) || allRadarPointers[0];
+        ) || visibleRadarPointers[0];
 
       if (target) {
         setMapCenterOverride({ lat: target.latitude, lng: target.longitude });
@@ -491,33 +525,7 @@ export const ResponderDashboard: React.FC = () => {
     }
 
     hasAppliedInitialParamsRef.current = true;
-  }, [location.search, allRadarPointers]);
-
-  // Real-time 1s clock for 2-minute Done fade countdown notice
-  useEffect(() => {
-    if (!selectedIncident) return;
-    setNowMs(Date.now());
-    const interval = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [selectedIncident]);
-
-  const selectedIncidentFadeSecondsLeft = useMemo(() => {
-    if (!selectedIncident) return null;
-    return computeTwoMinFadeSecondsLeft(
-      selectedIncident.resolvedAt,
-      selectedIncident.closedAt,
-      selectedIncident.status,
-      nowMs
-    );
-  }, [selectedIncident, nowMs]);
-
-  const formatCountdownTimer = (totalSeconds: number): string => {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  };
+  }, [location.search, visibleRadarPointers]);
 
   const requestStatusChange = (targetStatus: FieldStatusType) => {
     setPendingStatusTarget(targetStatus);
@@ -544,7 +552,7 @@ export const ResponderDashboard: React.FC = () => {
         await updateDutyStatus(mappedDuty);
       }
       setFieldStatus(nextStatus);
-      showStatusFeedback(`Status broadcast to command: Unit is now ${nextStatus}`);
+      showStatusFeedback(`Unit status: ${nextStatus}`);
 
       const eventPayload = {
         type: 'RESPONDER_STATUS_CHANGE',
@@ -565,16 +573,14 @@ export const ResponderDashboard: React.FC = () => {
       }
       await loadData();
     } catch {
-      showStatusFeedback('Failed to update unit duty status on server.');
+      showStatusFeedback('Status update failed.');
     } finally {
       setIsUpdatingStatus(false);
     }
   };
 
   const handleRequestDeployRedirect = (incidentId: string, referenceCode?: string) => {
-    showStatusFeedback(
-      `Opening tactical deployment channel for ${referenceCode || incidentId}...`
-    );
+    showStatusFeedback(`Opening deploy for ${referenceCode || incidentId}...`);
     window.setTimeout(() => {
       setSelectedPointer(null);
       setSelectedIncident(null);
@@ -586,7 +592,7 @@ export const ResponderDashboard: React.FC = () => {
   const handleQuickNavigate = (lat: number, lng: number, pointerId?: string) => {
     setMapCenterOverride({ lat, lng });
     if (pointerId) {
-      const found = allRadarPointers.find((p) => p.id === pointerId);
+      const found = visibleRadarPointers.find((p) => p.id === pointerId);
       if (found) {
         setSelectedPointer(found);
       }
@@ -596,14 +602,30 @@ export const ResponderDashboard: React.FC = () => {
 
   const combinedQueueItems: ReportItem[] = useMemo(
     () =>
-      dispatches.map((d) => ({
-        ...d,
-        imageUrl:
-          d.imageUrl && !String(d.imageUrl).toLowerCase().includes('unsplash.com')
-            ? d.imageUrl
-            : null
-      })),
-    [dispatches]
+      dispatches
+        .filter((d) =>
+          isIncidentVisibleToViewer(
+            {
+              id: d.id,
+              visibilityScope: d.visibilityScope,
+              involvedAgencies: d.involvedAgencies,
+              recommendedAgency: d.recommendedAgencyUnit,
+              category: d.category,
+              title: d.title,
+              description: d.note,
+              allocatedUnitCode: d.allocatedUnitCode
+            },
+            activeUnit
+          )
+        )
+        .map((d) => ({
+          ...d,
+          imageUrl:
+            d.imageUrl && !String(d.imageUrl).toLowerCase().includes('unsplash.com')
+              ? d.imageUrl
+              : null
+        })),
+    [dispatches, activeUnit]
   );
 
   const sortedAndFilteredQueue = useMemo(() => {
@@ -810,7 +832,6 @@ export const ResponderDashboard: React.FC = () => {
       });
 
     visibleRadarPointers.forEach((ptr) => {
-      const inScope = isPointerInUnitScope(ptr);
       list.push({
         id: ptr.id,
         lat: ptr.latitude,
@@ -819,11 +840,15 @@ export const ResponderDashboard: React.FC = () => {
         type: 'incident',
         category: ptr.category,
         pointerIconType: ptr.pointerIconType ?? undefined,
+        visibilityScope: ptr.visibilityScope,
+        involvedAgencies: ptr.involvedAgencies,
         ipAddress:
           ptr.ipAddress && ptr.ipAddress !== 'Unavailable' ? ptr.ipAddress : undefined,
         agency: ptr.agency,
         status: ptr.status,
         evidenceUrl: ptr.imageUrl || undefined,
+        reportedAt: ptr.createdAt,
+        description: ptr.note || undefined,
         locationLabel: ptr.locationLabel,
         resolvedAt: ptr.resolvedAt,
         closedAt: ptr.closedAt,
@@ -831,13 +856,7 @@ export const ResponderDashboard: React.FC = () => {
         closureSummary: ptr.closureSummary,
         closureApprovalMode: ptr.closureApprovalMode,
         taggedColleagues: ptr.taggedColleagues,
-        severity: inScope
-          ? ptr.severity === 'Critical'
-            ? 'critical'
-            : 'active'
-          : palePointerEnabled
-          ? 'resolved'
-          : 'active'
+        severity: ptr.severity
       });
     });
 
@@ -850,7 +869,9 @@ export const ResponderDashboard: React.FC = () => {
         type: 'fixture',
         category: f.category,
         agency: f.assignedUnitType,
-        severity: 'resolved'
+        locationLabel: resolveStreetAddressSync(f.latitude, f.longitude),
+        description: f.description || undefined,
+        severity: 'Low'
       });
     });
 
@@ -863,9 +884,7 @@ export const ResponderDashboard: React.FC = () => {
     activeUnit,
     roster,
     visibleRadarPointers,
-    isPointerInUnitScope,
-    fixtures,
-    palePointerEnabled
+    fixtures
   ]);
 
   const statusStyles: Record<
@@ -933,21 +952,24 @@ export const ResponderDashboard: React.FC = () => {
   const handleSelectMapIncident = useCallback(
     (inc: IncidentPinData) => {
       if (inc.isFixture) {
-        showStatusFeedback(`Read-only infrastructure fixture: ${inc.title || inc.id}`);
+        setSelectedPointer(null);
+        showStatusFeedback(`Fixture: ${inc.title || inc.id}`);
         return;
       }
-      const ptr = allRadarPointers.find((p) => p.id === inc.id);
+      const ptr = visibleRadarPointers.find((p) => p.id === inc.id);
       if (ptr) {
         setSelectedPointer(ptr);
+      } else {
+        setSelectedPointer(null);
       }
     },
-    [allRadarPointers, showStatusFeedback]
+    [visibleRadarPointers, showStatusFeedback]
   );
 
   const handleOpenMapClosureEvidence = useCallback(
     (inc: IncidentPinData) => {
       if (inc.isFixture) {
-        showStatusFeedback('Infrastructure fixtures are read-only and cannot be closed as incident cases.');
+        showStatusFeedback('Fixtures are read-only.');
         return;
       }
       const matched =
@@ -957,7 +979,7 @@ export const ResponderDashboard: React.FC = () => {
       if (matched) {
         setClosureTargetIncident(matched);
       } else {
-        showStatusFeedback(`Unable to locate report record ${inc.id} for closure evidence.`);
+        showStatusFeedback(`Report ${inc.id} not found.`);
       }
     },
     [allReports, dispatches, showStatusFeedback]
@@ -966,14 +988,14 @@ export const ResponderDashboard: React.FC = () => {
   const handleMapRequestDeploy = useCallback(
     (inc: IncidentPinData) => {
       if (inc.isFixture) {
-        showStatusFeedback('Infrastructure fixtures are read-only and cannot be dispatched.');
+        showStatusFeedback('Fixtures are read-only.');
         return;
       }
       const matched =
         allReports.find((r) => r.id === inc.id) ||
         dispatches.find((r) => r.id === inc.id);
       const refCode = matched?.referenceCode || inc.id;
-      showStatusFeedback(`Opening tactical deployment channel for ${refCode}...`);
+      showStatusFeedback(`Opening deploy for ${refCode}...`);
       setSelectedPointer(null);
       setSelectedIncident(null);
       setIsExpandMapOpen(false);
@@ -1229,27 +1251,27 @@ export const ResponderDashboard: React.FC = () => {
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-[#670626]" />
             <h2 className="text-base sm:text-lg font-black text-[#670626] tracking-tight">
-              {activeUnit} Operational Analytics
+              {activeUnit} Analytics
             </h2>
           </div>
           <span className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono font-bold text-[#670626]">
-            PHT (UTC+8) · Live DB Telemetry
+            PHT (UTC+8)
           </span>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
           <LinearCurveyChart
             data={unitAnalytics.volumeTrend}
-            title="Unit 24h Response Activity"
+            title="24h Activity"
             color="#670626"
           />
           <BarGraphChart
             data={unitAnalytics.severityBreakdown}
-            title="Unit Incident Severity Breakdown"
+            title="Severity"
           />
           <HeatmapChart
             matrix={unitAnalytics.heatmapMatrix}
-            title="Unit Weekly Activity Color Heatmap"
+            title="Weekly Heatmap"
           />
         </div>
       </div>
@@ -1273,41 +1295,27 @@ export const ResponderDashboard: React.FC = () => {
               }`}
             >
               <Filter className="w-3.5 h-3.5" />
-              <span>All ({allRadarPointers.length})</span>
+              <span>{agencyMeta.scopeLabel} ({scopedRadarPointers.length})</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setRadarSortMode('UNIT_SCOPE')}
-              className={`px-3.5 py-2 rounded-xl border transition-all cursor-pointer flex items-center gap-1.5 font-bold ${
-                radarSortMode === 'UNIT_SCOPE'
-                  ? 'bg-[#670626] text-[#F7F1EA] border-[#4A041A] shadow-sm'
-                  : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:bg-white'
-              }`}
-            >
-              <agencyMeta.icon className="w-3.5 h-3.5" />
-              <span>
-                {agencyMeta.scopeLabel} ({allRadarPointers.filter(isPointerInUnitScope).length})
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPalePointerEnabled((prev) => !prev)}
-              className={`px-3.5 py-2 rounded-xl border transition-all cursor-pointer flex items-center gap-1.5 font-bold ${
-                palePointerEnabled
-                  ? 'bg-[#A83B4D] text-[#F7F1EA] border-[#670626]'
-                  : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:bg-white'
-              }`}
-              title="Dim non-unit pointers"
-            >
-              {palePointerEnabled ? (
-                <EyeOff className="w-3.5 h-3.5" />
-              ) : (
-                <Eye className="w-3.5 h-3.5" />
-              )}
-              <span>Dim Others: {palePointerEnabled ? 'On' : 'Off'}</span>
-            </button>
+            {isRhuMedic && (
+              <button
+                type="button"
+                onClick={() =>
+                  setRadarSortMode((prev) => (prev === 'UNIT_SCOPE' ? 'ALL' : 'UNIT_SCOPE'))
+                }
+                className={`px-3.5 py-2 rounded-xl border transition-all cursor-pointer flex items-center gap-1.5 font-bold ${
+                  radarSortMode === 'UNIT_SCOPE'
+                    ? 'bg-[#670626] text-[#F7F1EA] border-[#4A041A] shadow-sm'
+                    : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:bg-white'
+                }`}
+              >
+                <agencyMeta.icon className="w-3.5 h-3.5" />
+                <span>
+                  Medic Only ({scopedRadarPointers.filter((p) => p.isMedicAllowed).length})
+                </span>
+              </button>
+            )}
 
             <ResponderButton
               variant="primary"
@@ -1330,6 +1338,7 @@ export const ResponderDashboard: React.FC = () => {
                 centerLat={effectiveMapCenterLat}
                 centerLng={effectiveMapCenterLng}
                 roleFilter={activeUnit}
+                isMinimap={!isExpandMapOpen}
                 selectedIncidentId={selectedPointer?.id || null}
                 onCloseCallout={handleCloseMapCallout}
                 onSelectIncident={handleSelectMapIncident}
@@ -1370,12 +1379,18 @@ export const ResponderDashboard: React.FC = () => {
             <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
               {visibleRadarPointers.length === 0 ? (
                 <div className="p-6 text-center font-mono text-xs text-[#5B2A35]">
-                  No active incident reports in PostgreSQL.
+                  No active pointers.
                 </div>
               ) : (
                 visibleRadarPointers.map((ptr) => {
-                  const inScope = isPointerInUnitScope(ptr);
-                  const isPale = !inScope && palePointerEnabled;
+                  const isNonIncident =
+                    (ptr.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+                    resolvePointerCategory({
+                      category: ptr.category,
+                      title: ptr.title,
+                      description: ptr.note,
+                      pointerIconType: ptr.pointerIconType
+                    }).code === 'NON_INCIDENT';
                   return (
                     <button
                       key={ptr.id}
@@ -1384,24 +1399,19 @@ export const ResponderDashboard: React.FC = () => {
                         setMapCenterOverride({ lat: ptr.latitude, lng: ptr.longitude });
                         setSelectedPointer(ptr);
                       }}
-                      className={`w-full text-left p-3 rounded-xl border transition-all cursor-pointer flex flex-col gap-1.5 ${
-                        isPale
-                          ? 'bg-[#F7F1EA]/55 border-[#670626]/10 opacity-60 hover:opacity-100'
-                          : inScope
-                          ? 'bg-[#F7F1EA] border-[#670626]/35 hover:border-[#670626] shadow-sm'
-                          : 'bg-[#F7F1EA] border-[#670626]/15 hover:border-[#A83B4D]'
-                      }`}
+                      className="w-full text-left p-3 rounded-xl border transition-all cursor-pointer flex flex-col gap-1.5 bg-[#F7F1EA] border-[#670626]/35 hover:border-[#670626] shadow-sm"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-xs font-mono font-extrabold uppercase ${
-                            inScope
-                              ? 'bg-[#670626] text-[#F7F1EA]'
-                              : 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/20'
-                          }`}
-                        >
-                          {ptr.category}
-                        </span>
+                        {isNonIncident ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-extrabold bg-slate-100 text-slate-700 border border-slate-300">
+                            <User className="w-3 h-3" />
+                            <span>{NON_INCIDENT_POINTER_META.shortLabel}</span>
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-xs font-mono font-extrabold uppercase bg-[#670626] text-[#F7F1EA]">
+                            {ptr.category}
+                          </span>
+                        )}
                         <span className="font-mono text-xs text-[#A83B4D] font-bold">
                           {ptr.referenceCode}
                         </span>
@@ -1413,12 +1423,8 @@ export const ResponderDashboard: React.FC = () => {
 
                       <div className="flex items-center justify-between text-xs font-mono text-[#5B2A35] mt-0.5">
                         <span className="truncate max-w-[175px]">{ptr.physicalAddress}</span>
-                        <span
-                          className={
-                            inScope ? 'text-emerald-800 font-bold' : 'text-[#A83B4D] font-semibold'
-                          }
-                        >
-                          {inScope ? `${activeUnit} SCOPE` : 'VIEW-ONLY'}
+                        <span className="text-emerald-800 font-bold">
+                          {activeUnit} SCOPE
                         </span>
                       </div>
                     </button>
@@ -1472,7 +1478,7 @@ export const ResponderDashboard: React.FC = () => {
 
         {paginatedItems.length === 0 ? (
           <div className="clay-well p-8 text-center bg-[#E9D9D0] rounded-xl border border-[#670626]/15 font-mono text-sm text-[#5B2A35]">
-            No {activeUnit} dispatches match the current filter.
+            No dispatches.
           </div>
         ) : viewMode === 'card' ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1522,15 +1528,11 @@ export const ResponderDashboard: React.FC = () => {
                           {statusBadge.label}
                         </span>
                         <span
-                          className={`px-2.5 py-0.5 rounded-lg text-xs font-black uppercase font-mono ${
-                            item.severity === 'Critical'
-                              ? 'bg-[#670626] text-[#F7F1EA]'
-                              : item.severity === 'High'
-                              ? 'bg-amber-100 text-amber-900 border border-amber-700/30'
-                              : 'bg-[#F7F1EA] text-[#670626] border border-[#670626]/20'
-                          }`}
+                          className={`px-2.5 py-0.5 rounded-lg text-xs font-black uppercase font-mono ${resolveSeverityBadgeClasses(
+                            item.severity
+                          )}`}
                         >
-                          {item.severity}
+                          {normalizeIncidentSeverity(item.severity)}
                         </span>
                       </div>
                     </div>
@@ -1543,26 +1545,22 @@ export const ResponderDashboard: React.FC = () => {
                       {item.title}
                     </h3>
                     <p className="text-sm text-[#5B2A35] mt-1 line-clamp-2">
-                      {item.note || 'No field notes.'}
+                      {item.note || 'No notes.'}
                     </p>
-                    {(item.roboflowPrediction || item.claudeSituationSummary || item.claudeVisibleHazards) && (
+                    {(item.claudeSituationSummary || item.claudeVisibleHazards || item.pointerIconType) && (
                       <div className="mt-2 p-2.5 rounded-xl bg-[#F7F1EA] border border-[#670626]/20 text-xs font-mono text-[#670626] flex flex-col gap-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-black">
-                            Roboflow: {item.roboflowPrediction || 'incident'}
-                            {typeof item.roboflowConfidence === 'number'
-                              ? ` (${Math.round(item.roboflowConfidence * 100)}%)`
-                              : ''}
-                          </span>
-                          {item.pointerIconType && (
-                            <span className="px-2 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] font-bold uppercase">
-                              {item.pointerIconType}
-                            </span>
+                          <span className="font-black uppercase">AI Scene</span>
+                          {renderPointerIconPill(
+                            item.pointerIconType,
+                            item.category,
+                            item.title,
+                            item.note
                           )}
                         </div>
                         {(item.claudeVisibleHazards || item.claudeSituationSummary) && (
                           <p className="text-[#5B2A35] font-sans text-xs line-clamp-2">
-                            Claude Haiku 4.5: {item.claudeVisibleHazards || item.claudeSituationSummary}
+                            {item.claudeVisibleHazards || item.claudeSituationSummary}
                           </p>
                         )}
                       </div>
@@ -1694,15 +1692,11 @@ export const ResponderDashboard: React.FC = () => {
                       </td>
                       <td className="p-3.5 whitespace-nowrap">
                         <span
-                          className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
-                            item.severity === 'Critical'
-                              ? 'bg-[#670626] text-[#F7F1EA]'
-                              : item.severity === 'High'
-                              ? 'bg-amber-100 text-amber-900 border border-amber-700/30'
-                              : 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/20'
-                          }`}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold ${resolveSeverityBadgeClasses(
+                            item.severity
+                          )}`}
                         >
-                          {item.severity}
+                          {normalizeIncidentSeverity(item.severity)}
                         </span>
                       </td>
                       <td className="p-3.5 text-[#5B2A35] whitespace-nowrap text-xs">
@@ -1885,15 +1879,17 @@ export const ResponderDashboard: React.FC = () => {
             <div className="clay-well px-4 py-2.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-wrap items-center justify-between gap-2 font-mono text-sm">
               <span className="text-[#670626] font-bold flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-[#A83B4D]" />
-                <span>Case Closure Status</span>
+                <span>Case Status</span>
               </span>
               <span className="text-[#670626] font-black">
-                {selectedIncidentFadeSecondsLeft !== null
-                  ? selectedIncidentFadeSecondsLeft > 0
-                    ? `Done — fading map pointer in ${formatCountdownTimer(selectedIncidentFadeSecondsLeft)}`
-                    : 'Done — Case Closed'
-                  : normSelectedSt === 'inprogress'
-                  ? 'Working Progress (InProgress)'
+                {normSelectedSt === 'rejected' || normSelectedSt === 'declined'
+                  ? 'Rejected'
+                  : isSelectedTerminal
+                  ? 'Done · Removed from map'
+                  : normSelectedSt === 'inprogress' ||
+                    normSelectedSt === 'in_progress' ||
+                    normSelectedSt === 'working progress'
+                  ? 'Working Progress'
                   : selectedStatusBadge.label}
               </span>
             </div>
@@ -1909,13 +1905,11 @@ export const ResponderDashboard: React.FC = () => {
               </div>
               <div className="flex flex-col items-end gap-1.5">
                 <span
-                  className={`px-3 py-1 rounded-lg text-xs font-mono font-black uppercase ${
-                    selectedIncident.severity === 'Critical'
-                      ? 'bg-[#670626] text-[#F7F1EA]'
-                      : 'bg-amber-100 text-amber-900 border border-amber-700/30'
-                  }`}
+                  className={`px-3 py-1 rounded-lg text-xs font-mono font-black uppercase ${resolveSeverityBadgeClasses(
+                    selectedIncident.severity
+                  )}`}
                 >
-                  {selectedIncident.severity} SEVERITY
+                  {normalizeIncidentSeverity(selectedIncident.severity)} SEVERITY
                 </span>
                 <span
                   className={`px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold ${selectedStatusBadge.pillClass}`}
@@ -1996,33 +1990,30 @@ export const ResponderDashboard: React.FC = () => {
                 </div>
               )}
 
-            {(selectedIncident.roboflowPrediction ||
-              selectedIncident.claudeSituationSummary ||
-              selectedIncident.claudeVisibleHazards) && (
+            {(selectedIncident.claudeSituationSummary ||
+              selectedIncident.claudeVisibleHazards ||
+              selectedIncident.pointerIconType) && (
               <div className="clay-well p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 text-xs font-mono text-[#670626] flex flex-col gap-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-black uppercase text-[#670626]">
-                    AI Scene Verification · Roboflow ({selectedIncident.roboflowModelId || 'Vision'}):{' '}
-                    {selectedIncident.roboflowPrediction || 'incident'}
-                    {typeof selectedIncident.roboflowConfidence === 'number'
-                      ? ` (${Math.round(selectedIncident.roboflowConfidence * 100)}%)`
-                      : ''}
+                    AI Scene
                   </span>
-                  {selectedIncident.pointerIconType && (
-                    <span className="px-2.5 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
-                      {selectedIncident.pointerIconType}
-                    </span>
+                  {renderPointerIconPill(
+                    selectedIncident.pointerIconType,
+                    selectedIncident.category,
+                    selectedIncident.title,
+                    selectedIncident.note
                   )}
                 </div>
                 {selectedIncident.claudeSituationSummary && (
                   <p className="font-sans text-[#2B010E]">
-                    <strong className="font-mono text-[#A83B4D] uppercase">Claude 4.5 Situation: </strong>
+                    <strong className="font-mono text-[#A83B4D] uppercase">Situation: </strong>
                     {selectedIncident.claudeSituationSummary}
                   </p>
                 )}
                 {selectedIncident.claudeVisibleHazards && (
                   <p className="font-sans text-[#2B010E]">
-                    <strong className="font-mono text-[#A83B4D] uppercase">Visible Hazards: </strong>
+                    <strong className="font-mono text-[#A83B4D] uppercase">Hazards: </strong>
                     {selectedIncident.claudeVisibleHazards}
                   </p>
                 )}
@@ -2041,7 +2032,7 @@ export const ResponderDashboard: React.FC = () => {
               ) : (
                 <div className="w-full h-32 bg-[#E9D9D0] flex flex-col items-center justify-center gap-1.5 text-[#5B2A35] font-mono text-xs">
                   <ImageIcon className="w-6 h-6 text-[#A83B4D]" />
-                  <span>No photographic evidence attached to report</span>
+                  <span>No photo attached.</span>
                 </div>
               )}
             </div>
@@ -2062,7 +2053,7 @@ export const ResponderDashboard: React.FC = () => {
                   onClick={() => setClosureTargetIncident(selectedIncident)}
                   icon={<CheckCircle2 className="w-4 h-4" />}
                 >
-                  Submit Evidence / Close Case
+                  Close / Evidence
                 </ResponderButton>
               )}
 

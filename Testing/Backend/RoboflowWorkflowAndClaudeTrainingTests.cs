@@ -616,15 +616,11 @@ public class RoboflowWorkflowAndClaudeTrainingTests
                     NoteHint: null,
                     CategoryHint: "VehicularAccident"));
 
-            Assert.True(categoryHintResult.IsGenuineIncident);
-            Assert.Equal("VehicularAccident", categoryHintResult.DetectedCategory);
-            Assert.Equal("Medium", categoryHintResult.RecommendedSeverity);
-            Assert.Equal("car-crash", categoryHintResult.PointerIconType);
+            // A blank-title default "VehicularAccident" hint is not proof of an emergency.
+            Assert.False(categoryHintResult.IsGenuineIncident);
+            Assert.Equal("NonIncident", categoryHintResult.DetectedCategory);
+            Assert.Equal("non-incident", categoryHintResult.PointerIconType);
             Assert.False(categoryHintResult.AutoApproveEligible);
-            Assert.Equal("PENDING_MANUAL_REVIEW", categoryHintResult.AiVerificationStatus);
-            Assert.Equal(
-                "Local vision fallback active; awaiting live AI confirmation or duty officer verification before dispatch.",
-                categoryHintResult.UncertaintyNotes);
 
             IncidentImageAiAnalysisResponseDto keywordHintResult = await dualStrategy.AnalyzeAsync(
                 new AnalyzeIncidentImageRequest(

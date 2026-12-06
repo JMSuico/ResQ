@@ -6,6 +6,7 @@ using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
+using Backend.Features.Repositories.Implementations;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 
@@ -35,7 +36,7 @@ public class AlertService(
         }
 
         User? activeUser = await userRepo.GetByIdAsync(userId, ct);
-        List<Report> visibleReports = (await reportRepo.GetAllAsync(ct))
+        List<Report> visibleReports = (await LoadCandidateReportsForUserAsync(activeUser, ct))
             .Where(r => IsReportVisibleInRoleAlerts(r, activeUser))
             .ToList();
         return await alertRepo.MarkAllAsReadAsync(userId, visibleReports.Select(r => r.Id), ct);
@@ -44,7 +45,7 @@ public class AlertService(
     private async Task<List<AlertResponse>> LoadAlertsInternalAsync(Guid userId, CancellationToken ct)
     {
         User? activeUser = userId != Guid.Empty ? await userRepo.GetByIdAsync(userId, ct) : null;
-        List<Report> reports = await reportRepo.GetAllAsync(ct);
+        List<Report> reports = await LoadCandidateReportsForUserAsync(activeUser, ct);
         List<AlertReadState> readStates = userId != Guid.Empty
             ? await alertRepo.GetUserAlertsAsync(userId, ct)
             : [];
@@ -80,6 +81,14 @@ public class AlertService(
             .ToList();
     }
 
+    private Task<List<Report>> LoadCandidateReportsForUserAsync(User? activeUser, CancellationToken ct) =>
+        activeUser?.Role switch
+        {
+            UserRole.Responder => reportRepo.GetVisibleToResponderAsync(activeUser.Unit, ct),
+            UserRole.Civilian => reportRepo.GetVisibleToCivilianAsync(activeUser.Id, ct),
+            _ => reportRepo.GetAllAsync(ct)
+        };
+
     private static DateTime ResolveLatestMilestoneTimestamp(Report r) =>
         new DateTime?[] { r.CreatedAt, r.VerifiedAt, r.ResolvedAt, r.ClosedAt }
             .Where(d => d.HasValue)
@@ -100,84 +109,11 @@ public class AlertService(
             _ => string.Empty
         };
 
-    private static string NormalizeUnitCodeText(string? rawUnit)
-    {
-        string upper = (rawUnit ?? string.Empty).Trim().ToUpperInvariant();
-        if (upper.Contains("RHU", StringComparison.Ordinal) ||
-            upper.Contains("MEDIC", StringComparison.Ordinal) ||
-            upper.Contains("EMS", StringComparison.Ordinal) ||
-            upper.Contains("AMB", StringComparison.Ordinal))
-        {
-            return "RHU";
-        }
-        if (upper.Contains("FIRE", StringComparison.Ordinal) ||
-            upper.Contains("BFP", StringComparison.Ordinal) ||
-            upper.Contains("ENG", StringComparison.Ordinal))
-        {
-            return "FIRE";
-        }
-        if (upper.Contains("PNP", StringComparison.Ordinal) ||
-            upper.Contains("POLICE", StringComparison.Ordinal) ||
-            upper.Contains("SECURITY", StringComparison.Ordinal) ||
-            upper.Contains("PATROL", StringComparison.Ordinal))
-        {
-            return "PNP";
-        }
-        if (upper.Contains("LDRRMO", StringComparison.Ordinal))
-        {
-            return "LDRRMO";
-        }
-        return string.Empty;
-    }
-
-    private static bool MatchesResponderUnit(Report report, string unitCode)
-    {
-        if (string.IsNullOrEmpty(unitCode))
-        {
-            return false;
-        }
-
-        if (IsMunicipalBroadcast(report))
-        {
-            return unitCode is "RHU" or "FIRE" or "PNP" or "LDRRMO";
-        }
-
-        // If explicitly allocated to a unit, restrict strictly to that allocated unit.
-        string allocatedUnit = NormalizeUnitCodeText(report.AllocatedUnitCode);
-        if (!string.IsNullOrEmpty(allocatedUnit))
-        {
-            return string.Equals(allocatedUnit, unitCode, StringComparison.Ordinal);
-        }
-
-        // Evaluate multi-agency or AI-recommended agency strings before falling back to category.
-        string rec = (report.RecommendedAgencyUnit ?? string.Empty).Trim().ToUpperInvariant();
-        if (!string.IsNullOrEmpty(rec))
-        {
-            if (rec.Contains("NON-INCIDENT", StringComparison.Ordinal) || rec.Contains("NONINCIDENT", StringComparison.Ordinal))
-            {
-                return false;
-            }
-            if (rec.Contains("JOINT DISPATCH", StringComparison.Ordinal))
-            {
-                return unitCode is "RHU" or "FIRE" or "PNP" or "LDRRMO";
-            }
-
-            string recUnit = NormalizeUnitCodeText(rec);
-            if (!string.IsNullOrEmpty(recUnit))
-            {
-                return string.Equals(recUnit, unitCode, StringComparison.Ordinal);
-            }
-        }
-
-        return unitCode switch
-        {
-            "RHU" => report.Category is IncidentCategory.MedicalEmergency or IncidentCategory.VehicularAccident,
-            "FIRE" => report.Category == IncidentCategory.StructuralFire,
-            "PNP" => report.Category is IncidentCategory.CrimeOrSecurity or IncidentCategory.VehicularAccident,
-            "LDRRMO" => true,
-            _ => false
-        };
-    }
+    private static bool MatchesResponderUnit(Report report, ResponderUnitType unit) =>
+        unit != ResponderUnitType.None &&
+        (IsMunicipalBroadcast(report)
+            ? unit is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security or ResponderUnitType.LDRRMO
+            : ReportRepository.IsVisibleToResponder(report, unit));
 
     private static bool IsReportVisibleInRoleAlerts(Report report, User? activeUser)
     {
@@ -189,8 +125,10 @@ public class AlertService(
         return activeUser.Role switch
         {
             UserRole.LDRRMO_Admin => true,
-            UserRole.Responder => MatchesResponderUnit(report, NormalizeResponderUnit(activeUser.Unit)),
-            UserRole.Civilian => report.ReporterId == activeUser.Id || IsMunicipalBroadcast(report),
+            UserRole.Responder => MatchesResponderUnit(report, activeUser.Unit),
+            UserRole.Civilian => report.ReporterId == activeUser.Id
+                || IsMunicipalBroadcast(report)
+                || ReportRepository.ResolveEffectiveVisibilityScope(report) == ResponderVisibilityScope.AllResponders,
             _ => false
         };
     }
@@ -249,6 +187,7 @@ public class AlertService(
             Longitude = 123.2842,
             LocationLabel = "Katipunan Municipal Command Broadcast (7109)",
             ImageCapturePath = imagePath,
+            VisibilityScope = ResponderVisibilityScope.AllResponders,
             CreatedAt = DateTime.UtcNow,
             VerifiedAt = DateTime.UtcNow
         };

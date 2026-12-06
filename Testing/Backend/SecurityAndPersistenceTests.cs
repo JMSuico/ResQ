@@ -1028,7 +1028,7 @@ public class SecurityAndPersistenceTests
         Assert.Equal("fire", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("StructuralFire"));
         Assert.Equal("medical", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("MedicalEmergency"));
         Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("CrimeOrSecurity"));
-        Assert.Equal("car-crash", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("NonIncident"));
+        Assert.Equal("non-incident", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("NonIncident"));
     }
 
     [Fact]
@@ -1071,7 +1071,7 @@ public class SecurityAndPersistenceTests
             Assert.False(analysis.IsGenuineIncident);
             Assert.Equal("NonIncident", analysis.DetectedCategory);
             Assert.Equal("Low", analysis.RecommendedSeverity);
-            Assert.Equal("car-crash", analysis.PointerIconType);
+            Assert.Equal("non-incident", analysis.PointerIconType);
             Assert.Equal("LDRRMO Triage (Non-Incident)", analysis.RecommendedAgencyUnit);
         }
         finally

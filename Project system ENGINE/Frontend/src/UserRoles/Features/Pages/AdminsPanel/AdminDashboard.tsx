@@ -23,7 +23,8 @@ import {
   CheckCircle2,
   MapPin,
   XCircle,
-  X
+  X,
+  User
 } from 'lucide-react';
 import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
 import { getIncidentFixtures, allocateReportUnit, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
@@ -38,7 +39,18 @@ import {
   AnalyticsSummaryDto
 } from '@/Endpoints/analyticsApi';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
-import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
+import {
+  SatelliteCommandMap,
+  MapMarker,
+  ResponderMapUnit,
+  IncidentPinData
+} from '@/Shared/SatelliteCommandMap';
+import { DeployRespondersModal } from '@/Shared/DeployRespondersModal';
+import {
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses,
+  resolveIncidentInvolvedAgencies
+} from '@/Shared/radarPointerCategories';
 import { LinearCurveyChart, BarGraphChart, PieGraphChart } from '@/Shared/Charts';
 import { Dropdown } from '@/Shared';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
@@ -295,6 +307,41 @@ const buildTrendSeriesForHorizon = (
   };
 };
 
+const isResponderSubmitted = (r: { reporterRole?: string | null }): boolean =>
+  (r.reporterRole || '').trim().toLowerCase() === 'responder';
+
+const isNonIncidentReport = (r: {
+  pointerIconType?: string | null;
+  category?: string | null;
+  aiVerificationStatus?: string | null;
+}): boolean =>
+  r.pointerIconType === 'non-incident' ||
+  (r.category || '').replace(/[\s_-]+/g, '').toLowerCase() === 'nonincident' ||
+  (r.aiVerificationStatus || '').toUpperCase() === 'AI_NON_INCIDENT_FLAGGED';
+
+const AGENCY_PILL_CLASSES: Record<string, string> = {
+  PNP: 'bg-blue-100 text-blue-900 border border-blue-700/30',
+  RHU: 'bg-sky-100 text-sky-900 border border-sky-700/30',
+  FIRE: 'bg-orange-100 text-orange-900 border border-orange-700/30',
+  ALL: 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/30'
+};
+
+const getAgencyVisibilityTokens = (rep: ReportItem): string[] => {
+  if (isNonIncidentReport(rep)) return [];
+  const agencies = resolveIncidentInvolvedAgencies({
+    visibilityScope: rep.visibilityScope,
+    involvedAgencies: rep.involvedAgencies,
+    recommendedAgencyUnit: rep.recommendedAgencyUnit,
+    category: rep.category,
+    title: rep.title,
+    description: rep.note,
+    severity: rep.severity,
+    allocatedUnitCode: rep.allocatedUnitCode
+  });
+  if (agencies.length === 0) return [];
+  return agencies.length === 3 ? ['ALL'] : agencies;
+};
+
 export const AdminDashboard: FC = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState<ReportItem[]>([]);
@@ -309,6 +356,7 @@ export const AdminDashboard: FC = () => {
   const [isAutoDispatchingId, setIsAutoDispatchingId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [deployModalIncident, setDeployModalIncident] = useState<IncidentPinData | null>(null);
 
   // Time horizon dropdown filters for charts
   const [curveTimeHorizon, setCurveTimeHorizon] = useState<string>('24h');
@@ -449,7 +497,7 @@ export const AdminDashboard: FC = () => {
           dispatchPlan.selectedUnit;
 
         if (!chosenRanked) {
-          const noUnitMsg = 'No available units found in range for auto-dispatch.';
+          const noUnitMsg = 'No units in range.';
           setErrorBanner(noUnitMsg);
           showToast(noUnitMsg);
           return;
@@ -465,7 +513,7 @@ export const AdminDashboard: FC = () => {
 
         if (!chosenRanked) {
           const noUnitMsg =
-            dispatchPlan.tacticalAiReasoning || 'No available units found in range for auto-dispatch.';
+            dispatchPlan.tacticalAiReasoning || 'No units in range.';
           setErrorBanner(noUnitMsg);
           showToast(noUnitMsg);
           return;
@@ -499,7 +547,7 @@ export const AdminDashboard: FC = () => {
         })
       );
       showToast(
-        `Auto-Dispatched ${chosenRanked.unit.unitCode} (${chosenRanked.distanceKm} km, ~${chosenRanked.etaMinutes}m ETA) to ${inc.referenceCode || inc.title}.`
+        `Dispatched ${chosenRanked.unit.unitCode} (${chosenRanked.distanceKm} km, ~${chosenRanked.etaMinutes}m)`
       );
       await loadData();
     } catch (err: unknown) {
@@ -535,6 +583,8 @@ export const AdminDashboard: FC = () => {
       type: 'incident' as const,
       category: rep.category,
       severity: rep.severity,
+      ipAddress: rep.submittedIpAddress || undefined,
+      reportedAt: rep.createdAt,
       evidenceUrl: rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : undefined,
       verifiedAt: rep.verifiedAt,
       resolvedAt: rep.resolvedAt,
@@ -544,6 +594,8 @@ export const AdminDashboard: FC = () => {
       closureApprovalMode: rep.closureApprovalMode,
       taggedColleagues: rep.taggedColleagues,
       pointerIconType: rep.pointerIconType ?? undefined,
+      visibilityScope: rep.visibilityScope,
+      involvedAgencies: rep.involvedAgencies,
       isBlurry: Boolean(rep.isBlurry),
       requiresManualVerification: rep.requiresManualVerification,
       gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
@@ -566,6 +618,22 @@ export const AdminDashboard: FC = () => {
       }))
   ], [fixtures, reports, roster]);
 
+  const mapResponders: ResponderMapUnit[] = useMemo(
+    () =>
+      roster
+        .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
+        .map((u) => ({
+          id: u.id,
+          unitCode: u.unitCode,
+          name: `${u.unitCode} - ${u.unitName}`,
+          lat: u.baseLatitude,
+          lng: u.baseLongitude,
+          status: u.status,
+          agency: u.agency
+        })),
+    [roster]
+  );
+
   const { points: chartCurveData, subtitle: curveHorizonSubtitle } = useMemo(
     () => buildTrendSeriesForHorizon(reports, curveTimeHorizon),
     [reports, curveTimeHorizon]
@@ -573,13 +641,10 @@ export const AdminDashboard: FC = () => {
 
   const severityData = useMemo(() => {
     const filtered = filterReportsByTimeHorizon(reports, severityTimeHorizon);
-    const low = filtered.filter((r) => (r.severity || '').toLowerCase() === 'low').length;
-    const med = filtered.filter((r) => (r.severity || '').toLowerCase() === 'medium').length;
-    const high = filtered.filter((r) => (r.severity || '').toLowerCase() === 'high').length;
-    const crit = filtered.filter((r) => {
-      const s = (r.severity || '').toLowerCase();
-      return s === 'critical' || s === 'severe';
-    }).length;
+    const low = filtered.filter((r) => normalizeIncidentSeverity(r.severity) === 'Low').length;
+    const med = filtered.filter((r) => normalizeIncidentSeverity(r.severity) === 'Medium').length;
+    const high = filtered.filter((r) => normalizeIncidentSeverity(r.severity) === 'High').length;
+    const crit = filtered.filter((r) => normalizeIncidentSeverity(r.severity) === 'Critical').length;
 
     return [
       { label: 'Low', value: low, color: '#10b981' },
@@ -765,9 +830,6 @@ export const AdminDashboard: FC = () => {
                 <h3 className="text-base font-black uppercase tracking-wider text-[#670626]">
                   Live GIS Command Map
                 </h3>
-                <p className="text-xs font-mono text-[#A83B4D]">
-                  Katipunan, Zamboanga del Norte (7109)
-                </p>
               </div>
             </div>
             <AdminButton
@@ -785,10 +847,12 @@ export const AdminDashboard: FC = () => {
           <div className="flex-1 w-full min-h-[320px] rounded-xl overflow-hidden border border-[#670626]/20 relative">
             <SatelliteCommandMap
               markers={markers}
+              responders={mapResponders}
               centerLat={KATIPUNAN_BASE_COORDS.latitude}
               centerLng={KATIPUNAN_BASE_COORDS.longitude}
               roleFilter="LDRRMO"
               isMinimap={true}
+              onRequestDeploy={(inc) => setDeployModalIncident(inc)}
               onExpandMap={() => navigate('/admin/strategic-map')}
               className="w-full h-full min-h-[320px]"
             />
@@ -797,7 +861,7 @@ export const AdminDashboard: FC = () => {
           <div className="mt-3 flex items-center justify-between text-xs font-mono text-[#A83B4D]">
             <span className="flex items-center gap-1.5 font-semibold">
               <Crosshair className="w-3.5 h-3.5 text-[#670626]" />
-              Katipunan Municipal Base ({KATIPUNAN_BASE_COORDS.latitude}°N, {KATIPUNAN_BASE_COORDS.longitude}°E)
+              Base ({KATIPUNAN_BASE_COORDS.latitude}°N, {KATIPUNAN_BASE_COORDS.longitude}°E)
             </span>
             <span className="text-[#670626] font-bold">{markers.length} active</span>
           </div>
@@ -904,8 +968,8 @@ export const AdminDashboard: FC = () => {
             {(!autoDispatchOutput || autoDispatchOutput.rankedUnits.length === 0) && (
               <div className={`${CLAY_WELL} p-4 text-center text-xs font-mono text-[#A83B4D]`}>
                 {roster.length === 0
-                  ? 'No responder units registered.'
-                  : 'No active incidents available for unit ranking.'}
+                  ? 'No units in range.'
+                  : 'No active incidents.'}
               </div>
             )}
           </div>
@@ -1011,26 +1075,54 @@ export const AdminDashboard: FC = () => {
                   inc.verifiedAt,
                   inc.resolvedAt
                 );
+                const isNonIncident = isNonIncidentReport(inc);
+                const agencyTokens = getAgencyVisibilityTokens(inc);
+                const needsManualApproval =
+                  isResponderSubmitted(inc) &&
+                  !inc.verifiedAt &&
+                  statusBadge.label === 'Submitted';
 
                 return (
                   <tr key={inc.id || idx} className="hover:bg-[#F7F1EA]/70 transition-colors">
                     <td className="py-3 px-3.5 font-mono font-bold text-[#A83B4D]">{idx + 1}</td>
-                    <td className="py-3 px-3.5 font-semibold text-[#670626] max-w-[210px]">
+                    <td className="py-3 px-3.5 font-semibold text-[#670626] max-w-[230px]">
                       <div className="truncate text-sm font-bold">{inc.title || 'Emergency Call'}</div>
-                      <div className="text-xs font-mono text-[#A83B4D] mt-0.5">{inc.referenceCode || inc.id}</div>
+                      <div className="flex items-center gap-1 flex-wrap mt-0.5">
+                        <span className="text-xs font-mono text-[#A83B4D]">{inc.referenceCode || inc.id}</span>
+                        {agencyTokens.map((tok) => (
+                          <span
+                            key={tok}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                              AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                            }`}
+                          >
+                            {tok}
+                          </span>
+                        ))}
+                        {needsManualApproval && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                            Admin Manual Approval
+                          </span>
+                        )}
+                      </div>
                     </td>
-                    <td className="py-3 px-3.5 font-mono text-xs text-[#670626]">{inc.category || 'General'}</td>
+                    <td className="py-3 px-3.5 font-mono text-xs text-[#670626]">
+                      {isNonIncident ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-bold">
+                          <User className="w-3 h-3" />
+                          Non-Incident
+                        </span>
+                      ) : (
+                        inc.category || 'General'
+                      )}
+                    </td>
                     <td className="py-3 px-3.5">
                       <span
-                        className={`inline-block px-2.5 py-0.5 rounded-md font-mono text-xs font-bold uppercase ${
-                          (inc.severity || '').toLowerCase() === 'critical'
-                            ? 'bg-[#670626] text-[#F7F1EA]'
-                            : (inc.severity || '').toLowerCase() === 'high'
-                            ? 'bg-[#A83B4D] text-[#F7F1EA]'
-                            : 'bg-[#F7F1EA] text-[#670626] border border-[#670626]/25'
-                        }`}
+                        className={`inline-block px-2.5 py-0.5 rounded-md font-mono text-xs font-bold uppercase ${resolveSeverityBadgeClasses(
+                          inc.severity
+                        )}`}
                       >
-                        {inc.severity || 'Medium'}
+                        {normalizeIncidentSeverity(inc.severity)}
                       </span>
                     </td>
                     <td className="py-3 px-3.5">
@@ -1079,7 +1171,7 @@ export const AdminDashboard: FC = () => {
               {topTenIncidents.length === 0 && (
                 <tr>
                   <td colSpan={8} className="text-center py-6 text-sm text-[#A83B4D] font-mono">
-                    No incident records found.
+                    No active incidents.
                   </td>
                 </tr>
               )}
@@ -1094,7 +1186,6 @@ export const AdminDashboard: FC = () => {
           isOpen={isViewAllModalOpen}
           onClose={() => setIsViewAllModalOpen(false)}
           title={`All Incidents (${reports.length})`}
-          subtitle="Katipunan incident feed"
           className="max-w-4xl max-h-[85vh] flex flex-col"
         >
           <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
@@ -1106,16 +1197,28 @@ export const AdminDashboard: FC = () => {
                 inc.verifiedAt,
                 inc.resolvedAt
               );
+              const isNonIncident = isNonIncidentReport(inc);
+              const agencyTokens = getAgencyVisibilityTokens(inc);
               return (
                 <div
                   key={inc.id || i}
                   className={`${CLAY_WELL} p-3.5 flex flex-wrap items-center justify-between gap-2.5`}
                 >
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono text-xs font-bold text-[#A83B4D]">#{i + 1}</span>
                       <h4 className="font-bold text-[#670626] text-sm">{inc.title || 'Incident Record'}</h4>
                       <span className="text-xs font-mono text-[#A83B4D]">({inc.referenceCode || inc.id})</span>
+                      {agencyTokens.map((tok) => (
+                        <span
+                          key={tok}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                            AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                          }`}
+                        >
+                          {tok}
+                        </span>
+                      ))}
                     </div>
                     <p className="text-xs text-[#670626]/80 mt-1">
                       {inc.locationLabel || getKatipunanBarangay(inc.latitude, inc.longitude)}
@@ -1131,18 +1234,23 @@ export const AdminDashboard: FC = () => {
                       </div>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-[#F7F1EA] border border-[#670626]/20 text-[#670626]">
-                      {inc.category || 'Trauma'}
-                    </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {isNonIncident ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-0.5 rounded-md bg-slate-100 border border-slate-300 text-slate-700">
+                        <User className="w-3 h-3" />
+                        Non-Incident
+                      </span>
+                    ) : (
+                      <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-[#F7F1EA] border border-[#670626]/20 text-[#670626]">
+                        {inc.category || 'Trauma'}
+                      </span>
+                    )}
                     <span
-                      className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${
-                        (inc.severity || '').toLowerCase() === 'critical'
-                          ? 'bg-[#670626] text-[#F7F1EA]'
-                          : 'bg-[#A83B4D] text-[#F7F1EA]'
-                      }`}
+                      className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${resolveSeverityBadgeClasses(
+                        inc.severity
+                      )}`}
                     >
-                      {inc.severity || 'Medium'}
+                      {normalizeIncidentSeverity(inc.severity)}
                     </span>
                     <span className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${statusBadge.pillClass}`}>
                       {inc.allocatedUnitCode ? `Dispatched (${inc.allocatedUnitCode})` : statusBadge.label}
@@ -1154,6 +1262,18 @@ export const AdminDashboard: FC = () => {
           </div>
         </AdminModalCard>
       )}
+
+      <DeployRespondersModal
+        isOpen={Boolean(deployModalIncident)}
+        onClose={() => setDeployModalIncident(null)}
+        incident={deployModalIncident}
+        rosterProp={roster}
+        onDeploySuccess={(unit, inc) => {
+          setDeployModalIncident(null);
+          showToast(`Dispatched ${unit.unitCode} to ${inc.id}.`);
+          void loadData();
+        }}
+      />
     </div>
   );
 };

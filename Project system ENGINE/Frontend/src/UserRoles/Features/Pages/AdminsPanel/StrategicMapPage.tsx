@@ -21,7 +21,8 @@ import {
   Radio,
   Flame,
   HeartPulse,
-  Minimize2
+  Minimize2,
+  User
 } from 'lucide-react';
 import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
 import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
@@ -39,6 +40,11 @@ import {
   getKatipunanBarangay
 } from '@/Libs/Map/mapAccuracy';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses,
+  resolveIncidentInvolvedAgencies
+} from '@/Shared/radarPointerCategories';
 import { AdminButton } from './Shared/AdminButton';
 import { CLAY_SURFACE, CLAY_WELL } from './Shared/adminCommandHelpers';
 
@@ -179,6 +185,38 @@ const matchesRosterAgencyFilter = (unitAgency: string | undefined, filterAgency:
   return unitUpper === filterUpper;
 };
 
+const isNonIncidentReport = (r: {
+  pointerIconType?: string | null;
+  category?: string | null;
+  aiVerificationStatus?: string | null;
+}): boolean =>
+  r.pointerIconType === 'non-incident' ||
+  (r.category || '').replace(/[\s_-]+/g, '').toLowerCase() === 'nonincident' ||
+  (r.aiVerificationStatus || '').toUpperCase() === 'AI_NON_INCIDENT_FLAGGED';
+
+const AGENCY_PILL_CLASSES: Record<string, string> = {
+  PNP: 'bg-blue-100 text-blue-900 border border-blue-700/30',
+  RHU: 'bg-sky-100 text-sky-900 border border-sky-700/30',
+  FIRE: 'bg-orange-100 text-orange-900 border border-orange-700/30',
+  ALL: 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/30'
+};
+
+const getAgencyVisibilityTokens = (rep: ReportItem): string[] => {
+  if (isNonIncidentReport(rep)) return [];
+  const agencies = resolveIncidentInvolvedAgencies({
+    visibilityScope: rep.visibilityScope,
+    involvedAgencies: rep.involvedAgencies,
+    recommendedAgencyUnit: rep.recommendedAgencyUnit,
+    category: rep.category,
+    title: rep.title,
+    description: rep.note,
+    severity: rep.severity,
+    allocatedUnitCode: rep.allocatedUnitCode
+  });
+  if (agencies.length === 0) return [];
+  return agencies.length === 3 ? ['ALL'] : agencies;
+};
+
 export const StrategicMapPage: FC = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState<ReportItem[]>([]);
@@ -253,6 +291,8 @@ export const StrategicMapPage: FC = () => {
         closureApprovalMode: rep.closureApprovalMode,
         taggedColleagues: rep.taggedColleagues,
         pointerIconType: rep.pointerIconType ?? undefined,
+        visibilityScope: rep.visibilityScope,
+        involvedAgencies: rep.involvedAgencies,
         isBlurry: Boolean(rep.isBlurry),
         requiresManualVerification: rep.requiresManualVerification,
         gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
@@ -491,19 +531,37 @@ export const StrategicMapPage: FC = () => {
                 </button>
               </div>
               <h3 className="font-bold text-[#670626] text-base truncate">{selectedIncident.title}</h3>
+              <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                {isNonIncidentReport(selectedIncident) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-mono font-bold">
+                    <User className="w-3 h-3" />
+                    Non-Incident
+                  </span>
+                )}
+                {getAgencyVisibilityTokens(selectedIncident).map((tok) => (
+                  <span
+                    key={tok}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                      AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                    }`}
+                  >
+                    {tok}
+                  </span>
+                ))}
+              </div>
               <p className="text-xs text-[#A83B4D] flex items-center gap-1.5 mt-1">
                 <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
                 {selectedIncident.locationLabel || getKatipunanBarangay(selectedIncident.latitude, selectedIncident.longitude)}
               </p>
               <div className="mt-2.5 pt-2.5 border-t border-[#670626]/15 flex items-center justify-between font-mono text-xs">
                 <span className="text-[#A83B4D]">Severity:</span>
-                <span className="px-2 py-0.5 rounded font-bold uppercase bg-[#670626] text-[#F7F1EA]">
-                  {selectedIncident.severity}
+                <span className={`px-2 py-0.5 rounded font-bold uppercase ${resolveSeverityBadgeClasses(selectedIncident.severity)}`}>
+                  {normalizeIncidentSeverity(selectedIncident.severity)}
                 </span>
               </div>
               {selectedIncident.requiresManualVerification && (
                 <div className="mt-2 p-2 rounded-lg bg-[#E9D9D0] border border-[#670626]/25 text-xs text-[#670626] font-mono">
-                  Low clarity — review needed
+                  Blurry — review needed
                 </div>
               )}
               <div className="mt-2.5 pt-2.5 border-t border-[#670626]/15">
@@ -524,7 +582,7 @@ export const StrategicMapPage: FC = () => {
                     </div>
                   ))}
                   {rankedUnitsForSelectedIncident.length === 0 && (
-                    <p className="text-[#A83B4D] text-xs">No active units in GPS range.</p>
+                    <p className="text-[#A83B4D] text-xs">No units in range.</p>
                   )}
                 </div>
               </div>
@@ -605,6 +663,8 @@ export const StrategicMapPage: FC = () => {
               {reports.map((r) => {
                 const nearest = findNearestResponderUnit(r.latitude, r.longitude, roster);
                 const isSelected = selectedIncident?.id === r.id;
+                const isNonIncident = isNonIncidentReport(r);
+                const agencyTokens = getAgencyVisibilityTokens(r);
                 return (
                   <div
                     key={r.id}
@@ -624,9 +684,29 @@ export const StrategicMapPage: FC = () => {
                           isSelected ? 'bg-[#F7F1EA] text-[#670626]' : 'bg-[#670626] text-[#F7F1EA]'
                         }`}
                       >
-                        {r.severity}
+                        {normalizeIncidentSeverity(r.severity)}
                       </span>
                     </div>
+                    {(isNonIncident || agencyTokens.length > 0) && (
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {isNonIncident && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[10px] font-mono font-bold">
+                            <User className="w-2.5 h-2.5" />
+                            Non-Incident
+                          </span>
+                        )}
+                        {agencyTokens.map((tok) => (
+                          <span
+                            key={tok}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                              AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                            }`}
+                          >
+                            {tok}
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     <div className={`text-xs truncate ${isSelected ? 'text-[#E9D9D0]' : 'text-[#A83B4D]'}`}>
                       {r.locationLabel || getKatipunanBarangay(r.latitude, r.longitude)}
@@ -667,28 +747,28 @@ export const StrategicMapPage: FC = () => {
               <div className={`${CLAY_WELL} flex items-center justify-between p-2.5`}>
                 <span className="flex items-center gap-1.5 font-semibold">
                   <Radio className="w-3.5 h-3.5 text-emerald-700" />
-                  Unit Readiness Status
+                  Units Ready
                 </span>
                 <span className="font-mono text-emerald-800 font-black">
-                  {activeResponders.length} UNITS READY
+                  {activeResponders.length} READY
                 </span>
               </div>
               <div className={`${CLAY_WELL} flex items-center justify-between p-2.5`}>
                 <span className="flex items-center gap-1.5 font-semibold">
                   <Activity className="w-3.5 h-3.5 text-[#670626]" />
-                  Citizen Incident Ingestion
+                  Incidents
                 </span>
                 <span className="font-mono text-[#670626] font-black">
-                  {reports.length} RECEIVED
+                  {reports.length} TOTAL
                 </span>
               </div>
               <div className={`${CLAY_WELL} flex items-center justify-between p-2.5`}>
                 <span className="flex items-center gap-1.5 font-semibold">
                   <Clock className="w-3.5 h-3.5 text-[#A83B4D]" />
-                  Unallocated Beacons
+                  Unallocated
                 </span>
                 <span className="font-mono font-black text-[#670626]">
-                  {unallocatedQueue.length > 0 ? `${unallocatedQueue.length} AWAITING DISPATCH` : 'ALL ALLOCATED'}
+                  {unallocatedQueue.length > 0 ? `${unallocatedQueue.length} PENDING` : 'NONE'}
                 </span>
               </div>
             </div>

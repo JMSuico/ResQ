@@ -3,6 +3,7 @@
 // Zero emojis.
 
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
@@ -88,6 +89,7 @@ public class ReportService(
             !string.IsNullOrWhiteSpace(request.ClaudeSituationSummary) ||
             !string.IsNullOrWhiteSpace(request.PointerIconType);
 
+        string? normalizedCaptureSource = NormalizeCaptureSource(request.CaptureSource);
         if (!string.IsNullOrWhiteSpace(request.ImageDataUrl) &&
             (!hasCompletePreAnalyzedFields || incidentAutoApprovalStrategy is not null))
         {
@@ -97,9 +99,36 @@ public class ReportService(
                     TitleHint: sanitizedTitle,
                     NoteHint: sanitizedNote,
                     CategoryHint: safeCategory.ToString(),
-                    CaptureSource: NormalizeCaptureSource(request.CaptureSource)),
+                    CaptureSource: normalizedCaptureSource),
                 ct);
         }
+
+        if (aiAnalysis is not null && aiAnalysis.IsGenuineIncident)
+        {
+            if (Enum.TryParse<IncidentCategory>(aiAnalysis.DetectedCategory, ignoreCase: true, out var aiCategory) &&
+                Enum.IsDefined(aiCategory))
+            {
+                safeCategory = aiCategory;
+            }
+            else if (ClaudeHaikuIncidentVisionStrategy.TryParseIncidentCategoryLabel(aiAnalysis.DetectedCategory, out var mappedAiCategory))
+            {
+                safeCategory = mappedAiCategory;
+            }
+
+            if (Enum.TryParse<IncidentSeverity>(aiAnalysis.RecommendedSeverity, ignoreCase: true, out var aiSeverity) &&
+                Enum.IsDefined(aiSeverity))
+            {
+                safeSeverity = aiSeverity;
+            }
+        }
+
+        bool isNonIncidentAi =
+            (aiAnalysis is not null &&
+             (!aiAnalysis.IsGenuineIncident ||
+              ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(aiAnalysis.DetectedCategory))) ||
+            (aiAnalysis is null &&
+             !string.IsNullOrWhiteSpace(request.ClaudeIncidentCategory) &&
+             ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(request.ClaudeIncidentCategory));
 
         bool preferServerAnalysis = incidentAutoApprovalStrategy is not null && aiAnalysis is not null;
 
@@ -124,11 +153,13 @@ public class ReportService(
                 ? aiAnalysis!.ClaudeModelUsed
                 : (request.ClaudeModelUsed ?? aiAnalysis?.ClaudeModelUsed),
             64);
-        string? claudeIncidentCategory = SanitizeOptionalField(
-            preferServerAnalysis
-                ? aiAnalysis!.DetectedCategory
-                : (request.ClaudeIncidentCategory ?? aiAnalysis?.DetectedCategory ?? safeCategory.ToString()),
-            64);
+        string? claudeIncidentCategory = isNonIncidentAi
+            ? "NonIncident"
+            : SanitizeOptionalField(
+                preferServerAnalysis
+                    ? aiAnalysis!.DetectedCategory
+                    : (request.ClaudeIncidentCategory ?? aiAnalysis?.DetectedCategory ?? safeCategory.ToString()),
+                64);
         string? claudeSituationSummary = SanitizeOptionalField(
             preferServerAnalysis
                 ? aiAnalysis!.SituationDescription
@@ -148,22 +179,29 @@ public class ReportService(
         string? rawPointerIcon = preferServerAnalysis
             ? aiAnalysis!.PointerIconType
             : (request.PointerIconType ?? aiAnalysis?.PointerIconType);
-        string resolvedPointerIcon = isOnlineClaudeAnalysis
-            ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(
-                rawPointerIcon,
-                claudeIncidentCategory ?? safeCategory.ToString())
-            : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
-                claudeIncidentCategory ?? safeCategory.ToString(),
-                sanitizedTitle,
-                sanitizedNote,
-                rawPointerIcon);
-        string pointerIconType = SanitizeOptionalField(resolvedPointerIcon, 40)
-            ?? ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
-                safeCategory.ToString(),
-                sanitizedTitle,
-                sanitizedNote);
+        string resolvedPointerIcon = isNonIncidentAi
+            ? "non-incident"
+            : (isOnlineClaudeAnalysis
+                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(
+                    rawPointerIcon,
+                    claudeIncidentCategory ?? safeCategory.ToString())
+                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                    claudeIncidentCategory ?? safeCategory.ToString(),
+                    sanitizedTitle,
+                    sanitizedNote,
+                    rawPointerIcon));
+        string pointerIconType = isNonIncidentAi
+            ? "non-incident"
+            : (SanitizeOptionalField(resolvedPointerIcon, 40)
+                ?? ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                    safeCategory.ToString(),
+                    sanitizedTitle,
+                    sanitizedNote));
 
-        IncidentAutoApprovalDecision? autoDecision = incidentAutoApprovalStrategy is not null && !string.IsNullOrWhiteSpace(imagePath)
+        bool isResponderReporter = reporter?.Role == UserRole.Responder;
+        IncidentAutoApprovalDecision? autoDecision = !isResponderReporter &&
+                                                     incidentAutoApprovalStrategy is not null &&
+                                                     !string.IsNullOrWhiteSpace(imagePath)
             ? incidentAutoApprovalStrategy.Evaluate(new IncidentAutoApprovalContext(
                 HasImage: true,
                 IsBlurry: request.IsBlurry ?? false,
@@ -179,10 +217,12 @@ public class ReportService(
                 ClaudeUncertaintyNotes: claudeUncertaintyNotes))
             : null;
 
-        bool aiAutoApproved = autoDecision?.AutoApproved ?? false;
-        string aiVerificationStatus = autoDecision?.AiVerificationStatus ?? "AWAITING_MANUAL_REVIEW";
+        bool aiAutoApproved = !isResponderReporter && (autoDecision?.AutoApproved ?? false);
+        string aiVerificationStatus = isResponderReporter
+            ? "AWAITING_ADMIN_MANUAL_APPROVAL"
+            : (autoDecision?.AiVerificationStatus ?? "AWAITING_MANUAL_REVIEW");
 
-        string? aiAnalysisJson = (aiAnalysis is not null || hasAnyPreAnalyzedField || autoDecision is not null)
+        string? aiAnalysisJson = (aiAnalysis is not null || hasAnyPreAnalyzedField || autoDecision is not null || isResponderReporter)
             ? SerializeAiAnalysisJson(
                 roboflowModelId,
                 roboflowPrediction,
@@ -199,7 +239,31 @@ public class ReportService(
             : null;
 
         string refCode = $"RESQ-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..22].ToUpperInvariant();
-        string recommendedAgency = Truncate(DetermineRecommendedAgency(safeCategory, safeSeverity, sanitizedTitle, sanitizedNote), 50);
+        string? explicitRequestedAgency = await ResolveExplicitRequestedAgencyLabelAsync(
+            request.RequestedResponderAgencies,
+            request.RequestedResponderUnitIds,
+            ct);
+        if (string.IsNullOrWhiteSpace(explicitRequestedAgency) &&
+            !isNonIncidentAi &&
+            request.VisibilityScope.HasValue &&
+            request.VisibilityScope.Value != ResponderVisibilityScope.UnassignedOrAdminOnly)
+        {
+            explicitRequestedAgency = FormatAgencyLabelFromScope(request.VisibilityScope.Value);
+        }
+
+        string recommendedAgency = isNonIncidentAi
+            ? "LDRRMO Triage (Non-Incident)"
+            : Truncate(
+                !string.IsNullOrWhiteSpace(explicitRequestedAgency)
+                    ? explicitRequestedAgency
+                    : (aiAnalysis is not null &&
+                       aiAnalysis.IsGenuineIncident &&
+                       !string.IsNullOrWhiteSpace(aiAnalysis.RecommendedAgencyUnit) &&
+                       !aiAnalysis.RecommendedAgencyUnit.Contains("Non-Incident", StringComparison.OrdinalIgnoreCase) &&
+                       !aiAnalysis.RecommendedAgencyUnit.Contains("NonIncident", StringComparison.OrdinalIgnoreCase)
+                        ? aiAnalysis.RecommendedAgencyUnit
+                        : DetermineRecommendedAgency(safeCategory, safeSeverity, sanitizedTitle, sanitizedNote)),
+                50);
 
         string? sanitizedIp = SanitizeOptionalField(submittedIpAddress, 64);
         string? sanitizedContact = SanitizeOptionalField(request.ReporterContactNumber, 40);
@@ -223,7 +287,7 @@ public class ReportService(
             GpsAccuracyMeters = request.GpsAccuracyMeters,
             IsHardwareGeolocated = request.IsHardwareGeolocated ?? false,
             IsBlurry = request.IsBlurry ?? false,
-            RequiresManualVerification = !aiAutoApproved,
+            RequiresManualVerification = isResponderReporter || !aiAutoApproved,
             RecommendedAgencyUnit = recommendedAgency,
             LocationLabel = sanitizedLocationLabel,
             ImageCapturePath = imagePath,
@@ -239,10 +303,13 @@ public class ReportService(
             ClaudeVisibleHazards = claudeVisibleHazards,
             ClaudeUncertaintyNotes = claudeUncertaintyNotes,
             PointerIconType = pointerIconType,
-            CaptureSource = NormalizeCaptureSource(request.CaptureSource),
+            CaptureSource = normalizedCaptureSource,
             AiAnalysisJson = aiAnalysisJson,
             TaggedColleaguesJson = taggedColleagues.Count > 0 ? JsonSerializer.Serialize(taggedColleagues) : null
         };
+        report.VisibilityScope = isNonIncidentAi
+            ? ResponderVisibilityScope.UnassignedOrAdminOnly
+            : ResolveEffectiveVisibilityScope(report, request.RequestedResponderAgencies, explicitScope: request.VisibilityScope);
 
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? tx =
             db is not null && db.Database.IsRelational()
@@ -292,7 +359,11 @@ public class ReportService(
 
         if (aiAutoApproved)
         {
-            report = await TryAutoDispatchOnAiApprovalAsync(report, ct);
+            report = await TryAutoDispatchOnAiApprovalAsync(
+                report,
+                request.RequestedResponderAgencies,
+                request.RequestedResponderUnitIds,
+                ct);
         }
 
         return MapToResponse(report);
@@ -313,6 +384,16 @@ public class ReportService(
                 Message: "Report not found.",
                 Report: null,
                 NotFound: true);
+        }
+
+        if (report.ReporterRole == UserRole.Responder)
+        {
+            return new AiAutoApproveReportResult(
+                AutoApproved: false,
+                Status: report.Status,
+                AiVerificationStatus: "ADMIN_MANUAL_APPROVAL_REQUIRED",
+                Message: "Responder-submitted reports require manual LDRRMO Admin approval.",
+                Report: MapToResponse(report));
         }
 
         if (report.Status != ReportStatus.Reported)
@@ -381,31 +462,63 @@ public class ReportService(
             ClaudeSituationSummary: analysis.SituationDescription,
             ClaudeUncertaintyNotes: analysis.UncertaintyNotes));
 
+        bool analysisIsNonIncident =
+            !analysis.IsGenuineIncident ||
+            ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(analysis.DetectedCategory);
+
         report.RoboflowModelId = analysis.RoboflowModelId;
         report.RoboflowPrediction = SanitizeOptionalField(analysis.RoboflowPrediction, 64);
         report.RoboflowConfidence = analysis.RoboflowConfidence;
         report.RoboflowNeedsReview = analysis.RoboflowNeedsReview;
         report.ClaudeModelUsed = SanitizeOptionalField(analysis.ClaudeModelUsed, 64);
-        report.ClaudeIncidentCategory = SanitizeOptionalField(analysis.DetectedCategory, 64);
+        report.ClaudeIncidentCategory = analysisIsNonIncident
+            ? "NonIncident"
+            : SanitizeOptionalField(analysis.DetectedCategory, 64);
         report.ClaudeSituationSummary = SanitizeOptionalField(analysis.SituationDescription, 1000);
         report.ClaudeVisibleHazards = SanitizeOptionalField(analysis.VisibleHazards, 600);
         report.ClaudeUncertaintyNotes = SanitizeOptionalField(analysis.UncertaintyNotes, 600);
-        report.PointerIconType = SanitizeOptionalField(
-            analysis.ClaudeRanOnline
-                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(analysis.PointerIconType, analysis.DetectedCategory)
-                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+        report.PointerIconType = analysisIsNonIncident
+            ? "non-incident"
+            : (SanitizeOptionalField(
+                analysis.ClaudeRanOnline
+                    ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(analysis.PointerIconType, analysis.DetectedCategory)
+                    : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                        analysis.DetectedCategory,
+                        report.Title,
+                        report.Note,
+                        analysis.PointerIconType),
+                40) ?? ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
                     analysis.DetectedCategory,
                     report.Title,
-                    report.Note,
-                    analysis.PointerIconType),
-            40) ?? ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
-                analysis.DetectedCategory,
-                report.Title,
-                report.Note);
+                    report.Note));
 
-        if (analysis.IsGenuineIncident && !string.IsNullOrWhiteSpace(analysis.RecommendedAgencyUnit))
+        if (analysisIsNonIncident)
         {
-            report.RecommendedAgencyUnit = Truncate(analysis.RecommendedAgencyUnit, 50);
+            report.RecommendedAgencyUnit = "LDRRMO Triage (Non-Incident)";
+        }
+        else
+        {
+            if (Enum.TryParse<IncidentCategory>(analysis.DetectedCategory, ignoreCase: true, out var upgradedCategory) &&
+                Enum.IsDefined(upgradedCategory))
+            {
+                report.Category = upgradedCategory;
+            }
+            else if (ClaudeHaikuIncidentVisionStrategy.TryParseIncidentCategoryLabel(analysis.DetectedCategory, out var mappedUpgradedCategory))
+            {
+                report.Category = mappedUpgradedCategory;
+            }
+
+            if (Enum.TryParse<IncidentSeverity>(analysis.RecommendedSeverity, ignoreCase: true, out var upgradedSeverity) &&
+                Enum.IsDefined(upgradedSeverity))
+            {
+                report.Severity = upgradedSeverity;
+            }
+
+            if (!string.IsNullOrWhiteSpace(analysis.RecommendedAgencyUnit) &&
+                !analysis.RecommendedAgencyUnit.Contains("Non-Incident", StringComparison.OrdinalIgnoreCase))
+            {
+                report.RecommendedAgencyUnit = Truncate(analysis.RecommendedAgencyUnit, 50);
+            }
         }
 
         if (decision.AutoApproved)
@@ -432,6 +545,10 @@ public class ReportService(
             report.PointerIconType,
             decision.AiVerificationStatus,
             decision.AutoApproved);
+
+        report.VisibilityScope = analysisIsNonIncident
+            ? ResponderVisibilityScope.UnassignedOrAdminOnly
+            : ResolveEffectiveVisibilityScope(report);
 
         await reportRepo.UpdateAsync(report, ct);
         if (decision.AutoApproved && alertRepo is not null)
@@ -466,6 +583,12 @@ public class ReportService(
 
     public async Task<List<ReportResponse>> GetAgencyReportsAsync(ResponderUnitType agency, CancellationToken ct = default) =>
         await MapReportsWithFeedbackAsync(await reportRepo.GetByUnitAgencyAsync(agency, ct), ct);
+
+    public async Task<List<ReportResponse>> GetScopedReportsForResponderAsync(ResponderUnitType agency, CancellationToken ct = default) =>
+        await MapReportsWithFeedbackAsync(await reportRepo.GetVisibleToResponderAsync(agency, ct), ct);
+
+    public async Task<List<ReportResponse>> GetReportsForCivilianAsync(Guid reporterId, CancellationToken ct = default) =>
+        await MapReportsWithFeedbackAsync(await reportRepo.GetVisibleToCivilianAsync(reporterId, ct), ct);
 
     public async Task<string?> GetReportImagePathAsync(Guid reportId, CancellationToken ct = default) =>
         (await reportRepo.GetByIdAsync(reportId, ct))?.ImageCapturePath;
@@ -636,7 +759,8 @@ public class ReportService(
             ? actorUnit.ToString()
             : report.AllocatedUnitCode ?? report.RecommendedAgencyUnit ?? "LDRRMO";
 
-        IncidentClosureAiEvaluation eval = request.TriggerAiAutoApprove && closureAiStrategy is not null
+        bool isResponderSubmission = actorRole == UserRole.Responder;
+        IncidentClosureAiEvaluation eval = !isResponderSubmission && request.TriggerAiAutoApprove && closureAiStrategy is not null
             ? await closureAiStrategy.EvaluateClosureEvidenceAsync(
                 new IncidentClosureAiInput(
                     ImageDataUrl: request.ImageDataUrl,
@@ -651,8 +775,10 @@ public class ReportService(
                 EvidenceCategory: "FieldClosureEvidence",
                 AutoApproved: false,
                 Confidence: 0.0,
-                Reasoning: "Manual command review requested.",
-                ModelUsed: "manual-review",
+                Reasoning: isResponderSubmission
+                    ? "Responder closure evidence submitted; awaiting manual LDRRMO Admin approval."
+                    : "Manual command review requested.",
+                ModelUsed: isResponderSubmission ? "manual-admin-approval-required" : "manual-review",
                 RanOnline: false);
 
         string resolvedUploader = !string.IsNullOrWhiteSpace(actorName)
@@ -662,23 +788,50 @@ public class ReportService(
                 : "Operational Responder");
 
         DateTime now = DateTime.UtcNow;
-        bool requestedInProgress = string.Equals(request.RequestedOutcome?.Trim(), "InProgress", StringComparison.OrdinalIgnoreCase);
-        bool allowFallbackInProgress = requestedInProgress &&
-            (!request.TriggerAiAutoApprove ||
-             closureAiStrategy is null ||
-             (!eval.RanOnline && !string.Equals(eval.Verdict, "Rejected", StringComparison.OrdinalIgnoreCase)));
+        bool promotedToResolved = false;
 
-        bool promotedToResolved = await ApplyClosureEvaluationToReportAsync(report, eval, actorUserId, request.Notes, taggedColleagues, now, ct);
-        if (!promotedToResolved && allowFallbackInProgress && report.Status != ReportStatus.InProgress)
+        if (isResponderSubmission)
         {
+            string? sanitizedSummary = SanitizeOptionalField(request.Notes, 1000);
+            if (!string.IsNullOrWhiteSpace(sanitizedSummary))
+            {
+                report.ClosureSummary = sanitizedSummary;
+            }
+
+            if (taggedColleagues is { Count: > 0 })
+            {
+                report.TaggedColleaguesJson = JsonSerializer.Serialize(taggedColleagues);
+            }
+
             report.Status = ReportStatus.InProgress;
             report.ResolvedAt = null;
-            report.ClosureApprovalMode = "RESPONDER_WORKING_PROGRESS";
+            report.ClosedAt = null;
+            report.RequiresManualVerification = true;
+            report.ClosureApprovalMode = "AWAITING_ADMIN_MANUAL_APPROVAL";
+        }
+        else
+        {
+            bool requestedInProgress = string.Equals(request.RequestedOutcome?.Trim(), "InProgress", StringComparison.OrdinalIgnoreCase);
+            bool allowFallbackInProgress = requestedInProgress &&
+                (!request.TriggerAiAutoApprove ||
+                 closureAiStrategy is null ||
+                 (!eval.RanOnline && !string.Equals(eval.Verdict, "Rejected", StringComparison.OrdinalIgnoreCase)));
+
+            promotedToResolved = await ApplyClosureEvaluationToReportAsync(report, eval, actorUserId, request.Notes, taggedColleagues, now, ct);
+            if (!promotedToResolved && allowFallbackInProgress && report.Status != ReportStatus.InProgress)
+            {
+                report.Status = ReportStatus.InProgress;
+                report.ResolvedAt = null;
+                report.ClosureApprovalMode = "RESPONDER_WORKING_PROGRESS";
+            }
         }
 
         string colleagueIdsJson = JsonSerializer.Serialize(taggedColleagues.Select(c => c.UserId).ToList());
         string colleagueNamesJson = JsonSerializer.Serialize(taggedColleagues.Select(c => c.FullName).ToList());
-        string safeOutcome = (eval.Verdict ?? "ManualReviewRequired").Length > 40 ? eval.Verdict![..40] : (eval.Verdict ?? "ManualReviewRequired");
+        string safeOutcome = isResponderSubmission
+            ? "InProgress"
+            : ((eval.Verdict ?? "ManualReviewRequired").Length > 40 ? eval.Verdict![..40] : (eval.Verdict ?? "ManualReviewRequired"));
+        string safeVerdict = (eval.Verdict ?? "ManualReviewRequired").Length > 40 ? eval.Verdict![..40] : (eval.Verdict ?? "ManualReviewRequired");
         string safeReasoning = (eval.Reasoning ?? string.Empty).Length > 1000 ? eval.Reasoning![..1000] : (eval.Reasoning ?? string.Empty);
 
         var evidence = new ReportEvidenceRecord
@@ -691,12 +844,12 @@ public class ReportService(
             UploadedByName = resolvedUploader.Length > 150 ? resolvedUploader[..150] : resolvedUploader,
             CreatedAtUtc = now,
             ClosureOutcome = safeOutcome,
-            AiVerdict = safeOutcome,
+            AiVerdict = safeVerdict,
             AiReasoning = safeReasoning,
             TaggedColleagueUserIdsJson = taggedColleagues.Count > 0 ? colleagueIdsJson : null,
             TaggedColleagueNamesJson = taggedColleagues.Count > 0 ? colleagueNamesJson : null,
-            ApprovedByUserId = promotedToResolved && actorUserId != Guid.Empty ? actorUserId : null,
-            ApprovedAtUtc = promotedToResolved ? now : null
+            ApprovedByUserId = !isResponderSubmission && promotedToResolved && actorUserId != Guid.Empty ? actorUserId : null,
+            ApprovedAtUtc = !isResponderSubmission && promotedToResolved ? now : null
         };
 
         await db.ReportEvidences.AddAsync(evidence, ct);
@@ -709,21 +862,23 @@ public class ReportService(
         await AppendAuditLogAsync(
             actorUserId,
             "REPORT_CLOSURE_EVIDENCE_SUBMITTED",
-            $"Report: {report.ReferenceCode}, Verdict: {eval.Verdict}, AutoApproved: {eval.AutoApproved}, Mode: {report.ClosureApprovalMode}, Status: {report.Status}, Colleagues: {taggedColleagues.Count}",
+            $"Report: {report.ReferenceCode}, Verdict: {eval.Verdict}, AutoApproved: {!isResponderSubmission && eval.AutoApproved}, Mode: {report.ClosureApprovalMode}, Status: {report.Status}, Colleagues: {taggedColleagues.Count}",
             ct);
 
-        string message = promotedToResolved
-            ? "Closure evidence verified by AI; incident resolved."
-            : report.Status == ReportStatus.InProgress
-                ? "Progress evidence recorded; incident marked InProgress."
-                : "Closure evidence recorded; awaiting manual LDRRMO approval.";
+        string message = isResponderSubmission
+            ? "Closure evidence recorded; awaiting manual LDRRMO Admin approval."
+            : (promotedToResolved
+                ? "Closure evidence verified by AI; incident resolved."
+                : report.Status == ReportStatus.InProgress
+                    ? "Progress evidence recorded; incident marked InProgress."
+                    : "Closure evidence recorded; awaiting manual LDRRMO approval.");
 
         return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
             Success: true,
             Message: message,
             Verdict: eval.Verdict ?? "ManualReviewRequired",
-            AutoApproved: eval.AutoApproved,
-            ApprovalMode: report.ClosureApprovalMode ?? "AWAITING_MANUAL_APPROVE",
+            AutoApproved: !isResponderSubmission && eval.AutoApproved,
+            ApprovalMode: report.ClosureApprovalMode ?? "AWAITING_ADMIN_MANUAL_APPROVAL",
             ReportStatus: report.Status,
             AiReasoning: eval.Reasoning ?? string.Empty,
             ModelUsed: eval.ModelUsed ?? "unknown",
@@ -755,107 +910,6 @@ public class ReportService(
             .FirstOrDefaultAsync(ct);
 
         DateTime now = DateTime.UtcNow;
-
-        if (request.UseAi)
-        {
-            string? imageFilePath = latestEvidence is not null &&
-                                    !string.IsNullOrWhiteSpace(latestEvidence.FilePath) &&
-                                    CaptureStorageHelper.IsPathWithinAllowedRoots(latestEvidence.FilePath) &&
-                                    File.Exists(latestEvidence.FilePath)
-                ? latestEvidence.FilePath
-                : (!string.IsNullOrWhiteSpace(report.ImageCapturePath) &&
-                   CaptureStorageHelper.IsPathWithinAllowedRoots(report.ImageCapturePath) &&
-                   File.Exists(report.ImageCapturePath)
-                    ? report.ImageCapturePath
-                    : null);
-
-            if (string.IsNullOrWhiteSpace(imageFilePath))
-            {
-                return (false, false, false, "Photo evidence is required for AI closure verification.", null);
-            }
-
-            if (closureAiStrategy is null)
-                return (false, false, false, "AI closure verification strategy is unavailable.", null);
-
-            var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(imageFilePath, ct);
-            if (bytes.Length == 0)
-                return (false, false, false, "Photo evidence is required for AI closure verification.", null);
-
-            string dataUrl = $"data:{contentType};base64,{Convert.ToBase64String(bytes)}";
-            string unitLabel = report.AllocatedUnitCode ?? report.RecommendedAgencyUnit ?? "LDRRMO";
-
-            IncidentClosureAiEvaluation eval = await closureAiStrategy.EvaluateClosureEvidenceAsync(
-                new IncidentClosureAiInput(
-                    ImageDataUrl: dataUrl,
-                    Notes: request.AdminNote ?? latestEvidence?.Caption,
-                    RequestedOutcome: request.TargetStatus == ReportStatus.InProgress ? "InProgress" : "Done",
-                    IncidentTitle: report.Title,
-                    IncidentCategory: report.Category.ToString(),
-                    ResponderUnit: unitLabel),
-                ct);
-
-            bool promoted = await ApplyClosureEvaluationToReportAsync(report, eval, actorUserId, request.AdminNote, null, now, ct);
-
-            string safeOutcome = (eval.Verdict ?? "ManualReviewRequired").Length > 40 ? eval.Verdict![..40] : (eval.Verdict ?? "ManualReviewRequired");
-            string safeReasoning = (eval.Reasoning ?? string.Empty).Length > 1000 ? eval.Reasoning![..1000] : (eval.Reasoning ?? string.Empty);
-
-            if (latestEvidence is not null)
-            {
-                latestEvidence.ClosureOutcome = safeOutcome;
-                latestEvidence.AiVerdict = safeOutcome;
-                latestEvidence.AiReasoning = safeReasoning;
-                if (promoted)
-                {
-                    latestEvidence.ApprovedByUserId = actorUserId != Guid.Empty ? actorUserId : null;
-                    latestEvidence.ApprovedAtUtc = now;
-                }
-            }
-
-            await reportRepo.UpdateAsync(report, ct);
-            if ((promoted || report.Status == ReportStatus.InProgress) && alertRepo is not null)
-            {
-                await alertRepo.ResetReadStatesForReportAsync(report.Id, ct);
-            }
-
-            await AppendAuditLogAsync(
-                actorUserId,
-                "REPORT_CLOSURE_AI_VERIFIED",
-                $"Report: {report.ReferenceCode}, Verdict: {eval.Verdict}, AutoApproved: {eval.AutoApproved}, Status: {report.Status}",
-                ct);
-
-            ReportEvidenceResponse aiEvidenceResponse = latestEvidence is not null
-                ? MapToEvidenceResponse(latestEvidence)
-                : new ReportEvidenceResponse(
-                    Guid.Empty,
-                    report.Id,
-                    $"/api/reports/{report.Id}/image",
-                    "image",
-                    report.ClosureSummary ?? string.Empty,
-                    !string.IsNullOrWhiteSpace(actorName) ? InputSanitizer.Sanitize(actorName) : "LDRRMO Command",
-                    now,
-                    safeOutcome,
-                    safeOutcome,
-                    safeReasoning,
-                    DeserializeTaggedColleagues(report.TaggedColleaguesJson),
-                    promoted && actorUserId != Guid.Empty ? actorUserId : null,
-                    promoted ? now : null);
-
-            return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
-                Success: true,
-                Message: promoted
-                    ? "Latest closure evidence verified by AI; incident resolved."
-                    : string.Equals(eval.Verdict, "InProgress", StringComparison.OrdinalIgnoreCase)
-                        ? "Latest evidence indicates ongoing work; incident marked InProgress."
-                        : "AI could not auto-approve closure; manual LDRRMO approval required.",
-                Verdict: eval.Verdict ?? "ManualReviewRequired",
-                AutoApproved: eval.AutoApproved,
-                ApprovalMode: report.ClosureApprovalMode ?? "AWAITING_MANUAL_APPROVE",
-                ReportStatus: report.Status,
-                AiReasoning: eval.Reasoning ?? string.Empty,
-                ModelUsed: eval.ModelUsed ?? "unknown",
-                Report: MapToResponse(report),
-                Evidence: aiEvidenceResponse));
-        }
 
         ReportStatus targetStatus = request.TargetStatus is ReportStatus.InProgress or ReportStatus.Closed or ReportStatus.Resolved
             ? request.TargetStatus
@@ -1269,6 +1323,26 @@ public class ReportService(
     private static ReportResponse MapToResponse(Report r, int? feedbackRating = null, string? feedbackComment = null)
     {
         var (aiAutoApproved, aiVerificationStatus) = ExtractAiApprovalMetadata(r);
+        bool isNonIncidentReport =
+            (!string.IsNullOrWhiteSpace(r.ClaudeIncidentCategory) &&
+             ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(r.ClaudeIncidentCategory)) ||
+            string.Equals(r.PointerIconType?.Trim(), "non-incident", StringComparison.OrdinalIgnoreCase);
+
+        string resolvedIcon = isNonIncidentReport
+            ? "non-incident"
+            : (!string.IsNullOrWhiteSpace(r.ClaudeModelUsed) && !string.IsNullOrWhiteSpace(r.PointerIconType)
+                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(
+                    r.PointerIconType,
+                    r.ClaudeIncidentCategory ?? (Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident).ToString())
+                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                    r.ClaudeIncidentCategory ?? (Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident).ToString(),
+                    r.Title,
+                    r.Note,
+                    r.PointerIconType));
+
+        ResponderVisibilityScope visibilityScope = ResolveEffectiveVisibilityScope(r);
+        List<string> involvedAgencies = ToInvolvedAgencies(visibilityScope);
+
         return new(
             r.Id,
             r.ReferenceCode,
@@ -1310,11 +1384,7 @@ public class ReportService(
             r.ClaudeSituationSummary,
             r.ClaudeVisibleHazards,
             r.ClaudeUncertaintyNotes,
-            ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
-                r.ClaudeIncidentCategory ?? (Enum.IsDefined(r.Category) ? r.Category : IncidentCategory.VehicularAccident).ToString(),
-                r.Title,
-                r.Note,
-                r.PointerIconType),
+            resolvedIcon,
             aiAutoApproved,
             aiVerificationStatus,
             feedbackRating,
@@ -1323,11 +1393,306 @@ public class ReportService(
             r.ClosureSummary,
             r.ClosureApprovalMode,
             DeserializeTaggedColleagues(r.TaggedColleaguesJson),
-            r.CaptureSource
+            r.CaptureSource,
+            visibilityScope,
+            involvedAgencies
         );
     }
 
-    private async Task<Report> TryAutoDispatchOnAiApprovalAsync(Report report, CancellationToken ct)
+    private static readonly Regex ExplicitMedicTokenRegex = new(
+        @"\b(?:rhu|medic(?:al)?|ems|ambulance|hospital|health)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex ExplicitFireTokenRegex = new(
+        @"\b(?:fire|bfp|firefighter)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex ExplicitPnpTokenRegex = new(
+        @"\b(?:pnp|police|security|patrol)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex MentionMedicRegex = new(
+        @"(?<!\bno\s)(?<!\bno\s+visible\s)(?<!\bwithout\s)\b(?:rhu|medic(?:al)?|ambulance|ems|injur(?:y|ies|ed)|bleed(?:ing)?|unconscious|casualt(?:y|ies)|patient|hospital|first[\s-]+aid|paramedic|fracture|cardiac|stroke)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex MentionFireRegex = new(
+        @"(?<!\bno\s)(?<!\bno\s+visible\s)(?<!\bwithout\s)\b(?:fire|bfp|flames?|burning|smoke|explosion|arson|hazmat|gas[\s-]+leak)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex MentionPnpRegex = new(
+        @"(?<!\bno\s)(?<!\bno\s+visible\s)(?<!\bwithout\s)\b(?:pnp|police|traffic|road[\s-]+rage|crime|assault|weapon|gun|knife|robbery|altercation|shooting|security|patrol|collision|crash|vehicular|vehicle|motorcycle|truck)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    internal static ResponderVisibilityScope ResolveEffectiveVisibilityScope(
+        Report report,
+        IReadOnlyList<string>? requestedAgencies = null,
+        IReadOnlyList<ResponderUnitType>? requestedUnitAgencies = null,
+        ResponderVisibilityScope? explicitScope = null)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        ResponderAgencyMask mask = ResponderAgencyMask.None;
+
+        if (report.VisibilityScope != ResponderVisibilityScope.UnassignedOrAdminOnly)
+        {
+            mask |= (ResponderAgencyMask)(int)report.VisibilityScope;
+        }
+
+        if (explicitScope.HasValue && explicitScope.Value != ResponderVisibilityScope.UnassignedOrAdminOnly)
+        {
+            mask |= (ResponderAgencyMask)(int)explicitScope.Value;
+        }
+
+        if (requestedAgencies is { Count: > 0 })
+        {
+            foreach (string rawAgency in requestedAgencies)
+            {
+                mask |= ParseAgencyMaskFromLabel(rawAgency);
+            }
+        }
+
+        if (requestedUnitAgencies is { Count: > 0 })
+        {
+            foreach (ResponderUnitType unitAgency in requestedUnitAgencies)
+            {
+                mask |= MapUnitTypeToMask(unitAgency);
+            }
+        }
+
+        if (report.AllocatedUnit is not null)
+        {
+            mask |= MapUnitTypeToMask(report.AllocatedUnit.Agency);
+        }
+
+        if (!string.IsNullOrWhiteSpace(report.AllocatedUnitCode))
+        {
+            mask |= ParseAgencyMaskFromLabel(report.AllocatedUnitCode);
+        }
+
+        if (!string.IsNullOrWhiteSpace(report.RecommendedAgencyUnit))
+        {
+            mask |= ParseAgencyMaskFromLabel(report.RecommendedAgencyUnit);
+        }
+
+        bool isNonIncident =
+            (!string.IsNullOrWhiteSpace(report.ClaudeIncidentCategory) &&
+             ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(report.ClaudeIncidentCategory)) ||
+            string.Equals(report.PointerIconType?.Trim(), "non-incident", StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(report.RecommendedAgencyUnit) &&
+             report.RecommendedAgencyUnit.Contains("Non-Incident", StringComparison.OrdinalIgnoreCase));
+
+        if (!isNonIncident)
+        {
+            string mentionText = $"{report.Title} {report.Note} {report.ClaudeSituationSummary} {report.ClaudeVisibleHazards}";
+            if (MentionMedicRegex.IsMatch(mentionText))
+            {
+                mask |= ResponderAgencyMask.Medic;
+            }
+            if (MentionFireRegex.IsMatch(mentionText))
+            {
+                mask |= ResponderAgencyMask.Fire;
+            }
+            if (MentionPnpRegex.IsMatch(mentionText))
+            {
+                mask |= ResponderAgencyMask.Pnp;
+            }
+
+            if (mask == ResponderAgencyMask.None)
+            {
+                mask = report.Category switch
+                {
+                    IncidentCategory.StructuralFire => ResponderAgencyMask.Fire,
+                    IncidentCategory.MedicalEmergency => ResponderAgencyMask.Medic,
+                    IncidentCategory.CrimeOrSecurity => ResponderAgencyMask.Pnp,
+                    IncidentCategory.VehicularAccident when report.Severity == IncidentSeverity.Critical => ResponderAgencyMask.All,
+                    IncidentCategory.VehicularAccident => ResponderAgencyMask.Pnp,
+                    _ => ResponderAgencyMask.None
+                };
+            }
+        }
+
+        return (ResponderVisibilityScope)(int)(mask & ResponderAgencyMask.All);
+    }
+
+    internal static List<string> ToInvolvedAgencies(ResponderVisibilityScope scope)
+    {
+        ResponderAgencyMask mask = (ResponderAgencyMask)(int)scope;
+        List<string> agencies = new(3);
+        if ((mask & ResponderAgencyMask.Medic) != 0) agencies.Add("RHU");
+        if ((mask & ResponderAgencyMask.Fire) != 0) agencies.Add("FIRE");
+        if ((mask & ResponderAgencyMask.Pnp) != 0) agencies.Add("PNP");
+        return agencies;
+    }
+
+    internal static bool IsReportVisibleToResponderAgency(Report report, ResponderUnitType agency)
+    {
+        if (agency == ResponderUnitType.None)
+        {
+            return false;
+        }
+
+        if (agency == ResponderUnitType.LDRRMO)
+        {
+            return true;
+        }
+
+        ResponderAgencyMask requiredBit = MapUnitTypeToMask(agency);
+        if (requiredBit == ResponderAgencyMask.None)
+        {
+            return false;
+        }
+
+        ResponderVisibilityScope scope = ResolveEffectiveVisibilityScope(report);
+        ResponderAgencyMask scopeMask = (ResponderAgencyMask)(int)scope;
+        return (scopeMask & requiredBit) != 0;
+    }
+
+    private static ResponderAgencyMask MapUnitTypeToMask(ResponderUnitType agency) =>
+        agency switch
+        {
+            ResponderUnitType.RHU => ResponderAgencyMask.Medic,
+            ResponderUnitType.FIRE => ResponderAgencyMask.Fire,
+            ResponderUnitType.PNP or ResponderUnitType.Security => ResponderAgencyMask.Pnp,
+            _ => ResponderAgencyMask.None
+        };
+
+    private static ResponderAgencyMask ParseAgencyMaskFromLabel(string? rawLabel)
+    {
+        if (string.IsNullOrWhiteSpace(rawLabel))
+        {
+            return ResponderAgencyMask.None;
+        }
+
+        string trimmed = rawLabel.Trim();
+        ResponderAgencyMask mask = ResponderAgencyMask.None;
+        if (ExplicitMedicTokenRegex.IsMatch(trimmed) || trimmed.StartsWith("MED", StringComparison.OrdinalIgnoreCase))
+        {
+            mask |= ResponderAgencyMask.Medic;
+        }
+        if (ExplicitFireTokenRegex.IsMatch(trimmed) || trimmed.StartsWith("BFP", StringComparison.OrdinalIgnoreCase))
+        {
+            mask |= ResponderAgencyMask.Fire;
+        }
+        if (ExplicitPnpTokenRegex.IsMatch(trimmed) || trimmed.StartsWith("SEC", StringComparison.OrdinalIgnoreCase))
+        {
+            mask |= ResponderAgencyMask.Pnp;
+        }
+
+        if (mask == ResponderAgencyMask.None &&
+            string.Equals(trimmed, "ALL", StringComparison.OrdinalIgnoreCase))
+        {
+            mask = ResponderAgencyMask.All;
+        }
+
+        return mask;
+    }
+
+    private static string? FormatAgencyLabelFromScope(ResponderVisibilityScope scope)
+    {
+        List<string> agencies = ToInvolvedAgencies(scope);
+        return agencies.Count switch
+        {
+            0 => null,
+            1 => agencies[0] switch
+            {
+                "RHU" => "RHU (Medical)",
+                "FIRE" => "FIRE (BFP)",
+                "PNP" => "PNP (Police)",
+                _ => agencies[0]
+            },
+            _ => $"Joint Dispatch: {string.Join(" + ", agencies)}"
+        };
+    }
+
+    private async Task<string?> ResolveExplicitRequestedAgencyLabelAsync(
+        List<string>? requestedAgencies,
+        List<Guid>? requestedUnitIds,
+        CancellationToken ct)
+    {
+        List<string> canonicalAgencies = [];
+
+        static void AddCanonicalAgencies(List<string> list, string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string upper = raw.Trim().ToUpperInvariant();
+            if ((ExplicitMedicTokenRegex.IsMatch(upper) || upper.Contains("MEDIC", StringComparison.Ordinal)) &&
+                !list.Contains("RHU", StringComparer.Ordinal))
+            {
+                list.Add("RHU");
+            }
+
+            if ((ExplicitFireTokenRegex.IsMatch(upper) || upper.Contains("BFP", StringComparison.Ordinal)) &&
+                !list.Contains("FIRE", StringComparer.Ordinal))
+            {
+                list.Add("FIRE");
+            }
+
+            if ((ExplicitPnpTokenRegex.IsMatch(upper) || upper.Contains("POLICE", StringComparison.Ordinal) || upper.Contains("SECURITY", StringComparison.Ordinal)) &&
+                !list.Contains("PNP", StringComparer.Ordinal))
+            {
+                list.Add("PNP");
+            }
+
+            if (list.Count == 0 && (upper.Contains("LDRRMO", StringComparison.Ordinal) || upper.Contains("COMMAND", StringComparison.Ordinal)) &&
+                !list.Contains("LDRRMO", StringComparer.Ordinal))
+            {
+                list.Add("LDRRMO");
+            }
+        }
+
+        if (requestedAgencies is { Count: > 0 })
+        {
+            foreach (string agency in requestedAgencies)
+            {
+                AddCanonicalAgencies(canonicalAgencies, agency);
+            }
+        }
+
+        if (requestedUnitIds is { Count: > 0 } && db is not null)
+        {
+            List<Guid> validUnitIds = requestedUnitIds.Where(id => id != Guid.Empty).Distinct().ToList();
+            if (validUnitIds.Count > 0)
+            {
+                List<ResponderUnitType> unitAgencies = await db.DutyUnits
+                    .AsNoTracking()
+                    .Where(u => validUnitIds.Contains(u.Id))
+                    .Select(u => u.Agency)
+                    .ToListAsync(ct);
+                foreach (ResponderUnitType unitAgency in unitAgencies)
+                {
+                    AddCanonicalAgencies(canonicalAgencies, unitAgency.ToString());
+                }
+            }
+        }
+
+        if (canonicalAgencies.Count == 0)
+        {
+            return null;
+        }
+
+        if (canonicalAgencies.Count == 1)
+        {
+            return canonicalAgencies[0] switch
+            {
+                "RHU" => "RHU (Medical)",
+                "FIRE" => "FIRE (BFP)",
+                "PNP" => "PNP (Police)",
+                "LDRRMO" => "LDRRMO Command",
+                _ => canonicalAgencies[0]
+            };
+        }
+
+        return $"Joint Dispatch: {string.Join(" + ", canonicalAgencies)}";
+    }
+
+    private Task<Report> TryAutoDispatchOnAiApprovalAsync(Report report, CancellationToken ct) =>
+        TryAutoDispatchOnAiApprovalAsync(report, null, null, ct);
+
+    private async Task<Report> TryAutoDispatchOnAiApprovalAsync(
+        Report report,
+        IReadOnlyList<string>? requestedAgencies,
+        IReadOnlyList<Guid>? requestedUnitIds,
+        CancellationToken ct)
     {
         if (standbyDispatchStrategy is null ||
             report.AllocatedUnitId.HasValue ||
@@ -1352,10 +1717,12 @@ public class ReportService(
                     Severity: report.Severity.ToString(),
                     RequiredAgencyType: report.RecommendedAgencyUnit,
                     ApplyDispatch: true,
-                    TargetReportId: report.Id),
+                    TargetReportId: report.Id,
+                    RequestedAgencies: requestedAgencies,
+                    RequestedUnitIds: requestedUnitIds),
                 ct);
 
-            if (dispatchResult.Success && !report.AllocatedUnitId.HasValue)
+            if (dispatchResult.Success)
             {
                 return await reportRepo.GetByIdAsync(report.Id, ct) ?? report;
             }

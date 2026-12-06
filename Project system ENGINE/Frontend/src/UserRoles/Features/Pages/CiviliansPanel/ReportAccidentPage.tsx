@@ -24,7 +24,11 @@ import {
   Zap,
   Clock,
   MapPin,
-  Radio
+  Radio,
+  Users,
+  Cpu,
+  Check,
+  User
 } from 'lucide-react';
 import { ApiError } from '@/Endpoints/apiClient';
 import {
@@ -35,8 +39,14 @@ import {
   IncidentPointerIconType,
   ReportItem
 } from '@/Endpoints/reportsApi';
-import { CameraCaptureModal, CameraCaptureMetadata } from '@/Shared/CameraCaptureModal';
-import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
+import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
+import { CameraCaptureModal, CameraCaptureMetadata, CanonicalResponderAgency } from '@/Shared/CameraCaptureModal';
+import {
+  resolveAccuratePointerIconKey,
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses,
+  AGENCY_BRAND_COLORS
+} from '@/Shared/radarPointerCategories';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
@@ -62,6 +72,16 @@ const ACTIVE_CATEGORY_LABELS: Record<string, string> = {
   StructuralFire: 'Structural Fire',
   CrimeOrSecurity: 'Crime / Security Incident'
 };
+
+const RESPONDER_AGENCY_OPTIONS: ReadonlyArray<{
+  code: CanonicalResponderAgency;
+  label: string;
+}> = [
+  { code: 'RHU', label: 'RHU Medic' },
+  { code: 'FIRE', label: 'BFP Fire' },
+  { code: 'PNP', label: 'PNP Police' },
+  { code: 'LDRRMO', label: 'LDRRMO Rescue' }
+];
 
 interface ActiveCategoryOption {
   key: string;
@@ -145,6 +165,60 @@ const resolveValidSeverity = (candidate?: string | null): string | null => {
 const derivePointerIconFromCategory = (catKey: string): IncidentPointerIconType =>
   resolveAccuratePointerIconKey({ category: catKey });
 
+const ICON_TO_CATEGORY_MAP: Record<IncidentPointerIconType, string> = {
+  fire: 'StructuralFire',
+  medical: 'MedicalEmergency',
+  crime: 'CrimeOrSecurity',
+  'car-crash': 'VehicularAccident',
+  'non-incident': 'VehicularAccident'
+};
+
+const isAiNonIncidentResult = (res?: {
+  isGenuineIncident?: boolean;
+  detectedCategory?: string | null;
+  pointerIconType?: string | null;
+} | null): boolean =>
+  Boolean(
+    res &&
+      (res.isGenuineIncident === false ||
+        res.detectedCategory === 'NonIncident' ||
+        res.pointerIconType === 'non-incident')
+  );
+
+const isFaceSceneText = (text?: string | null): boolean => {
+  const lower = (text || '').toLowerCase();
+  return lower.includes('face') || lower.includes('portrait') || lower.includes('selfie');
+};
+
+const resolveAiClassificationLabel = (
+  res: ExtendedAiAnalysisResponse,
+  fallbackTitle?: string
+): string => {
+  if (isAiNonIncidentResult(res)) {
+    return isFaceSceneText(res.situationDescription)
+      ? 'Normal Human Face — Non-Incident (No Emergency)'
+      : 'Non-Incident — No Emergency Detected';
+  }
+  const iconKey = resolveAccuratePointerIconKey({
+    category: res.detectedCategory,
+    title: fallbackTitle,
+    description: res.situationDescription,
+    pointerIconType: res.pointerIconType
+  });
+  switch (iconKey) {
+    case 'fire':
+      return 'Structural Fire';
+    case 'crime':
+      return 'Road Rage / Security Threat';
+    case 'medical':
+      return 'Medical Emergency';
+    case 'car-crash':
+      return 'Vehicular Accident';
+    case 'non-incident':
+      return 'Non-Incident — No Emergency Detected';
+  }
+};
+
 const renderPointerTypeIcon = (pointerType?: string | null): React.ReactNode => {
   const resolved = resolveAccuratePointerIconKey({ pointerIconType: pointerType });
   switch (resolved) {
@@ -156,6 +230,9 @@ const renderPointerTypeIcon = (pointerType?: string | null): React.ReactNode => 
       return <HeartPulse className="w-4 h-4 text-[#670626]" />;
     case 'crime':
       return <ShieldAlert className="w-4 h-4 text-[#670626]" />;
+    case 'non-incident':
+    default:
+      return <User className="w-4 h-4 text-[#670626]" />;
   }
 };
 
@@ -193,6 +270,7 @@ export const ReportAccidentPage: React.FC = () => {
   const [title, setTitle] = useState<string>('');
   const [note, setNote] = useState<string>('');
   const [category, setCategory] = useState<string>('VehicularAccident');
+  const [hasUserSelectedCategory, setHasUserSelectedCategory] = useState<boolean>(false);
   const [severity, setSeverity] = useState<string>('Critical');
   const [locationLabel, setLocationLabel] = useState<string>(() =>
     resolveStreetAddressSync(coords.latitude, coords.longitude)
@@ -203,6 +281,11 @@ export const ReportAccidentPage: React.FC = () => {
   );
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [captureMetadata, setCaptureMetadata] = useState<CameraCaptureMetadata | null>(null);
+  const [evidenceMode, setEvidenceMode] = useState<'NONE' | 'LIVE_CAMERA' | 'MANUAL_UPLOAD'>('NONE');
+  const [responderSelectionMode, setResponderSelectionMode] = useState<'AI_AUTO' | 'MANUAL'>('AI_AUTO');
+  const [selectedResponderAgencies, setSelectedResponderAgencies] = useState<string[]>([]);
+  const [selectedResponderUnitIds, setSelectedResponderUnitIds] = useState<string[]>([]);
+  const [availableDutyUnits, setAvailableDutyUnits] = useState<DutyUnit[]>([]);
   const [isCameraOpen, setIsCameraOpen] = useState<boolean>(false);
   const [isAnalyzingAi, setIsAnalyzingAi] = useState<boolean>(false);
   const [aiAnalysis, setAiAnalysis] = useState<ExtendedAiAnalysisResponse | null>(null);
@@ -238,16 +321,70 @@ export const ReportAccidentPage: React.FC = () => {
     }
   }, [hasEditedLocation, autoResolvedStreet]);
 
+  useEffect(() => {
+    let isMounted = true;
+    const loadRosterSafely = async (): Promise<void> => {
+      try {
+        const units = await getDutyRoster();
+        if (isMounted && Array.isArray(units)) {
+          setAvailableDutyUnits(units.filter((u) => u.status !== 'OffDuty'));
+        }
+      } catch {
+        // Civilians may receive 401/403 on responder roster endpoint; fail gracefully
+        if (isMounted) {
+          setAvailableDutyUnits([]);
+        }
+      }
+    };
+    void loadRosterSafely();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const isLiveCameraMode =
+    evidenceMode === 'LIVE_CAMERA' || captureMetadata?.captureSource === 'LIVE_CAMERA';
+
   const scrollToStep = (ref: React.RefObject<HTMLDivElement | null>): void => {
     ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const applyAiAnalysisResult = (res: ExtendedAiAnalysisResponse): void => {
+  const toggleResponderAgency = (agencyCode: string): void => {
+    setSelectedResponderAgencies((prev) =>
+      prev.includes(agencyCode) ? prev.filter((item) => item !== agencyCode) : [...prev, agencyCode]
+    );
+  };
+
+  const toggleResponderUnit = (unitId: string): void => {
+    setSelectedResponderUnitIds((prev) =>
+      prev.includes(unitId) ? prev.filter((item) => item !== unitId) : [...prev, unitId]
+    );
+  };
+
+  const applyAiAnalysisResult = (
+    res: ExtendedAiAnalysisResponse,
+    isLiveCameraOverride?: boolean
+  ): void => {
     setAiAnalysisUnavailable(null);
     setAiAnalysis(res);
-    if (res.isGenuineIncident === true && res.detectedCategory !== 'NonIncident') {
-      const matchedCategory = resolveValidCategoryKey(res.detectedCategory);
+
+    const nonIncident = isAiNonIncidentResult(res);
+    let resolvedCat = category;
+
+    if (nonIncident) {
+      setSeverity('Low');
+    } else {
+      const matchedCategory =
+        resolveValidCategoryKey(res.detectedCategory) ||
+        ICON_TO_CATEGORY_MAP[
+          resolveAccuratePointerIconKey({
+            category: res.detectedCategory,
+            description: res.situationDescription,
+            pointerIconType: res.pointerIconType
+          })
+        ];
       if (matchedCategory) {
+        resolvedCat = matchedCategory;
         setCategory(matchedCategory);
       }
       const matchedSeverity = resolveValidSeverity(res.recommendedSeverity);
@@ -255,33 +392,62 @@ export const ReportAccidentPage: React.FC = () => {
         setSeverity(matchedSeverity);
       }
     }
+
+    const useLiveAutoFill =
+      typeof isLiveCameraOverride === 'boolean' ? isLiveCameraOverride : isLiveCameraMode;
+
+    if (useLiveAutoFill) {
+      const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
+      const catLabel = ACTIVE_CATEGORY_LABELS[resolvedCat] || 'Live Camera Incident';
+      const generatedTitle = nonIncident
+        ? isFaceSceneText(res.situationDescription)
+          ? `Normal Human Face (Non-Incident) — ${street}`
+          : `Non-Incident Scene — ${street}`
+        : `${catLabel} — ${street}`;
+      setTitle(generatedTitle.slice(0, 140));
+
+      const noteParts = [
+        res.situationDescription?.trim(),
+        res.visibleHazards?.trim() ? `Hazards: ${res.visibleHazards.trim()}` : ''
+      ].filter(Boolean);
+      if (noteParts.length > 0) {
+        setNote(noteParts.join('\n').slice(0, 2000));
+      }
+    }
   };
 
   const triggerDualAiVisionAnalysis = async (
     nextImageDataUrl: string,
     preserveExistingOnFailure = false,
-    captureSourceOverride?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD'
+    captureSourceOverride?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD',
+    useCategoryHintOverride?: boolean
   ): Promise<void> => {
     setIsAnalyzingAi(true);
     setAiAnalysisUnavailable(null);
     const captureSource =
       captureSourceOverride || captureMetadata?.captureSource || 'MANUAL_UPLOAD';
+    const shouldSendHint =
+      typeof useCategoryHintOverride === 'boolean'
+        ? useCategoryHintOverride
+        : hasUserSelectedCategory;
     try {
       const res = (await analyzeIncidentImage({
         imageDataUrl: nextImageDataUrl,
         captureSource,
         titleHint: title.trim() || undefined,
         noteHint: note.trim() || undefined,
-        categoryHint: category
+        categoryHint: shouldSendHint ? category : undefined
       })) as ExtendedAiAnalysisResponse;
-      applyAiAnalysisResult(res);
+      applyAiAnalysisResult(res, captureSource === 'LIVE_CAMERA');
     } catch {
       if (!preserveExistingOnFailure) {
         setAiAnalysis(null);
       }
-      setAiAnalysisUnavailable(
-        'AI scene analysis service is currently unavailable. Your report will be routed for duty officer triage.'
-      );
+      if (captureSource === 'LIVE_CAMERA') {
+        const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
+        setTitle((prev) => prev.trim() || `Live Camera Incident — ${street}`.slice(0, 140));
+      }
+      setAiAnalysisUnavailable('AI unavailable — Command Review.');
     } finally {
       setIsAnalyzingAi(false);
     }
@@ -290,13 +456,25 @@ export const ReportAccidentPage: React.FC = () => {
   const handleCaptureComplete = (dataUrl: string, meta: CameraCaptureMetadata): void => {
     setError(null);
     const resolvedSource = meta.captureSource || 'LIVE_CAMERA';
+    const isLive = resolvedSource === 'LIVE_CAMERA';
+    setEvidenceMode(isLive ? 'LIVE_CAMERA' : 'MANUAL_UPLOAD');
+    setResponderSelectionMode(meta.responderSelectionMode || 'AI_AUTO');
+    setSelectedResponderAgencies(meta.selectedResponderAgencies ?? []);
+    setSelectedResponderUnitIds(meta.selectedResponderUnitIds ?? []);
+
     setImageDataUrl(dataUrl);
     setCaptureMetadata({
       ...meta,
       captureSource: resolvedSource
     });
+
+    if (isLive) {
+      const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
+      setTitle(`Live Camera Incident — ${street}`.slice(0, 140));
+    }
+
     if (meta.aiPreview) {
-      applyAiAnalysisResult(meta.aiPreview);
+      applyAiAnalysisResult(meta.aiPreview, isLive);
       setIsAnalyzingAi(false);
       return;
     }
@@ -356,6 +534,8 @@ export const ReportAccidentPage: React.FC = () => {
         }
 
         setAiAnalysis(null);
+        setHasUserSelectedCategory(false);
+        setEvidenceMode('MANUAL_UPLOAD');
         setImageDataUrl(compressedDataUrl);
         setCaptureMetadata({
           varianceScore,
@@ -370,7 +550,7 @@ export const ReportAccidentPage: React.FC = () => {
           captureSource: 'MANUAL_UPLOAD',
           analysisImageDataUrl: compressedDataUrl
         });
-        void triggerDualAiVisionAnalysis(compressedDataUrl, false, 'MANUAL_UPLOAD');
+        void triggerDualAiVisionAnalysis(compressedDataUrl, false, 'MANUAL_UPLOAD', false);
       };
       img.onerror = () => {
         setError('Unable to decode uploaded image file.');
@@ -403,9 +583,14 @@ export const ReportAccidentPage: React.FC = () => {
       return;
     }
     if (!title.trim()) {
-      setError('Incident title is required.');
-      scrollToStep(stepTriageRef);
-      return;
+      if (isLiveCameraMode) {
+        const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
+        setTitle(`Live Camera Incident — ${street}`.slice(0, 140));
+      } else {
+        setError('Incident title is required.');
+        scrollToStep(stepTriageRef);
+        return;
+      }
     }
     setError(null);
     setIsConfirmModalOpen(true);
@@ -435,22 +620,40 @@ export const ReportAccidentPage: React.FC = () => {
         Boolean(captureMetadata?.isBlurry) ||
         (aiAnalysis ? !isAutoApproveEligible : Boolean(captureMetadata?.requiresManualVerification));
 
-      const resolvedIconKey = resolveAccuratePointerIconKey({
-        category,
-        title: title.trim(),
-        description: note.trim(),
-        pointerIconType: aiAnalysis?.pointerIconType
-      });
-      const effectiveCategory =
-        resolvedIconKey === 'crime' && category === 'VehicularAccident'
-          ? 'CrimeOrSecurity'
-          : category;
+      const effectiveTitle =
+        title.trim() ||
+        (isLiveCameraMode
+          ? `Live Camera Incident — ${(locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim()}`.slice(
+              0,
+              140
+            )
+          : '');
+
+      const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
+      const resolvedIconKey: IncidentPointerIconType = isAiNonIncident
+        ? 'non-incident'
+        : resolveAccuratePointerIconKey({
+            category: hasUserSelectedCategory ? category : aiAnalysis?.detectedCategory || category,
+            title: effectiveTitle,
+            description: aiAnalysis?.situationDescription || note.trim(),
+            pointerIconType: aiAnalysis?.pointerIconType
+          });
+      const effectiveCategory = isAiNonIncident
+        ? category
+        : hasUserSelectedCategory
+        ? category
+        : ICON_TO_CATEGORY_MAP[resolvedIconKey] || category;
+      const effectiveSeverity = isAiNonIncident ? 'Low' : severity;
+
+      const hasManualResponderSelection =
+        responderSelectionMode === 'MANUAL' &&
+        (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0);
 
       const payload: CivilianCreateReportPayload = {
-        title: title.trim(),
+        title: effectiveTitle,
         note: note.trim(),
         category: effectiveCategory,
-        severity,
+        severity: effectiveSeverity,
         latitude: coords.latitude,
         longitude: coords.longitude,
         gpsAccuracyMeters: coords.accuracy,
@@ -467,11 +670,24 @@ export const ReportAccidentPage: React.FC = () => {
           typeof aiAnalysis?.roboflowConfidence === 'number' ? aiAnalysis.roboflowConfidence : null,
         roboflowNeedsReview: aiAnalysis?.roboflowNeedsReview ?? false,
         claudeModelUsed: aiAnalysis?.claudeModelUsed ?? null,
-        claudeIncidentCategory: aiAnalysis?.detectedCategory ?? null,
+        claudeIncidentCategory: isAiNonIncident
+          ? 'NonIncident'
+          : (aiAnalysis?.detectedCategory ?? null),
         claudeSituationSummary: aiAnalysis?.situationDescription ?? null,
         claudeVisibleHazards: aiAnalysis?.visibleHazards ?? null,
         claudeUncertaintyNotes: aiAnalysis?.uncertaintyNotes ?? null,
-        pointerIconType: resolvedIconKey ?? derivePointerIconFromCategory(effectiveCategory)
+        pointerIconType: isAiNonIncident
+          ? 'non-incident'
+          : (resolvedIconKey ?? derivePointerIconFromCategory(effectiveCategory)),
+        autoSelectRespondersWithAi: !hasManualResponderSelection,
+        requestedResponderAgencies:
+          hasManualResponderSelection && selectedResponderAgencies.length > 0
+            ? selectedResponderAgencies
+            : undefined,
+        requestedResponderUnitIds:
+          hasManualResponderSelection && selectedResponderUnitIds.length > 0
+            ? selectedResponderUnitIds
+            : undefined
       };
 
       const res = await createReport(payload);
@@ -552,10 +768,17 @@ export const ReportAccidentPage: React.FC = () => {
     setSubmittedReport(null);
     setTitle('');
     setNote('');
+    setCategory('VehicularAccident');
+    setHasUserSelectedCategory(false);
+    setSeverity('Critical');
     setHasEditedLocation(false);
     setLocationLabel(autoResolvedStreet);
     setImageDataUrl(null);
     setCaptureMetadata(null);
+    setEvidenceMode('NONE');
+    setResponderSelectionMode('AI_AUTO');
+    setSelectedResponderAgencies([]);
+    setSelectedResponderUnitIds([]);
     setAiAnalysis(null);
     setAiAnalysisUnavailable(null);
     setIsAnalyzingAi(false);
@@ -576,24 +799,28 @@ export const ReportAccidentPage: React.FC = () => {
     }
   };
 
-  const resolvedRoutingIcon = resolveAccuratePointerIconKey({
-    category,
-    title: title.trim(),
-    description: note.trim(),
-    pointerIconType: aiAnalysis?.pointerIconType
-  });
-  const effectiveRoutingCategory =
-    resolvedRoutingIcon === 'crime' && category === 'VehicularAccident'
-      ? 'CrimeOrSecurity'
-      : category;
+  const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
+  const resolvedRoutingIcon: IncidentPointerIconType = isAiNonIncident
+    ? 'non-incident'
+    : resolveAccuratePointerIconKey({
+        category: hasUserSelectedCategory ? category : aiAnalysis?.detectedCategory || category,
+        title: title.trim(),
+        description: aiAnalysis?.situationDescription || note.trim(),
+        pointerIconType: aiAnalysis?.pointerIconType
+      });
+  const effectiveRoutingCategory = isAiNonIncident
+    ? category
+    : hasUserSelectedCategory
+    ? category
+    : ICON_TO_CATEGORY_MAP[resolvedRoutingIcon] || category;
   const routingInfo = getCategoryRoutingTag(effectiveRoutingCategory);
 
   if (submittedReport) {
     const isReceiptVerified =
       submittedReport.status === 'Verified' || Boolean(submittedReport.aiAutoApproved);
     const receiptStatusLabel = isReceiptVerified
-      ? 'AI Auto-Approved (Verified)'
-      : submittedReport.aiVerificationStatus || 'Awaiting Triage (AI Verification & Approval)';
+      ? 'AI Verified'
+      : submittedReport.aiVerificationStatus || 'Command Review';
 
     return (
       <div className="flex flex-col gap-6 w-full pb-12">
@@ -697,8 +924,8 @@ export const ReportAccidentPage: React.FC = () => {
 
           <p className={`text-sm leading-relaxed font-medium ${isReceiptVerified ? 'text-emerald-900' : 'text-[#A83B4D]'}`}>
             {isReceiptVerified
-              ? 'AI verified this incident scene. Dispatched to active responders.'
-              : 'Logged in the Katipunan dispatch queue for duty officer verification.'}
+              ? 'AI verified and dispatched.'
+              : 'Queued for Command Review.'}
           </p>
 
           <div className="flex flex-col sm:flex-row items-center gap-3 pt-2">
@@ -796,7 +1023,9 @@ export const ReportAccidentPage: React.FC = () => {
           <span className="w-6 h-6 rounded-full bg-[#670626] text-[#F7F1EA] flex items-center justify-center font-bold text-xs flex-shrink-0">
             3
           </span>
-          <span className="text-[#670626] text-sm font-bold truncate">3. Details</span>
+          <span className="text-[#670626] text-sm font-bold truncate">
+            {isLiveCameraMode ? '3. Auto-Dispatch' : '3. Details'}
+          </span>
         </button>
       </div>
 
@@ -807,8 +1036,8 @@ export const ReportAccidentPage: React.FC = () => {
             <AlertTriangle className="w-5 h-5 text-amber-700 flex-shrink-0" />
             <span>
               {sessionExpiredError
-                ? 'Session expired (401 Unauthorized). Please sign in again before submitting your report.'
-                : 'No active civilian session detected. You may need to sign in before submitting a report.'}
+                ? 'Session expired (401). Sign in again.'
+                : 'Sign in required to submit.'}
             </span>
           </div>
           <CivilianButton
@@ -892,8 +1121,7 @@ export const ReportAccidentPage: React.FC = () => {
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-mono flex items-start gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
               <span>
-                {gpsError ||
-                  'Hardware GPS unavailable on this connection. Municipal Katipunan fallback coordinates are active; your report can still be submitted and will be flagged for manual verification.'}
+                {gpsError || 'Fallback GPS active — flagged for review.'}
               </span>
             </div>
           )}
@@ -944,7 +1172,7 @@ export const ReportAccidentPage: React.FC = () => {
             </div>
             <span className="text-xs font-mono font-bold text-[#A83B4D] flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-[#670626] flex-shrink-0" />
-              <span>Roboflow CV + Claude Haiku 4.5</span>
+              <span>AI Scene Vision</span>
             </span>
           </div>
 
@@ -1016,6 +1244,7 @@ export const ReportAccidentPage: React.FC = () => {
                       if (!isHardwareGeolocated && coords.isFallback) {
                         refreshLocation();
                       }
+                      setEvidenceMode('LIVE_CAMERA');
                       setIsCameraOpen(true);
                     }}
                     icon={<Camera className="w-5 h-5" />}
@@ -1046,7 +1275,10 @@ export const ReportAccidentPage: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-3">
                       <button
                         type="button"
-                        onClick={() => setIsCameraOpen(true)}
+                        onClick={() => {
+                          setEvidenceMode('LIVE_CAMERA');
+                          setIsCameraOpen(true);
+                        }}
                         className="text-sm font-mono text-[#670626] hover:text-[#4A041A] underline font-bold flex items-center gap-1.5 cursor-pointer"
                       >
                         <span>OPEN LIVE CAMERA</span>
@@ -1066,10 +1298,10 @@ export const ReportAccidentPage: React.FC = () => {
 
                   <p className="text-sm text-[#A83B4D] leading-relaxed font-medium">
                     {captureMetadata?.isBlurry
-                      ? `Low clarity (${captureMetadata.varianceScore.toFixed(1)}) — flagged for duty officer triage.`
+                      ? `Low clarity (${captureMetadata.varianceScore.toFixed(1)}) — Command Review.`
                       : captureMetadata
-                      ? `Clarity verified (${captureMetadata.varianceScore.toFixed(1)}).`
-                      : 'Clarity check ready.'}
+                      ? `Clarity OK (${captureMetadata.varianceScore.toFixed(1)})`
+                      : 'Clarity OK'}
                   </p>
                 </div>
               )}
@@ -1086,10 +1318,10 @@ export const ReportAccidentPage: React.FC = () => {
                 <RefreshCw className="w-5 h-5 text-[#F7F1EA] animate-spin flex-shrink-0" />
                 <div className="flex flex-col">
                   <span className="text-sm font-black uppercase tracking-wide">
-                    AI Processing &amp; Auto-Approve Evaluation...
+                    AI Verifying Scene...
                   </span>
                   <span className="text-xs text-[#E9D9D0]">
-                    Checking Scene Clarity -&gt; Running Roboflow &amp; Claude Haiku 4.5 Verification...
+                    Clarity &amp; Scene Vision
                   </span>
                 </div>
               </div>
@@ -1111,7 +1343,7 @@ export const ReportAccidentPage: React.FC = () => {
             </div>
           )}
 
-          {/* Dual-AI Incident Vision Card */}
+          {/* Single-Column Claude AI Scene Vision & Automatic Dispatch Panel */}
           {aiAnalysis && !isAnalyzingAi && (
             <div
               id="incident-ai-vision-card"
@@ -1121,80 +1353,64 @@ export const ReportAccidentPage: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-[#670626]" />
                   <h3 className="text-xs sm:text-sm font-mono font-black uppercase tracking-wider text-[#670626]">
-                    AI Scene Analysis
+                    AI Scene Vision
                   </h3>
                 </div>
                 <span
                   className={`px-3 py-1 rounded-full font-mono text-xs font-bold border ${
-                    aiAnalysis.isGenuineIncident === false || aiAnalysis.detectedCategory === 'NonIncident'
+                    isAiNonIncident
                       ? 'bg-[#FFF5D6] border-[#B45309]/50 text-[#7C2D12]'
                       : isAutoApproveEligible
                       ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
                       : 'bg-[#E9D9D0] border-[#A83B4D]/50 text-[#670626]'
                   }`}
                 >
-                  {aiAnalysis.isGenuineIncident === false || aiAnalysis.detectedCategory === 'NonIncident'
-                    ? 'Non-incident detected — flagged for duty officer triage'
+                  {isAiNonIncident
+                    ? 'Non-Incident · Command Review'
                     : isAutoApproveEligible
-                    ? 'AI Verified — AI Auto-Approved Eligible'
-                    : 'Incident detected — queued for duty officer verification'}
+                    ? 'AI Verified'
+                    : 'Command Review'}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs font-mono">
-                {/* Roboflow CV Badge */}
-                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#A83B4D] font-bold uppercase">Roboflow CV</span>
+              {/* Clean Single-Column Claude Haiku 4.5 Vision Analysis */}
+              <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2.5 text-xs font-mono">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[#A83B4D] font-bold uppercase">Claude Haiku 4.5</span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded font-bold uppercase ${resolveSeverityBadgeClasses(
+                        isAiNonIncident ? 'Low' : aiAnalysis.recommendedSeverity
+                      )}`}
+                    >
+                      {normalizeIncidentSeverity(isAiNonIncident ? 'Low' : aiAnalysis.recommendedSeverity)}
+                    </span>
                     <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold">
-                      {aiAnalysis.roboflowAuthTransport?.startsWith('LOCAL_FALLBACK') ||
-                      aiAnalysis.roboflowAuthTransport === 'OFFLINE_FALLBACK'
-                        ? 'Local Fallback'
-                        : `${Math.round((aiAnalysis.roboflowConfidence ?? 0) * 100)}%`}
-                    </span>
-                  </div>
-                  <div className="text-[#670626] font-bold break-all">
-                    {aiAnalysis.roboflowModelId || 'Unavailable'}
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#A83B4D]">Prediction:</span>
-                    <span className="text-[#670626] font-black uppercase">
-                      {aiAnalysis.roboflowPrediction || 'AI Reviewing'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#A83B4D]">Status:</span>
-                    <span className="text-[#670626] font-bold">
-                      {aiAnalysis.roboflowNeedsReview ? 'Duty Officer Triage' : 'Scene Match'}
+                      {aiAnalysis.claudeRanOnline === false
+                        ? 'Standby Offline'
+                        : aiAnalysis.claudeModelUsed || 'Unavailable'}
                     </span>
                   </div>
                 </div>
 
-                {/* Claude Haiku 4.5 Vision Analysis */}
-                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#A83B4D] font-bold uppercase">Claude Haiku 4.5</span>
-                    <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold">
-                      {aiAnalysis.claudeRanOnline === false
-                        ? 'Local Fallback'
-                        : aiAnalysis.claudeModelUsed || 'Unavailable'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#A83B4D]">Category:</span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                  <div className="flex items-center justify-between sm:flex-col sm:items-start gap-1">
+                    <span className="text-[#A83B4D]">Classification:</span>
                     <span className="text-[#670626] font-black">
-                      {ACTIVE_CATEGORY_LABELS[aiAnalysis.detectedCategory] || aiAnalysis.detectedCategory}
+                      {resolveAiClassificationLabel(aiAnalysis, title.trim())}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between sm:flex-col sm:items-start gap-1">
                     <span className="text-[#A83B4D]">Map Icon:</span>
                     {(() => {
-                      const aiIconKey = resolveAccuratePointerIconKey({
-                        category: aiAnalysis.detectedCategory,
-                        title: title.trim(),
-                        description: aiAnalysis.situationDescription,
-                        pointerIconType: aiAnalysis.pointerIconType
-                      });
+                      const aiIconKey: IncidentPointerIconType = isAiNonIncident
+                        ? 'non-incident'
+                        : resolveAccuratePointerIconKey({
+                            category: aiAnalysis.detectedCategory,
+                            title: title.trim(),
+                            description: aiAnalysis.situationDescription,
+                            pointerIconType: aiAnalysis.pointerIconType
+                          });
                       return (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
                           {renderPointerTypeIcon(aiIconKey)}
@@ -1203,10 +1419,12 @@ export const ReportAccidentPage: React.FC = () => {
                       );
                     })()}
                   </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#A83B4D]">Unit:</span>
+                  <div className="flex items-center justify-between sm:flex-col sm:items-start gap-1">
+                    <span className="text-[#A83B4D]">AI Unit:</span>
                     <span className="text-[#670626] font-bold">
-                      {aiAnalysis.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
+                      {isAiNonIncident
+                        ? 'Command Review (Non-Incident)'
+                        : aiAnalysis.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
                     </span>
                   </div>
                 </div>
@@ -1240,9 +1458,135 @@ export const ReportAccidentPage: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* Responder Dispatch Selection Control (Step 2 AI Vision Dispatch Panel) */}
+          {imageDataUrl && !isAnalyzingAi && (
+            <div
+              id="incident-responder-dispatch-panel"
+              className="p-4 rounded-2xl bg-[#E9D9D0] border border-[#670626]/20 flex flex-col gap-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs sm:text-sm font-mono font-black uppercase text-[#670626] flex items-center gap-2">
+                  <Users className="w-4 h-4 text-[#670626]" />
+                  <span>Dispatch Target</span>
+                </span>
+                <span className="text-xs font-mono font-bold text-[#A83B4D]">
+                  {responderSelectionMode === 'AI_AUTO'
+                    ? 'AI Auto-Dispatch'
+                    : 'Select Unit(s)'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setResponderSelectionMode('AI_AUTO')}
+                  className={`p-3 rounded-xl border text-left font-mono text-xs transition-all cursor-pointer flex items-center gap-2.5 ${
+                    responderSelectionMode === 'AI_AUTO'
+                      ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] font-bold shadow-sm'
+                      : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                  }`}
+                >
+                  <Cpu className="w-4 h-4 flex-shrink-0" />
+                  <span>AI Auto-Dispatch</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setResponderSelectionMode('MANUAL')}
+                  className={`p-3 rounded-xl border text-left font-mono text-xs transition-all cursor-pointer flex items-center gap-2.5 ${
+                    responderSelectionMode === 'MANUAL'
+                      ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] font-bold shadow-sm'
+                      : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                  }`}
+                >
+                  <Users className="w-4 h-4 flex-shrink-0" />
+                  <span>Select Unit(s)</span>
+                </button>
+              </div>
+
+              {responderSelectionMode === 'AI_AUTO' ? (
+                <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/15 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[#A83B4D] font-bold">AI Target:</span>
+                  <span className="text-[#670626] font-black">
+                    {isAiNonIncident
+                      ? 'Command Review'
+                      : aiAnalysis?.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-wrap gap-2">
+                    {RESPONDER_AGENCY_OPTIONS.map((opt) => {
+                      const isSelected = selectedResponderAgencies.includes(opt.code);
+                      const brandColor = AGENCY_BRAND_COLORS[opt.code];
+                      return (
+                        <button
+                          key={opt.code}
+                          type="button"
+                          onClick={() => toggleResponderAgency(opt.code)}
+                          style={
+                            isSelected
+                              ? { backgroundColor: brandColor, borderColor: brandColor, color: '#FFFFFF' }
+                              : { borderColor: brandColor }
+                          }
+                          className={`px-3 py-2 rounded-xl border font-mono font-bold text-xs transition-all cursor-pointer flex items-center gap-1.5 ${
+                            isSelected ? 'shadow-sm' : 'bg-[#F7F1EA] text-[#670626] hover:bg-white'
+                          }`}
+                        >
+                          {isSelected && <Check className="w-3.5 h-3.5" />}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {availableDutyUnits.length > 0 && (
+                    <div className="flex flex-col gap-1.5 pt-2 border-t border-[#670626]/15">
+                      <span className="text-[11px] font-mono font-bold uppercase text-[#A83B4D]">
+                        Active Units (Optional)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                        {(selectedResponderAgencies.length > 0
+                          ? availableDutyUnits.filter((u) =>
+                              selectedResponderAgencies.some(
+                                (ag) => u.agency.toUpperCase() === ag || (ag === 'FIRE' && u.agency.toUpperCase() === 'BFP')
+                              )
+                            )
+                          : availableDutyUnits
+                        ).map((unit) => {
+                          const isUnitSelected = selectedResponderUnitIds.includes(unit.id);
+                          return (
+                            <button
+                              key={unit.id}
+                              type="button"
+                              onClick={() => toggleResponderUnit(unit.id)}
+                              className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono font-bold cursor-pointer transition-colors ${
+                                isUnitSelected
+                                  ? 'bg-[#670626] text-[#F7F1EA] border-[#670626]'
+                                  : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                              }`}
+                            >
+                              {unit.unitCode} · {unit.unitName} ({unit.agency})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedResponderAgencies.length === 0 && selectedResponderUnitIds.length === 0 && (
+                    <p className="text-[11px] font-mono text-[#A83B4D]">
+                      Select unit(s), or leave blank for AI Auto-Dispatch.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* STEP 3: DETAILS */}
+        {/* STEP 3: AI AUTO-DISPATCH SUMMARY (LIVE CAMERA) OR MANUAL DETAILS (UPLOAD / NONE) */}
         <div
           ref={stepTriageRef}
           className="clay-surface p-5 sm:p-6 rounded-2xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 flex flex-col gap-4 shadow-[0_14px_34px_rgba(74,4,26,0.22)]"
@@ -1251,131 +1595,276 @@ export const ReportAccidentPage: React.FC = () => {
             <div className="flex items-center gap-2.5">
               <span className="w-2.5 h-2.5 rounded-full bg-[#A83B4D]" />
               <h2 className="text-sm font-mono font-black uppercase tracking-wider text-[#670626]">
-                3. Details
+                {isLiveCameraMode ? '3. AI Auto-Dispatch' : '3. Details'}
               </h2>
             </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-bold text-[#670626]">
-              Title <span className="text-[#A83B4D]">*</span>
-            </label>
-            <input
-              type="text"
-              value={title}
-              maxLength={200}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Motorcycle collision along National Hwy"
-              required
-              className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-base text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
-            />
-          </div>
-
-          {/* Active 4-Category Selection Cards */}
-          <div className="flex flex-col gap-2">
-            <span className="text-sm font-bold text-[#670626]">Incident Category</span>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              {ACTIVE_CATEGORY_OPTIONS.map((opt) => {
-                const isSelected = category === opt.key;
-                return (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => setCategory(opt.key)}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
-                      isSelected
-                        ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] shadow-md'
-                        : 'bg-[#E9D9D0] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
-                    }`}
-                  >
-                    <div
-                      className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
-                        isSelected ? 'bg-[#F7F1EA]' : 'bg-[#F7F1EA] border border-[#670626]/20'
-                      }`}
-                    >
-                      {renderPointerTypeIcon(opt.iconType)}
-                    </div>
-                    <div className="min-w-0">
-                      <span className="text-xs font-black block leading-tight">{opt.label}</span>
-                      <span
-                        className={`text-[11px] font-mono block mt-0.5 truncate ${
-                          isSelected ? 'text-[#E9D9D0]' : 'text-[#A83B4D]'
-                        }`}
-                      >
-                        {opt.agencies}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-bold text-[#670626]">Category</label>
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] font-bold focus:outline-none focus:border-[#670626]"
+            {isLiveCameraMode && (
+              <span
+                className={`px-2.5 py-1 rounded-full border text-xs font-mono font-bold uppercase ${
+                  isAiNonIncident
+                    ? 'bg-amber-100 border-amber-400 text-amber-900'
+                    : 'bg-emerald-100 border-emerald-400 text-emerald-900'
+                }`}
               >
-                {ACTIVE_CATEGORY_OPTIONS.map((opt) => (
-                  <option key={opt.key} value={opt.key}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                {isAnalyzingAi
+                  ? 'AI Verifying Scene...'
+                  : isAiNonIncident
+                  ? 'Command Review'
+                  : 'AI Auto-Dispatch'}
+              </span>
+            )}
+          </div>
 
-              <div className="mt-1 p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono">
-                <span className="text-[#A83B4D]">Routes to: </span>
-                <span className="text-[#670626] font-bold">{routingInfo.agencies.join(', ')}</span>
+          {isLiveCameraMode ? (
+            <div
+              id="live-camera-auto-dispatch-summary"
+              className="flex flex-col gap-3.5 text-xs font-mono"
+            >
+              <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-1.5">
+                <span className="text-[#A83B4D] font-bold uppercase">Scene Title</span>
+                <p className="text-sm font-black text-[#670626]">
+                  {title.trim() ||
+                    `Live Camera — ${(locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim()}`}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-1">
+                  <span className="text-[#A83B4D] font-bold uppercase">Classification</span>
+                  <span className="text-sm font-black text-[#670626]">
+                    {aiAnalysis
+                      ? resolveAiClassificationLabel(aiAnalysis, title.trim())
+                      : ACTIVE_CATEGORY_LABELS[effectiveRoutingCategory] || effectiveRoutingCategory}
+                  </span>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-1">
+                  <span className="text-[#A83B4D] font-bold uppercase">Severity</span>
+                  <div>
+                    <span
+                      className={`inline-block px-2.5 py-0.5 rounded-md font-black uppercase ${resolveSeverityBadgeClasses(
+                        isAiNonIncident ? 'Low' : aiAnalysis?.recommendedSeverity || severity
+                      )}`}
+                    >
+                      {normalizeIncidentSeverity(
+                        isAiNonIncident ? 'Low' : aiAnalysis?.recommendedSeverity || severity
+                      )}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-1">
+                  <span className="text-[#A83B4D] font-bold uppercase">Map Icon</span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold uppercase self-start">
+                    {renderPointerTypeIcon(resolvedRoutingIcon)}
+                    <span>{resolvedRoutingIcon}</span>
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-sans">
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                  <span className="font-mono font-bold uppercase text-[#A83B4D] block mb-1">
+                    Situation
+                  </span>
+                  <p className="text-[#670626] font-medium leading-relaxed">
+                    {aiAnalysis?.situationDescription ||
+                      (isAnalyzingAi ? 'AI Verifying Scene...' : 'Live scene captured.')}
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                  <span className="font-mono font-bold uppercase text-[#A83B4D] block mb-1">
+                    Hazards
+                  </span>
+                  <p className="text-[#670626] font-medium leading-relaxed">
+                    {aiAnalysis?.visibleHazards || 'None reported.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[#A83B4D] font-bold uppercase">
+                    Dispatch Target
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold">
+                    {responderSelectionMode === 'MANUAL' &&
+                    (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0)
+                      ? 'Select Unit(s)'
+                      : 'AI Auto-Dispatch'}
+                  </span>
+                </div>
+
+                {responderSelectionMode === 'MANUAL' &&
+                (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0) ? (
+                  <div className="flex flex-wrap gap-2">
+                    {selectedResponderAgencies.map((code) => {
+                      const typedCode = code as CanonicalResponderAgency;
+                      const brandColor = AGENCY_BRAND_COLORS[typedCode] || '#670626';
+                      const label =
+                        RESPONDER_AGENCY_OPTIONS.find((opt) => opt.code === typedCode)?.label || code;
+                      return (
+                        <span
+                          key={code}
+                          style={{ backgroundColor: brandColor, color: '#FFFFFF' }}
+                          className="px-2.5 py-1 rounded-lg font-bold text-xs"
+                        >
+                          {label}
+                        </span>
+                      );
+                    })}
+                    {selectedResponderUnitIds.map((unitId) => {
+                      const unit = availableDutyUnits.find((u) => u.id === unitId);
+                      return (
+                        <span
+                          key={unitId}
+                          className="px-2.5 py-1 rounded-lg bg-[#670626] text-[#F7F1EA] font-bold text-xs"
+                        >
+                          {unit ? `${unit.unitCode} (${unit.agency})` : unitId}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-sm font-black text-[#670626]">
+                    {isAiNonIncident
+                      ? 'Command Review'
+                      : aiAnalysis?.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
+                  </p>
+                )}
               </div>
             </div>
+          ) : (
+            <>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-bold text-[#670626]">
+                  Title <span className="text-[#A83B4D]">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={title}
+                  maxLength={200}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="e.g. Motorcycle collision along National Hwy"
+                  required
+                  className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-base text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
+                />
+              </div>
 
-            <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-bold text-[#670626]">Severity</label>
-              <select
-                value={severity}
-                onChange={(e) => setSeverity(e.target.value)}
-                className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] font-bold focus:outline-none focus:border-[#670626]"
-              >
-                <option value="Critical">Critical — Immediate</option>
-                <option value="High">High — Injuries / Hazard</option>
-                <option value="Medium">Medium — Assistance</option>
-                <option value="Low">Low — Minor</option>
-              </select>
-            </div>
-          </div>
+              {/* Active 4-Category Selection Cards */}
+              <div className="flex flex-col gap-2">
+                <span className="text-sm font-bold text-[#670626]">Incident Category</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {ACTIVE_CATEGORY_OPTIONS.map((opt) => {
+                    const isSelected = category === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => {
+                          setCategory(opt.key);
+                          setHasUserSelectedCategory(true);
+                        }}
+                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                          isSelected
+                            ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] shadow-md'
+                            : 'bg-[#E9D9D0] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                        }`}
+                      >
+                        <div
+                          className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
+                            isSelected ? 'bg-[#F7F1EA]' : 'bg-[#F7F1EA] border border-[#670626]/20'
+                          }`}
+                        >
+                          {renderPointerTypeIcon(opt.iconType)}
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-black block leading-tight">{opt.label}</span>
+                          <span
+                            className={`text-[11px] font-mono block mt-0.5 truncate ${
+                              isSelected ? 'text-[#E9D9D0]' : 'text-[#A83B4D]'
+                            }`}
+                          >
+                            {opt.agencies}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-          {/* Personal Contact Number Text Input (Strictly text only, ZERO tel: links) */}
-          <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-bold text-[#670626]">
-              Contact Number{' '}
-              <span className="text-[#A83B4D] font-normal">(Optional — text reference only)</span>
-            </label>
-            <input
-              type="text"
-              value={reporterContactNumber}
-              maxLength={40}
-              onChange={(e) => handleContactInput(e.target.value)}
-              placeholder="e.g. 0917 123 4567"
-              className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm font-mono text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
-            />
-          </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-bold text-[#670626]">Category</label>
+                  <select
+                    value={category}
+                    onChange={(e) => {
+                      setCategory(e.target.value);
+                      setHasUserSelectedCategory(true);
+                    }}
+                    className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] font-bold focus:outline-none focus:border-[#670626]"
+                  >
+                    {ACTIVE_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
 
-          <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-bold text-[#670626]">
-              Notes <span className="text-[#A83B4D] font-normal">(Optional)</span>
-            </label>
-            <textarea
-              value={note}
-              maxLength={2000}
-              onChange={(e) => setNote(e.target.value)}
-              rows={3}
-              placeholder="Injuries, hazards, or traffic details..."
-              className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626] leading-relaxed"
-            />
-          </div>
+                  <div className="mt-1 p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono">
+                    <span className="text-[#A83B4D]">Routes to: </span>
+                    <span className="text-[#670626] font-bold">{routingInfo.agencies.join(', ')}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-bold text-[#670626]">Severity</label>
+                  <select
+                    value={severity}
+                    onChange={(e) => setSeverity(e.target.value)}
+                    className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] font-bold focus:outline-none focus:border-[#670626]"
+                  >
+                    <option value="Critical">Critical — Immediate</option>
+                    <option value="High">High — Injuries / Hazard</option>
+                    <option value="Medium">Medium — Assistance</option>
+                    <option value="Low">Low — Minor</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Personal Contact Number Text Input (Strictly text only, ZERO tel: links) */}
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-bold text-[#670626]">
+                  Contact Number{' '}
+                  <span className="text-[#A83B4D] font-normal">(Optional — text reference only)</span>
+                </label>
+                <input
+                  type="text"
+                  value={reporterContactNumber}
+                  maxLength={40}
+                  onChange={(e) => handleContactInput(e.target.value)}
+                  placeholder="e.g. 0917 123 4567"
+                  className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm font-mono text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-bold text-[#670626]">
+                  Notes <span className="text-[#A83B4D] font-normal">(Optional)</span>
+                </label>
+                <textarea
+                  value={note}
+                  maxLength={2000}
+                  onChange={(e) => setNote(e.target.value)}
+                  rows={3}
+                  placeholder="Injuries, hazards, or traffic details..."
+                  className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626] leading-relaxed"
+                />
+              </div>
+            </>
+          )}
         </div>
 
         {/* Submit Review Button */}
@@ -1390,10 +1879,12 @@ export const ReportAccidentPage: React.FC = () => {
             icon={<Zap className="w-5 h-5" />}
           >
             {isLoading
-              ? 'AI Verifying & Submitting Report...'
+              ? 'Submitting...'
               : isAnalyzingAi
-              ? 'AI Analyzing Photo...'
-              : 'Submit Reports Incident'}
+              ? 'AI Verifying Scene...'
+              : isLiveCameraMode
+              ? 'Send Auto-Dispatch'
+              : 'Submit Report'}
           </CivilianButton>
         </div>
       </form>
@@ -1414,16 +1905,17 @@ export const ReportAccidentPage: React.FC = () => {
               {!hasHardwareGpsLock && (
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-mono flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
-                  <span>
-                    Hardware GPS lock is unavailable (fallback coordinates active). Even with AI scene verification, this report will require manual duty officer triage instead of auto-dispatch.
-                  </span>
+                  <span>Fallback GPS active — flagged for Command Review.</span>
                 </div>
               )}
 
               <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3 text-sm font-mono">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Title</span>
-                  <span className="text-[#670626] font-bold truncate max-w-[240px]">{title}</span>
+                  <span className="text-[#670626] font-bold truncate max-w-[240px]">
+                    {title.trim() ||
+                      `Live Camera Incident — ${(locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim()}`}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Verification</span>
@@ -1437,19 +1929,31 @@ export const ReportAccidentPage: React.FC = () => {
                     }`}
                   >
                     {isConfirmAutoApproveReady
-                      ? 'AI Auto-Approved Eligible'
-                      : isAutoApproveEligible && !hasHardwareGpsLock
-                      ? 'Awaiting Triage (No Hardware GPS)'
-                      : 'Awaiting Triage'}
+                      ? 'AI Verified'
+                      : 'Command Review'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#A83B4D]">Routing</span>
-                  <span className="text-[#670626] font-bold">{routingInfo.agencies.join(', ')}</span>
+                  <span className="text-[#A83B4D]">Dispatch</span>
+                  <span className="text-[#670626] font-bold text-right">
+                    {responderSelectionMode === 'MANUAL' &&
+                    (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0)
+                      ? [
+                          ...selectedResponderAgencies,
+                          ...selectedResponderUnitIds.map(
+                            (uid) => availableDutyUnits.find((u) => u.id === uid)?.unitCode || uid
+                          )
+                        ].join(', ')
+                      : isAiNonIncident
+                      ? 'Command Review'
+                      : `AI Auto-Dispatch (${aiAnalysis?.recommendedAgencyUnit || routingInfo.agencies.join(', ')})`}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Severity</span>
-                  <span className="text-[#670626] font-black uppercase">{severity}</span>
+                  <span className="text-[#670626] font-black uppercase">
+                    {isAiNonIncident ? 'Low' : severity}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Address</span>
@@ -1499,7 +2003,11 @@ export const ReportAccidentPage: React.FC = () => {
                   onClick={handleFinalSubmit}
                   className="flex-1 !py-3.5 font-black uppercase tracking-wider text-sm"
                 >
-                  {isLoading ? 'AI Verifying & Submitting Report...' : 'Submit Report'}
+                  {isLoading
+                    ? 'Submitting...'
+                    : isLiveCameraMode
+                    ? 'Send Auto-Dispatch'
+                    : 'Submit Report'}
                 </CivilianButton>
                 <CivilianButton
                   variant="outline"
@@ -1517,10 +2025,15 @@ export const ReportAccidentPage: React.FC = () => {
       {/* Incident Camera Capture Modal */}
       <CameraCaptureModal
         isOpen={isCameraOpen}
-        onClose={() => setIsCameraOpen(false)}
+        onClose={() => {
+          setIsCameraOpen(false);
+          if (!imageDataUrl && captureMetadata?.captureSource !== 'LIVE_CAMERA') {
+            setEvidenceMode('NONE');
+          }
+        }}
         onCapture={handleCaptureComplete}
         title="Reports Incident Camera"
-        categoryHint={category}
+        categoryHint={hasUserSelectedCategory ? category : undefined}
         titleHint={title}
         noteHint={note}
       />

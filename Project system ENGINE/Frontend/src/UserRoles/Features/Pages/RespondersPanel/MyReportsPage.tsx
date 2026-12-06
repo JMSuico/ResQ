@@ -23,7 +23,6 @@ import {
   ColleagueResponderItem
 } from '@/Endpoints/responderOpsApi';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
-import { computeTwoMinFadeSecondsLeft } from '@/Endpoints/analyticsApi';
 import {
   useSession,
   useGpsLocation,
@@ -42,7 +41,10 @@ import {
   AuthenticatedImage,
   Button,
   ResponderClosureEvidenceModal,
-  ColleagueMentionPicker
+  ColleagueMentionPicker,
+  isIncidentVisibleToViewer,
+  NON_INCIDENT_POINTER_META,
+  resolvePointerCategory
 } from '@/Shared';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
 import {
@@ -66,10 +68,10 @@ import {
   Layers,
   XCircle,
   Trash2,
-  Timer
+  Timer,
+  User
 } from 'lucide-react';
 
-const TWO_MINUTES_MS = 2 * 60 * 1000;
 const MAX_EVIDENCE_PHOTOS = 40;
 
 export interface EvidencePhotoItem {
@@ -143,6 +145,7 @@ export interface IncidentLogEntry {
   isHardwareGeolocated: boolean;
   aiAutoApproved?: boolean;
   aiVerificationStatus?: string | null;
+  pointerIconType?: string | null;
   resolvedAt?: string | null;
   closureSummary?: string | null;
   closureApprovalMode?: string | null;
@@ -170,14 +173,23 @@ export const formatEvidenceTimestampExact = (input?: string | number | Date | nu
   return `${yyyy}-${mm}-${dd} ${hh12}:${min}:${sec} ${ampm}`;
 };
 
-export const formatMmSs = (seconds: number): string => {
-  const clamped = Math.max(0, Math.floor(seconds));
-  const mins = String(Math.floor(clamped / 60)).padStart(2, '0');
-  const secs = String(clamped % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
+const renderNonIncidentBadge = (log: IncidentLogEntry): React.ReactNode => {
+  const isNonIncident =
+    (log.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+    resolvePointerCategory({
+      category: log.category,
+      title: log.title,
+      description: log.note,
+      pointerIconType: log.pointerIconType
+    }).code === 'NON_INCIDENT';
+  if (!isNonIncident) return null;
+  return (
+    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 text-xs font-mono font-bold">
+      <User className="w-3.5 h-3.5" />
+      <span>{NON_INCIDENT_POINTER_META.shortLabel}</span>
+    </span>
+  );
 };
-
-export { computeTwoMinFadeSecondsLeft };
 
 const getLogStatusMeta = (log: IncidentLogEntry): {
   label: string;
@@ -336,7 +348,6 @@ export const MyReportsPage: React.FC = () => {
 
   const [logs, setLogs] = useState<IncidentLogEntry[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const debouncedSearch = useDebounce(searchQuery, 250);
@@ -384,7 +395,11 @@ export const MyReportsPage: React.FC = () => {
       ]);
 
       const rawReports: ReportItem[] = [];
+      const myReportIds = new Set<string>();
       if (myReportsRes.status === 'fulfilled' && Array.isArray(myReportsRes.value)) {
+        myReportsRes.value.forEach((r) => {
+          if (r && r.id) myReportIds.add(r.id);
+        });
         rawReports.push(...myReportsRes.value);
       }
       if (agencyReportsRes.status === 'fulfilled' && Array.isArray(agencyReportsRes.value)) {
@@ -427,7 +442,23 @@ export const MyReportsPage: React.FC = () => {
         }
       });
 
-      const uniqueReports = Array.from(deduplicatedMap.values());
+      const uniqueReports = Array.from(deduplicatedMap.values()).filter(
+        (r) =>
+          myReportIds.has(r.id) ||
+          isIncidentVisibleToViewer(
+            {
+              id: r.id,
+              visibilityScope: r.visibilityScope,
+              involvedAgencies: r.involvedAgencies,
+              recommendedAgency: r.recommendedAgencyUnit,
+              category: r.category,
+              title: r.title,
+              description: r.note,
+              allocatedUnitCode: r.allocatedUnitCode
+            },
+            activeAgencyUnit
+          )
+      );
       const evidenceEntries = await Promise.all(
         uniqueReports.slice(0, 25).map(async (r) => {
           try {
@@ -517,6 +548,7 @@ export const MyReportsPage: React.FC = () => {
           isHardwareGeolocated: r.isHardwareGeolocated,
           aiAutoApproved: r.aiAutoApproved,
           aiVerificationStatus: r.aiVerificationStatus,
+          pointerIconType: r.pointerIconType ?? null,
           closureSummary: r.closureSummary,
           closureApprovalMode: r.closureApprovalMode,
           taggedColleagues: r.taggedColleagues,
@@ -582,21 +614,6 @@ export const MyReportsPage: React.FC = () => {
       window.removeEventListener('resqtrack:incident_created', handleExternalUpdate);
     };
   }, [loadAllIncidentLogs]);
-
-  // 1-second live tick solely for live 2-minute Done fade countdown notice (no premature auto-close)
-  useEffect(() => {
-    const hasActiveFade = logs.some((l) => {
-      const rem = computeTwoMinFadeSecondsLeft(l.resolvedAt, l.closedAt, l.status, nowMs);
-      return rem !== null && rem > 0;
-    });
-    if (!hasActiveFade) return;
-
-    const intervalId = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-
-    return () => window.clearInterval(intervalId);
-  }, [logs, nowMs]);
 
   const { totalLogged, activeInAction, verifiedActioned, resolvedMissions, workingProgressCount } = useMemo(() => {
     const safeLogs = Array.isArray(logs) ? logs : [];
@@ -851,7 +868,7 @@ export const MyReportsPage: React.FC = () => {
 
       await loadAllIncidentLogs();
       window.dispatchEvent(new CustomEvent('resqtrack:report', { detail: res?.report }));
-      showToast(`Report ${finalRefCode} saved to PostgreSQL`);
+      showToast(`Report ${finalRefCode} submitted · Pending Admin Review`);
       setIsCreateModalOpen(false);
       setNewTitle('');
       setNewNote('');
@@ -897,7 +914,7 @@ export const MyReportsPage: React.FC = () => {
             {agencyHeaderMeta.title}
           </h1>
           <p className="text-sm text-[#E9D9D0] font-mono mt-1">
-            Incident reports, verification, and evidence
+            Logs, verification, and evidence
           </p>
         </div>
 
@@ -1089,26 +1106,22 @@ export const MyReportsPage: React.FC = () => {
       ) : paginatedItems.length === 0 ? (
         <div className="clay-surface p-12 text-center bg-[#F7F1EA] border border-[#670626]/15 rounded-2xl">
           <ClipboardList className="w-9 h-9 mx-auto mb-2.5 text-[#A83B4D]" />
-          <h3 className="text-lg font-black text-[#670626] font-mono">No matching reports</h3>
-          <p className="text-sm text-[#A83B4D] font-mono mt-1">
-            No incident logs found in database.
-          </p>
+          <h3 className="text-lg font-black text-[#670626] font-mono">No logs found.</h3>
         </div>
       ) : viewMode === 'card' ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {paginatedItems.map((log) => {
             const sevClass = getClaySeverityBadge(log.severity);
-            const fadeSecLeft = computeTwoMinFadeSecondsLeft(log.resolvedAt, log.closedAt, log.status, nowMs);
             const isPcrOnly = isSyntheticPcrLogId(log.id) || !log.rawReport;
             const isRejected = log.status === 'Rejected';
             const isWorkingProgress = isWorkingProgressStatus(log.status);
-            const effectivelyClosed = Boolean(!isRejected && (log.isClosed || fadeSecLeft !== null));
-            const progressPct =
-              fadeSecLeft !== null
-                ? Math.min(100, Math.max(0, Math.round(((120 - fadeSecLeft) / 120) * 100)))
-                : effectivelyClosed
-                ? 100
-                : 0;
+            const effectivelyClosed = Boolean(
+              !isRejected &&
+                (log.isClosed ||
+                  log.status === 'Resolved' ||
+                  log.status === 'Closed' ||
+                  Boolean(log.resolvedAt || log.closedAt))
+            );
             const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
 
             return (
@@ -1137,6 +1150,7 @@ export const MyReportsPage: React.FC = () => {
                       <span className="px-2.5 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono font-bold text-[#670626]">
                         {log.unitCode}
                       </span>
+                      {renderNonIncidentBadge(log)}
                     </div>
 
                     {isRejected ? (
@@ -1147,11 +1161,7 @@ export const MyReportsPage: React.FC = () => {
                     ) : effectivelyClosed ? (
                       <span className="px-3 py-1 rounded-lg bg-emerald-100 border border-emerald-700/30 text-emerald-900 text-xs font-mono font-bold flex items-center gap-1.5">
                         <Lock className="w-3.5 h-3.5" />
-                        <span>
-                          {fadeSecLeft !== null && fadeSecLeft > 0
-                            ? `Mark as Done · ${formatMmSs(fadeSecLeft)}`
-                            : 'Mark as Done'}
-                        </span>
+                        <span>Done</span>
                       </span>
                     ) : isWorkingProgress ? (
                       <span className="px-3 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-mono font-bold flex items-center gap-1.5">
@@ -1166,7 +1176,7 @@ export const MyReportsPage: React.FC = () => {
                     ) : (
                       <span className="px-3 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-mono font-bold flex items-center gap-1.5">
                         <Activity className="w-3.5 h-3.5" />
-                        <span>{log.status}</span>
+                        <span>Pending Admin Review</span>
                       </span>
                     )}
                   </div>
@@ -1200,31 +1210,13 @@ export const MyReportsPage: React.FC = () => {
                         <span>{formatEvidenceTimestampExact(log.closedAt)}</span>
                       </div>
                     ) : effectivelyClosed ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-xs font-mono text-emerald-900 font-bold">
-                          <span>
-                            {fadeSecLeft !== null && fadeSecLeft > 0
-                              ? 'Mark as Done (Map Fade Countdown)'
-                              : 'Case Resolved (Mark as Done)'}
-                          </span>
-                          <span>
-                            {fadeSecLeft !== null && fadeSecLeft > 0
-                              ? `${formatMmSs(fadeSecLeft)} (${progressPct}%)`
-                              : formatEvidenceTimestampExact(log.closedAt || log.resolvedAt)}
-                          </span>
-                        </div>
-                        {fadeSecLeft !== null && fadeSecLeft > 0 && (
-                          <div className="w-full h-2.5 rounded-full bg-[#F7F1EA] overflow-hidden border border-emerald-700/25">
-                            <div
-                              className="h-full bg-gradient-to-r from-[#670626] via-[#A83B4D] to-emerald-600 transition-all duration-500"
-                              style={{ width: `${progressPct}%` }}
-                            />
-                          </div>
-                        )}
+                      <div className="flex items-center justify-between text-xs font-mono text-emerald-900 font-bold">
+                        <span>Done · Removed from map</span>
+                        <span>{formatEvidenceTimestampExact(log.closedAt || log.resolvedAt)}</span>
                       </div>
                     ) : isPcrOnly ? (
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#5C313E] font-bold">
-                        <span>Standalone PCR Log — Patient Care Record Only</span>
+                        <span>PCR Record Only</span>
                         <span className="px-2.5 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626]">
                           PCR Only
                         </span>
@@ -1233,8 +1225,8 @@ export const MyReportsPage: React.FC = () => {
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#670626] font-bold">
                         <span>
                           {isWorkingProgress
-                            ? 'Working Progress — Awaiting Final Clearance'
-                            : 'Approved — Ready for Field Closure Evidence'}
+                            ? 'Working Progress'
+                            : 'Approved · Ready for closure'}
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
                           {log.rawReport && (
@@ -1247,7 +1239,7 @@ export const MyReportsPage: React.FC = () => {
                               className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-mono text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                             >
                               <CheckCircle2 className="w-3 h-3" />
-                              <span>Submit Evidence / Close</span>
+                              <span>Close / Evidence</span>
                             </button>
                           )}
                         </div>
@@ -1255,10 +1247,10 @@ export const MyReportsPage: React.FC = () => {
                     ) : (
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-mono text-amber-900 font-bold">
-                          {awaitingVerification ? 'Awaiting Verification' : 'Awaiting Triage'}
+                          {awaitingVerification ? 'Pending Admin Review' : 'Pending Review'}
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {log.rawReport && (
+                          {!awaitingVerification && log.rawReport && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1268,7 +1260,7 @@ export const MyReportsPage: React.FC = () => {
                               className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-mono text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                             >
                               <CheckCircle2 className="w-3 h-3" />
-                              <span>Submit Evidence / Close</span>
+                              <span>Close / Evidence</span>
                             </button>
                           )}
                         </div>
@@ -1319,18 +1311,17 @@ export const MyReportsPage: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[#670626]/12 bg-[#F7F1EA]">
               {paginatedItems.map((log) => {
-                const fadeSecLeft = computeTwoMinFadeSecondsLeft(log.resolvedAt, log.closedAt, log.status, nowMs);
                 const isPcrOnly = isSyntheticPcrLogId(log.id) || !log.rawReport;
                 const isRejected = log.status === 'Rejected';
                 const isWorkingProgress = isWorkingProgressStatus(log.status);
                 const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
-                const effectivelyClosed = Boolean(!isRejected && (log.isClosed || fadeSecLeft !== null));
-                const progressPct =
-                  fadeSecLeft !== null
-                    ? Math.min(100, Math.max(0, Math.round(((120 - fadeSecLeft) / 120) * 100)))
-                    : effectivelyClosed
-                    ? 100
-                    : 0;
+                const effectivelyClosed = Boolean(
+                  !isRejected &&
+                    (log.isClosed ||
+                      log.status === 'Resolved' ||
+                      log.status === 'Closed' ||
+                      Boolean(log.resolvedAt || log.closedAt))
+                );
 
                 return (
                   <tr
@@ -1348,8 +1339,9 @@ export const MyReportsPage: React.FC = () => {
                     </td>
                     <td className="p-4">
                       <div className="text-[#2B010E] font-sans font-bold line-clamp-1">{log.title}</div>
-                      <div className="text-xs text-[#A83B4D] mt-0.5">
-                        {log.casualties.length === 0 ? '0 PCRs logged' : `${log.casualties.length} PCR`} · {log.unitCode}
+                      <div className="text-xs text-[#A83B4D] mt-0.5 flex flex-wrap items-center gap-1.5">
+                        <span>{log.casualties.length === 0 ? '0 PCR' : `${log.casualties.length} PCR`} · {log.unitCode}</span>
+                        {renderNonIncidentBadge(log)}
                       </div>
                     </td>
                     <td className="p-4 text-[#5C313E] whitespace-nowrap">
@@ -1368,24 +1360,10 @@ export const MyReportsPage: React.FC = () => {
                           <span>Rejected</span>
                         </span>
                       ) : effectivelyClosed ? (
-                        <div className="flex flex-col gap-1">
-                          <span className="px-2.5 py-1 rounded-lg bg-emerald-100 border border-emerald-700/30 text-emerald-900 text-xs font-bold inline-flex items-center gap-1 w-fit">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>
-                              {fadeSecLeft !== null && fadeSecLeft > 0
-                                ? `Mark as Done · ${formatMmSs(fadeSecLeft)}`
-                                : 'Mark as Done'}
-                            </span>
-                          </span>
-                          {fadeSecLeft !== null && fadeSecLeft > 0 && (
-                            <div className="w-36 h-1.5 rounded-full bg-[#E9D9D0] overflow-hidden border border-emerald-700/20">
-                              <div
-                                className="h-full bg-emerald-600 transition-all duration-500"
-                                style={{ width: `${progressPct}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-100 border border-emerald-700/30 text-emerald-900 text-xs font-bold inline-flex items-center gap-1 w-fit">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Done</span>
+                        </span>
                       ) : isWorkingProgress ? (
                         <span className="px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-bold inline-flex items-center gap-1">
                           <Timer className="w-3.5 h-3.5" />
@@ -1398,19 +1376,19 @@ export const MyReportsPage: React.FC = () => {
                         </span>
                       ) : (
                         <span className="px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-700/30 text-amber-900 text-xs font-bold">
-                          {log.status}
+                          Pending Admin Review
                         </span>
                       )}
                     </td>
                     <td className="p-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                       {isPcrOnly ? (
-                        <span className="text-xs text-[#7A4E59] font-bold">PCR Record Only</span>
+                        <span className="text-xs text-[#7A4E59] font-bold">PCR Only</span>
                       ) : isRejected ? (
                         <span className="text-xs text-[#991B1B] font-bold">Rejected</span>
                       ) : effectivelyClosed ? (
-                        <span className="text-xs text-emerald-800 font-bold">Closed</span>
+                        <span className="text-xs text-emerald-800 font-bold">Done</span>
                       ) : awaitingVerification ? (
-                        <span className="text-xs text-amber-900 font-bold">Awaiting Verification</span>
+                        <span className="text-xs text-amber-900 font-bold">Pending Admin Review</span>
                       ) : (
                         <div className="inline-flex items-center gap-1.5">
                           {log.rawReport && (
@@ -1485,22 +1463,16 @@ export const MyReportsPage: React.FC = () => {
 
       {/* Incident Log Details Modal */}
       {selectedLog && (() => {
-        const modalFadeSecLeft = computeTwoMinFadeSecondsLeft(
-          selectedLog.resolvedAt,
-          selectedLog.closedAt,
-          selectedLog.status,
-          nowMs
-        );
         const modalRejected = selectedLog.status === 'Rejected';
         const modalIsPcrOnly = isSyntheticPcrLogId(selectedLog.id) || !selectedLog.rawReport;
         const modalIsWorkingProgress = isWorkingProgressStatus(selectedLog.status);
-        const modalClosed = Boolean(!modalRejected && (selectedLog.isClosed || modalFadeSecLeft !== null));
-        const modalProgressPct =
-          modalFadeSecLeft !== null
-            ? Math.min(100, Math.max(0, Math.round(((120 - modalFadeSecLeft) / 120) * 100)))
-            : modalClosed
-            ? 100
-            : 0;
+        const modalClosed = Boolean(
+          !modalRejected &&
+            (selectedLog.isClosed ||
+              selectedLog.status === 'Resolved' ||
+              selectedLog.status === 'Closed' ||
+              Boolean(selectedLog.resolvedAt || selectedLog.closedAt))
+        );
 
         return (
           <DefaultFloatingModalCard
@@ -1521,6 +1493,7 @@ export const MyReportsPage: React.FC = () => {
                     <span className="px-2.5 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#670626] text-xs font-bold">
                       {selectedLog.category}
                     </span>
+                    {renderNonIncidentBadge(selectedLog)}
                   </div>
                   <h3 className="text-xl font-black text-[#2B010E] font-sans mt-1.5">{selectedLog.title}</h3>
                 </div>
@@ -1533,11 +1506,7 @@ export const MyReportsPage: React.FC = () => {
                 ) : modalClosed ? (
                   <span className="px-3.5 py-2 rounded-xl bg-emerald-100 text-emerald-900 border border-emerald-700/30 font-bold inline-flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>
-                      {modalFadeSecLeft !== null && modalFadeSecLeft > 0
-                        ? `Mark as Done · ${formatMmSs(modalFadeSecLeft)}`
-                        : 'Mark as Done'}
-                    </span>
+                    <span>Done</span>
                   </span>
                 ) : modalIsWorkingProgress ? (
                   <span className="px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 border border-amber-700/30 font-bold inline-flex items-center gap-1.5">
@@ -1552,7 +1521,7 @@ export const MyReportsPage: React.FC = () => {
                 ) : (
                   <span className="px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 border border-amber-700/30 font-bold inline-flex items-center gap-1.5">
                     <Activity className="w-4 h-4" />
-                    <span>{selectedLog.status}</span>
+                    <span>Pending Admin Review</span>
                   </span>
                 )}
               </div>
@@ -1574,7 +1543,7 @@ export const MyReportsPage: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
                   <span className="text-sm font-bold text-[#670626] flex items-center gap-1.5">
                     <Clock className="w-4 h-4" />
-                    <span>Closure & Map Fade Status</span>
+                    <span>Case Status</span>
                   </span>
                 </div>
 
@@ -1584,37 +1553,19 @@ export const MyReportsPage: React.FC = () => {
                     <span>{formatEvidenceTimestampExact(selectedLog.closedAt)}</span>
                   </div>
                 ) : modalClosed ? (
-                  <div className="space-y-2">
-                    <div className="text-emerald-900 font-bold text-sm flex items-center justify-between">
-                      <span>
-                        {modalFadeSecLeft !== null && modalFadeSecLeft > 0
-                          ? 'Mark as Done (2-Min Map Icon Fade)'
-                          : 'Case Resolved (Mark as Done)'}
-                      </span>
-                      <span>
-                        {modalFadeSecLeft !== null && modalFadeSecLeft > 0
-                          ? `${formatMmSs(modalFadeSecLeft)} (${modalProgressPct}%)`
-                          : formatEvidenceTimestampExact(selectedLog.closedAt || selectedLog.resolvedAt)}
-                      </span>
-                    </div>
-                    {modalFadeSecLeft !== null && modalFadeSecLeft > 0 && (
-                      <div className="w-full h-3 rounded-full bg-[#F7F1EA] overflow-hidden border border-emerald-700/25">
-                        <div
-                          className="h-full bg-gradient-to-r from-[#670626] via-[#A83B4D] to-emerald-600 transition-all duration-500"
-                          style={{ width: `${modalProgressPct}%` }}
-                        />
-                      </div>
-                    )}
+                  <div className="text-emerald-900 font-bold text-sm flex items-center justify-between">
+                    <span>Done · Removed from map</span>
+                    <span>{formatEvidenceTimestampExact(selectedLog.closedAt || selectedLog.resolvedAt)}</span>
                   </div>
                 ) : selectedLog.isVerified ? (
                   <p className="text-[#670626] text-sm font-semibold">
                     {modalIsWorkingProgress
-                      ? 'Working Progress — Submit final scene/treatment photo evidence to mark as Done.'
-                      : 'Approved — Ready for responder closure photo evidence submission.'}
+                      ? 'Working Progress'
+                      : 'Approved · Ready for closure evidence.'}
                   </p>
                 ) : (
                   <p className="text-[#5C313E] text-sm">
-                    Awaiting field triage or responder closure evidence.
+                    Pending Admin Review.
                   </p>
                 )}
               </div>
@@ -1812,14 +1763,14 @@ export const MyReportsPage: React.FC = () => {
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2 border-t border-[#670626]/15">
-                {!selectedLog.isClosed && selectedLog.rawReport && (
+                {!selectedLog.isClosed && !isAwaitingVerificationStatus(selectedLog.status) && selectedLog.rawReport && (
                   <Button
                     variant="action-green"
                     size="sm"
                     onClick={() => setClosureTargetReport(selectedLog.rawReport ?? null)}
                   >
                     <CheckCircle2 className="w-4 h-4 inline mr-1.5" />
-                    <span>Submit Duty Evidence / Close Case</span>
+                    <span>Close / Evidence</span>
                   </Button>
                 )}
                 <Button variant="outline" size="sm" onClick={() => setSelectedLogId(null)}>
@@ -1848,6 +1799,7 @@ export const MyReportsPage: React.FC = () => {
           isOpen={isCreateModalOpen}
           onClose={() => setIsCreateModalOpen(false)}
           title="New Incident Report"
+          subtitle="Routes to LDRRMO Admin for manual review (Pending Admin Review)."
           maxWidth="max-w-2xl"
         >
           <form onSubmit={handleCreateLogSubmit} className="flex flex-col gap-4 text-sm font-mono text-[#2B010E]">
