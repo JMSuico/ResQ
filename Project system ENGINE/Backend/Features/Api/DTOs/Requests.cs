@@ -145,18 +145,36 @@ public record DistressBeaconRequest(
     double Latitude,
     double Longitude,
     double? GpsAccuracyMeters = null,
-    long? Timestamp = null
+    long? Timestamp = null,
+    string? LocationLabel = null
 );
 
 public record AllocateReportRequest(
     Guid? UnitId = null,
-    Guid? ResponderId = null
+    Guid? ResponderId = null,
+    List<Guid>? UnitIds = null,
+    bool Append = false
+)
+{
+    public Guid? ResolveUnitId() => UnitId ?? ResponderId;
+}
+
+public record ModifyDeployRequest(
+    List<Guid>? KeepUnitIds = null,
+    List<Guid>? AddUnitIds = null,
+    List<Guid>? CancelUnitIds = null,
+    string? Reason = null
 );
 
 public record VerifyReportRequest(
     ReportStatus Status,
     string? AdminNote = null,
     IncidentSeverity? Severity = null
+);
+
+public record UpdateInvestigationStatusRequest(
+    InvestigationStatus InvestigationStatus,
+    string? AdminNote = null
 );
 
 public record UpdateSeverityRequest(

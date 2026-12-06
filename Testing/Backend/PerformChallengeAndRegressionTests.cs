@@ -1,0 +1,1224 @@
+// [Layer: Testing/Backend]
+// Responsibility: Wave 3 Perform-Challenge & Regression tests covering Biometric Encryption/Decryption & Layer 4 Cosine,
+// 5-Min Timing Sync & Layer 3 / poseSamples support, Admin Investigation Status Strategy/Controller/Audit,
+// Coordinate-to-Address Beacon Sync, XSS/Truncation Guards, Visibility Scope Isolation, and Manual-Only Responder Approval.
+// Invariant: C# .NET 10, xUnit 2.9.3, universal lambda expressions (=>), real EF InMemory + Services + Controllers, zero emojis.
+
+using System.Text.Json;
+using Backend.Features.Api.Controllers;
+using Backend.Features.Api.DTOs;
+using Backend.Features.Data;
+using Backend.Features.Data.Enums;
+using Backend.Features.Data.Models;
+using Backend.Features.Helpers.Infrastructure;
+using Backend.Features.Repositories.Implementations;
+using Backend.Features.Services.Implementations;
+using Backend.Features.Services.IncidentVision;
+using Backend.Features.Services.Interfaces;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging.Abstractions;
+using ResQTrack.Backend.Features.Services.Biometrics;
+using ResQTrack.Backend.Features.Services.Standby;
+
+namespace Backend.Tests;
+
+public class PerformChallengeAndRegressionTests
+{
+    private const string TinyPngDataUrl =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+
+    private static AppDbContext CreateInMemoryDbContext() =>
+        new(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"ResQTrack_Wave3_{Guid.NewGuid():N}")
+            .Options);
+
+    private static float[] CreateNormalized128DVector(int seed = 17)
+    {
+        var vec = new float[128];
+        double sumSq = 0.0;
+        for (int i = 0; i < 128; i++)
+        {
+            double val = Math.Sin((i + 1) * 0.37 + seed) + Math.Cos((i + 3) * 0.19 - seed * 0.5);
+            vec[i] = (float)val;
+            sumSq += val * val;
+        }
+
+        double norm = Math.Sqrt(sumSq);
+        for (int i = 0; i < 128; i++)
+        {
+            vec[i] = (float)(vec[i] / norm);
+        }
+
+        return vec;
+    }
+
+    private static byte[] ToFloatBytes(float[] vector)
+    {
+        var bytes = new byte[vector.Length * sizeof(float)];
+        Buffer.BlockCopy(vector, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    private static async Task<User> SeedUserAsync(
+        AppDbContext db,
+        UserRole role,
+        ResponderUnitType unit,
+        string email,
+        AccountStatus status = AccountStatus.Verified,
+        string? fullName = null)
+    {
+        var (hash, salt) = ScryptPasswordHelper.HashPassword("StrongPass123!@#");
+        var user = new User
+        {
+            Email = email,
+            FullName = fullName ?? $"{role} Test User",
+            DisplayName = fullName ?? $"{role} Test User",
+            Role = role,
+            Unit = unit,
+            Status = status,
+            FaceVerified = status == AccountStatus.Verified,
+            PasswordHash = hash,
+            PasswordSalt = salt
+        };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        return user;
+    }
+
+    private static ReportService CreateReportService(
+        AppDbContext db,
+        IIncidentSceneAiAnalysisStrategy? visionStrategy = null,
+        IIncidentAutoApprovalStrategy? autoApprovalStrategy = null,
+        IIncidentClosureAiStrategy? closureAiStrategy = null) =>
+        new(
+            new ReportRepository(db),
+            new UserRepository(db),
+            new AuditLogRepository(db),
+            incidentVisionStrategy: visionStrategy,
+            incidentAutoApprovalStrategy: autoApprovalStrategy,
+            db: db,
+            closureAiStrategy: closureAiStrategy);
+
+    private static ReportsController CreateReportsController(
+        ReportService reportService,
+        AppDbContext db,
+        string tempRoot,
+        UserRole role,
+        Guid userId,
+        ResponderUnitType unit = ResponderUnitType.None,
+        string? fullName = null)
+    {
+        var controller = new ReportsController(
+            reportService,
+            new TestWebHostEnvironment(tempRoot),
+            new UserRepository(db));
+
+        var httpContext = new DefaultHttpContext();
+        httpContext.Items["UserRole"] = role;
+        httpContext.Items["UserId"] = userId;
+        httpContext.Items["UserUnit"] = unit;
+        if (!string.IsNullOrWhiteSpace(fullName))
+        {
+            httpContext.Items["User"] = new User
+            {
+                Id = userId,
+                Role = role,
+                Unit = unit,
+                FullName = fullName
+            };
+        }
+
+        controller.ControllerContext = new ControllerContext { HttpContext = httpContext };
+        return controller;
+    }
+
+    [Fact]
+    public async Task BiometricEncryption_AndLayer4Cosine_DecryptsEncrypted128DTemplateAndPassesAllFiveLayers()
+    {
+        using var db = CreateInMemoryDbContext();
+        User resident = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "bio.cosine@resqtrack.gov.ph");
+
+        float[] enrolledVector = CreateNormalized128DVector(seed: 42);
+        byte[] plainBytes = ToFloatBytes(enrolledVector);
+        byte[] encryptedBytes = CaptureStorageHelper.EncryptBiometricTemplateBytes(plainBytes);
+
+        // Must carry the AES-256-GCM "RQTE" header rather than raw plaintext floats
+        Assert.True(encryptedBytes.Length > plainBytes.Length);
+        Assert.Equal((byte)'R', encryptedBytes[0]);
+        Assert.Equal((byte)'Q', encryptedBytes[1]);
+        Assert.Equal((byte)'T', encryptedBytes[2]);
+        Assert.Equal((byte)'E', encryptedBytes[3]);
+
+        var enrollment = new BiometricEnrollment
+        {
+            UserId = resident.Id,
+            EncryptedTemplateData = encryptedBytes,
+            EnrollmentStatus = "ACTIVE",
+            TrainingStatus = "READY",
+            EnrolledAtUtc = DateTime.UtcNow.AddMinutes(-10),
+            TrainingCompletedAtUtc = DateTime.UtcNow.AddMinutes(-5)
+        };
+        db.BiometricEnrollments.Add(enrollment);
+        await db.SaveChangesAsync();
+
+        // DescriptorVectorJson must decrypt back to the exact 128 floats (never AES-GCM header/ciphertext noise)
+        string? decryptedJson = enrollment.DescriptorVectorJson;
+        Assert.False(string.IsNullOrWhiteSpace(decryptedJson));
+        float[]? roundTripped = JsonSerializer.Deserialize<float[]>(decryptedJson!);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(128, roundTripped!.Length);
+        for (int i = 0; i < 128; i++)
+        {
+            Assert.Equal(enrolledVector[i], roundTripped[i], precision: 5);
+        }
+
+        var strategy = new MultiLayerBiometricLoginStrategy(db);
+        BiometricMultiLayerEvaluationResult eval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = resident.Email,
+            LiveDescriptorVector = enrolledVector,
+            LivenessScore = 0.96,
+            PortalOrigin = "ResponderCivilian"
+        });
+
+        Assert.True(eval.IsValidated, eval.FailureReason);
+        Assert.Equal("SUCCESS_LOGIN", eval.ValidationVerdict);
+        Assert.True(eval.CosineSimilarity >= 0.82, $"Expected cosine >= 0.82, actual {eval.CosineSimilarity:F4}");
+        Assert.Equal(resident.Id, eval.MatchedUserId);
+        Assert.Equal(5, eval.Layers.Count);
+        Assert.All(eval.Layers, layer => Assert.True(layer.Passed, $"Layer {layer.LayerNumber} failed: {layer.Detail}"));
+    }
+
+    [Fact]
+    public async Task BiometricTimingSync_Layer3AllowsElapsedLearning_RejectsFutureLearning_AndPromotesStatus()
+    {
+        using var db = CreateInMemoryDbContext();
+        User elapsedUser = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "elapsed.bio@resqtrack.gov.ph");
+        User pendingUser = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "pending.bio@resqtrack.gov.ph");
+
+        float[] elapsedVec = CreateNormalized128DVector(seed: 101);
+        float[] pendingVec = CreateNormalized128DVector(seed: 202);
+
+        db.BiometricEnrollments.AddRange(
+            new BiometricEnrollment
+            {
+                UserId = elapsedUser.Id,
+                EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(ToFloatBytes(elapsedVec)),
+                EnrollmentStatus = "ACTIVE",
+                TrainingStatus = "LEARNING",
+                TrainingStartedAtUtc = DateTime.UtcNow.AddMinutes(-6),
+                TrainingReadyTargetUtc = DateTime.UtcNow.AddSeconds(-2),
+                TrainingNotes = "Queued for asynchronous multi-frame AI facial learning."
+            },
+            new BiometricEnrollment
+            {
+                UserId = pendingUser.Id,
+                EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(ToFloatBytes(pendingVec)),
+                EnrollmentStatus = "ACTIVE",
+                TrainingStatus = "LEARNING",
+                TrainingStartedAtUtc = DateTime.UtcNow.AddMinutes(-2),
+                TrainingReadyTargetUtc = DateTime.UtcNow.AddMinutes(3),
+                TrainingNotes = "Queued for asynchronous multi-frame AI facial learning."
+            });
+        await db.SaveChangesAsync();
+
+        var strategy = new MultiLayerBiometricLoginStrategy(db);
+
+        // 1. Elapsed LEARNING enrollment passes Layer 3 immediately without waiting for background worker
+        BiometricMultiLayerEvaluationResult elapsedEval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = elapsedUser.Email,
+            LiveDescriptorVector = elapsedVec,
+            LivenessScore = 0.95,
+            PortalOrigin = "ResponderCivilian"
+        });
+
+        Assert.True(elapsedEval.IsValidated, elapsedEval.FailureReason);
+        Assert.Equal("SUCCESS_LOGIN", elapsedEval.ValidationVerdict);
+        Assert.True(elapsedEval.Layers.Single(l => l.LayerNumber == 3).Passed);
+
+        // 2. Non-elapsed LEARNING enrollment (+3 min remaining) is cleanly rejected at Layer 3
+        BiometricMultiLayerEvaluationResult pendingEval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = pendingUser.Email,
+            LiveDescriptorVector = pendingVec,
+            LivenessScore = 0.95,
+            PortalOrigin = "ResponderCivilian"
+        });
+
+        Assert.False(pendingEval.IsValidated);
+        Assert.Equal("INVALID", pendingEval.ValidationVerdict);
+        BiometricLoginLayerResultDto pendingLayer3 = pendingEval.Layers.Single(l => l.LayerNumber == 3);
+        Assert.Equal("DATABASE_TRAINED_KNOWLEDGE_LOOKUP", pendingLayer3.LayerCode);
+        Assert.False(pendingLayer3.Passed);
+
+        // 3. IdentityAiService.GetBiometricTrainingStatusAsync promotes elapsed usable LEARNING -> READY in DB
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>()).Build();
+        var identityAiService = new IdentityAiService(
+            new TestHttpClientFactory(),
+            config,
+            NullLogger<IdentityAiService>.Instance,
+            db: db);
+
+        BiometricTrainingStatusDto statusDto = await identityAiService.GetBiometricTrainingStatusAsync(elapsedUser.Email);
+
+        Assert.True(statusDto.IsReady);
+        Assert.True(statusDto.Ready);
+        Assert.Equal("READY", statusDto.TrainingStatus);
+        Assert.Equal("READY", statusDto.BiometricTrainingStatus);
+
+        BiometricEnrollment persisted = await db.BiometricEnrollments
+            .AsNoTracking()
+            .FirstAsync(b => b.UserId == elapsedUser.Id);
+        Assert.Equal("READY", persisted.TrainingStatus);
+        Assert.NotNull(persisted.TrainingCompletedAtUtc);
+    }
+
+    [Fact]
+    public void ClaudeCachedPoseIdentityStrategy_HasUsablePoseFrames_ParsesPoseSamplesArray()
+    {
+        string poseSamplesJson = JsonSerializer.Serialize(new
+        {
+            poseSamples = new[]
+            {
+                new { pose = "CENTER", frameDataUrl = TinyPngDataUrl }
+            }
+        });
+
+        bool usable = ClaudeCachedPoseIdentityStrategy.HasUsablePoseFrames(poseSamplesJson);
+
+        Assert.True(usable);
+        Assert.False(ClaudeCachedPoseIdentityStrategy.HasUsablePoseFrames("{\"poseSamples\":[]}"));
+    }
+
+    [Fact]
+    public async Task AuthController_BiometricLoginAsync_UnknownEmailReturns401WithLayer3Failed()
+    {
+        using var db = CreateInMemoryDbContext();
+        var authService = new AuthService(
+            new UserRepository(db),
+            new SessionRepository(db),
+            new AuditLogRepository(db),
+            db: db);
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"resq_authctrl_{Guid.NewGuid():N}");
+        var controller = new AuthController(authService, new TestWebHostEnvironment(tempRoot));
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        IActionResult actionResult = await controller.BiometricLoginAsync(
+            new BiometricLoginRequest(
+                Email: "unknown.resident@resqtrack.gov.ph",
+                LiveDescriptorVector: CreateNormalized128DVector(seed: 7),
+                PortalOrigin: "ResponderCivilian",
+                LivenessScore: 0.96),
+            CancellationToken.None);
+
+        ObjectResult objResult = Assert.IsType<ObjectResult>(actionResult);
+        Assert.Equal(StatusCodes.Status401Unauthorized, objResult.StatusCode);
+
+        BiometricLoginErrorResponse errorPayload = Assert.IsType<BiometricLoginErrorResponse>(objResult.Value);
+        Assert.Equal("INVALID", errorPayload.ValidationVerdict);
+        Assert.NotNull(errorPayload.ValidationLayers);
+        Assert.NotEmpty(errorPayload.ValidationLayers!);
+
+        BiometricLoginValidationLayerDto layer3 = Assert.Single(
+            errorPayload.ValidationLayers!,
+            l => l.LayerCode == "DATABASE_TRAINED_KNOWLEDGE_LOOKUP");
+        Assert.False(layer3.Passed);
+        Assert.Equal("FAILED", layer3.Status);
+    }
+
+    [Fact]
+    public async Task ReportsController_UpdateInvestigationStatusAsync_EnforcesRbacAndValidatesEnum()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.inv@resqtrack.gov.ph");
+        User responder = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, "pnp.inv@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.inv@resqtrack.gov.ph");
+
+        var report = new Report
+        {
+            ReferenceCode = "RESQ-20261206-INV001",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Highway Incident",
+            Note = "Initial dispatch log",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            Latitude = 8.5140,
+            Longitude = 123.2810,
+            LocationLabel = "Katipunan Highway"
+        };
+        db.Reports.Add(report);
+        await db.SaveChangesAsync();
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"resq_inv_rbac_{Guid.NewGuid():N}");
+        ReportService service = CreateReportService(db);
+
+        // Civilian -> 403 Forbidden
+        ReportsController civController = CreateReportsController(service, db, tempRoot, UserRole.Civilian, civilian.Id);
+        ObjectResult civResult = Assert.IsType<ObjectResult>(await civController.UpdateInvestigationStatusAsync(
+            report.Id,
+            new UpdateInvestigationStatusRequest(InvestigationStatus.ActiveCase, "Civilian attempt"),
+            CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, civResult.StatusCode);
+
+        // Responder -> 403 Forbidden
+        ReportsController respController = CreateReportsController(service, db, tempRoot, UserRole.Responder, responder.Id, ResponderUnitType.PNP);
+        ObjectResult respResult = Assert.IsType<ObjectResult>(await respController.UpdateInvestigationStatusAsync(
+            report.Id,
+            new UpdateInvestigationStatusRequest(InvestigationStatus.ActiveCase, "Responder attempt"),
+            CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, respResult.StatusCode);
+
+        // Admin + undefined enum (999) -> 400 BadRequest
+        ReportsController adminController = CreateReportsController(service, db, tempRoot, UserRole.LDRRMO_Admin, admin.Id, ResponderUnitType.LDRRMO);
+        BadRequestObjectResult badEnumResult = Assert.IsType<BadRequestObjectResult>(await adminController.UpdateInvestigationStatusAsync(
+            report.Id,
+            new UpdateInvestigationStatusRequest((InvestigationStatus)999, "Undefined status"),
+            CancellationToken.None));
+        Assert.Equal(StatusCodes.Status400BadRequest, badEnumResult.StatusCode);
+
+        // Admin + valid enum -> 200 OK
+        OkObjectResult okResult = Assert.IsType<OkObjectResult>(await adminController.UpdateInvestigationStatusAsync(
+            report.Id,
+            new UpdateInvestigationStatusRequest(InvestigationStatus.ActiveCase, "Admin escalation"),
+            CancellationToken.None));
+        Assert.Equal(StatusCodes.Status200OK, okResult.StatusCode);
+    }
+
+    [Fact]
+    public async Task InvestigationStatus_AllThreeGroupsPersistCleanlyPreserveOperationalStatusAndWriteChainedAudit()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.grp@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.grp@resqtrack.gov.ph");
+
+        var report = new Report
+        {
+            ReferenceCode = "RESQ-20261206-INVGRP",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Municipal Junction Collision",
+            Note = "Awaiting formal investigation tracking",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.Medium,
+            Status = ReportStatus.InProgress,
+            Latitude = 8.5142,
+            Longitude = 123.2815,
+            LocationLabel = "Katipunan Municipal Boulevard"
+        };
+        db.Reports.Add(report);
+        await db.SaveChangesAsync();
+
+        var strategy = new InvestigationStatusTransitionStrategy();
+        var expectedGroups = new (InvestigationStatus Status, string Group, bool Terminal)[]
+        {
+            (InvestigationStatus.OngoingInvestigation, "Not Finished", false),
+            (InvestigationStatus.OpenInvestigation, "Not Finished", false),
+            (InvestigationStatus.PreliminaryInvestigation, "Not Finished", false),
+            (InvestigationStatus.InactiveColdCase, "Not Finished", false),
+            (InvestigationStatus.ActiveCase, "Under Investigation", false),
+            (InvestigationStatus.PendingCase, "Under Investigation", false),
+            (InvestigationStatus.ClosedCase, "Done", true),
+            (InvestigationStatus.ResolvedCase, "Done", true),
+            (InvestigationStatus.SolvedCleared, "Done", true),
+            (InvestigationStatus.DismissedArchived, "Done", true)
+        };
+
+        ReportService service = CreateReportService(db);
+        string previousAuditHash = new('0', 64);
+
+        foreach (var (status, expectedGroup, expectedTerminal) in expectedGroups)
+        {
+            InvestigationStatusMetadata meta = strategy.Describe(status);
+            Assert.Equal(expectedGroup, meta.CategoryGroup);
+            Assert.Equal(expectedTerminal, meta.IsTerminalInvestigationState);
+
+            var (success, notFound, error, updatedDto) = await service.UpdateInvestigationStatusAsync(
+                report.Id,
+                admin.Id,
+                new UpdateInvestigationStatusRequest(status, $"Transition to {status}"),
+                CancellationToken.None);
+
+            Assert.True(success, error);
+            Assert.False(notFound);
+            Assert.NotNull(updatedDto);
+            Assert.Equal(status, updatedDto!.InvestigationStatus);
+            Assert.NotNull(updatedDto.InvestigationStatusUpdatedAt);
+            Assert.Equal(ReportStatus.InProgress, updatedDto.Status);
+
+            Report persistedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+            Assert.Equal(status, persistedReport.InvestigationStatus);
+            Assert.Equal(ReportStatus.InProgress, persistedReport.Status);
+            Assert.NotNull(persistedReport.InvestigationStatusUpdatedAt);
+
+            AuditLog latestAudit = await db.AuditLogs
+                .AsNoTracking()
+                .OrderByDescending(a => a.Timestamp)
+                .FirstAsync();
+            Assert.Equal("REPORT_INVESTIGATION_STATUS_UPDATED", latestAudit.Action);
+            Assert.Equal(previousAuditHash, latestAudit.PreviousHash);
+            Assert.Contains($"NewStatus: {status}", latestAudit.Payload);
+            Assert.Contains($"Group: {expectedGroup}", latestAudit.Payload);
+
+            string recomputed = AuditHelper.ComputeChainedHash(
+                latestAudit.PreviousHash,
+                latestAudit.Timestamp,
+                latestAudit.ActorUserId,
+                latestAudit.Action,
+                latestAudit.Payload);
+            Assert.Equal(recomputed, latestAudit.CurrentHash);
+
+            previousAuditHash = latestAudit.CurrentHash;
+        }
+    }
+
+    [Fact]
+    public async Task ReportService_RecordDistressBeaconAsync_UpdatesCoordinatesAndReplacesStaleLocationLabel()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.beacon@resqtrack.gov.ph");
+
+        var report = new Report
+        {
+            ReferenceCode = "RESQ-20261206-BEACON",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Live Distress Ping",
+            Note = "Moving resident distress beacon",
+            Category = IncidentCategory.MedicalEmergency,
+            Severity = IncidentSeverity.Critical,
+            Status = ReportStatus.Verified,
+            Latitude = 8.4901,
+            Longitude = 123.2602,
+            LocationLabel = "New Tambo, Katipunan, Zamboanga del Norte"
+        };
+        db.Reports.Add(report);
+        await db.SaveChangesAsync();
+
+        ReportService service = CreateReportService(db);
+        const string updatedAddress = "Katipunan Municipal Boulevard, Barangay Uno (Poblacion), Katipunan, Zamboanga del Norte";
+
+        bool recorded = await service.RecordDistressBeaconAsync(
+            report.Id,
+            new DistressBeaconRequest(
+                Latitude: 8.5142,
+                Longitude: 123.2815,
+                GpsAccuracyMeters: 4.5,
+                Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                LocationLabel: updatedAddress),
+            CancellationToken.None);
+
+        Assert.True(recorded);
+
+        Report persisted = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.Equal(8.5142, persisted.Latitude, precision: 6);
+        Assert.Equal(123.2815, persisted.Longitude, precision: 6);
+        Assert.Equal(8.5142, persisted.CurrentLatitude!.Value, precision: 6);
+        Assert.Equal(123.2815, persisted.CurrentLongitude!.Value, precision: 6);
+        Assert.Equal(updatedAddress, persisted.LocationLabel);
+        Assert.Equal(1, persisted.BeaconCount);
+        Assert.NotNull(persisted.LastBeaconAt);
+    }
+
+    [Fact]
+    public async Task AdversarialInputs_SanitizeAndTruncate_OnUpdateInvestigationStatusAndDistressBeacon()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.xss@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.xss@resqtrack.gov.ph");
+
+        var report = new Report
+        {
+            ReferenceCode = "RESQ-20261206-XSS001",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Sanitization Guard Check",
+            Note = "Adversarial input test",
+            Category = IncidentCategory.CrimeOrSecurity,
+            Severity = IncidentSeverity.Medium,
+            Status = ReportStatus.Reported,
+            Latitude = 8.5100,
+            Longitude = 123.2800,
+            LocationLabel = "Barangay Dos, Katipunan"
+        };
+        db.Reports.Add(report);
+        await db.SaveChangesAsync();
+
+        ReportService service = CreateReportService(db);
+
+        // 1. UpdateInvestigationStatusAsync with XSS script payload in AdminNote
+        var (xssOk, _, xssErr, _) = await service.UpdateInvestigationStatusAsync(
+            report.Id,
+            admin.Id,
+            new UpdateInvestigationStatusRequest(
+                InvestigationStatus.PreliminaryInvestigation,
+                "<script>alert('xss')</script>Verified field unit briefing"),
+            CancellationToken.None);
+        Assert.True(xssOk, xssErr);
+
+        AuditLog xssAudit = await db.AuditLogs.AsNoTracking().OrderByDescending(a => a.Timestamp).FirstAsync();
+        Assert.DoesNotContain("<script", xssAudit.Payload, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("alert('xss')", xssAudit.Payload, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Verified field unit briefing", xssAudit.Payload);
+
+        // 2. UpdateInvestigationStatusAsync with null and whitespace-only AdminNote
+        var (nullOk, _, nullErr, _) = await service.UpdateInvestigationStatusAsync(
+            report.Id,
+            admin.Id,
+            new UpdateInvestigationStatusRequest(InvestigationStatus.PendingCase, null),
+            CancellationToken.None);
+        Assert.True(nullOk, nullErr);
+
+        var (emptyOk, _, emptyErr, _) = await service.UpdateInvestigationStatusAsync(
+            report.Id,
+            admin.Id,
+            new UpdateInvestigationStatusRequest(InvestigationStatus.OpenInvestigation, "   "),
+            CancellationToken.None);
+        Assert.True(emptyOk, emptyErr);
+
+        AuditLog emptyAudit = await db.AuditLogs.AsNoTracking().OrderByDescending(a => a.Timestamp).FirstAsync();
+        Assert.Contains("Note: None", emptyAudit.Payload);
+
+        // 3. RecordDistressBeaconAsync with XSS + multiline + >255 char LocationLabel
+        string longAdversarialLabel = "<script>fetch('http://evil.local')</script>Katipunan\r\nBoulevard\t" + new string('Z', 320);
+        bool beaconSaved = await service.RecordDistressBeaconAsync(
+            report.Id,
+            new DistressBeaconRequest(8.5150, 123.2820, LocationLabel: longAdversarialLabel),
+            CancellationToken.None);
+        Assert.True(beaconSaved);
+
+        Report persisted = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.DoesNotContain("<script", persisted.LocationLabel, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("fetch(", persisted.LocationLabel, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\r", persisted.LocationLabel);
+        Assert.DoesNotContain("\n", persisted.LocationLabel);
+        Assert.DoesNotContain("\t", persisted.LocationLabel);
+        Assert.True(persisted.LocationLabel.Length <= 255, $"Expected <= 255 chars, got {persisted.LocationLabel.Length}");
+        Assert.StartsWith("Katipunan Boulevard", persisted.LocationLabel);
+    }
+
+    [Fact]
+    public async Task ResponderVisibilityScope_EnforcesStrictAgencyIsolationAndCivilianAllRespondersRule()
+    {
+        using var db = CreateInMemoryDbContext();
+        User reporterA = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "reporter.a@resqtrack.gov.ph");
+        User reporterB = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "reporter.b@resqtrack.gov.ph");
+
+        var rPnp = new Report
+        {
+            ReferenceCode = "RESQ-SCOPE-PNP",
+            ReporterId = reporterA.Id,
+            ReporterName = reporterA.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Sector Patrol Alert",
+            Note = "Unusual disturbance",
+            Category = IncidentCategory.CrimeOrSecurity,
+            Severity = IncidentSeverity.Medium,
+            Status = ReportStatus.Verified,
+            VisibilityScope = ResponderVisibilityScope.PnpOnly,
+            LocationLabel = "Barangay Uno"
+        };
+        var rMedic = new Report
+        {
+            ReferenceCode = "RESQ-SCOPE-MED",
+            ReporterId = reporterA.Id,
+            ReporterName = reporterA.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Clinic Assistance",
+            Note = "Patient transport requested",
+            Category = IncidentCategory.MedicalEmergency,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            VisibilityScope = ResponderVisibilityScope.MedicOnly,
+            LocationLabel = "Barangay Dos"
+        };
+        var rFire = new Report
+        {
+            ReferenceCode = "RESQ-SCOPE-FIRE",
+            ReporterId = reporterA.Id,
+            ReporterName = reporterA.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Brush Ignition",
+            Note = "Containment required",
+            Category = IncidentCategory.StructuralFire,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            VisibilityScope = ResponderVisibilityScope.FireOnly,
+            LocationLabel = "Barangay Tres"
+        };
+        var rPnpMedic = new Report
+        {
+            ReferenceCode = "RESQ-SCOPE-PM",
+            ReporterId = reporterA.Id,
+            ReporterName = reporterA.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Roadway Incident",
+            Note = "Two-agency coordination",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            VisibilityScope = ResponderVisibilityScope.PnpAndMedic,
+            LocationLabel = "Barangay Cuatro"
+        };
+        var rAll = new Report
+        {
+            ReferenceCode = "RESQ-SCOPE-ALL",
+            ReporterId = reporterA.Id,
+            ReporterName = reporterA.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Major Highway Pileup",
+            Note = "All emergency units required",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.Critical,
+            Status = ReportStatus.Verified,
+            VisibilityScope = ResponderVisibilityScope.AllResponders,
+            LocationLabel = "National Highway"
+        };
+
+        db.Reports.AddRange(rPnp, rMedic, rFire, rPnpMedic, rAll);
+        await db.SaveChangesAsync();
+
+        ReportService service = CreateReportService(db);
+
+        List<Guid> pnpIds = (await service.GetScopedReportsForResponderAsync(ResponderUnitType.PNP)).Select(r => r.Id).ToList();
+        Assert.Contains(rPnp.Id, pnpIds);
+        Assert.Contains(rPnpMedic.Id, pnpIds);
+        Assert.Contains(rAll.Id, pnpIds);
+        Assert.DoesNotContain(rMedic.Id, pnpIds);
+        Assert.DoesNotContain(rFire.Id, pnpIds);
+
+        List<Guid> medicIds = (await service.GetScopedReportsForResponderAsync(ResponderUnitType.RHU)).Select(r => r.Id).ToList();
+        Assert.Contains(rMedic.Id, medicIds);
+        Assert.Contains(rPnpMedic.Id, medicIds);
+        Assert.Contains(rAll.Id, medicIds);
+        Assert.DoesNotContain(rPnp.Id, medicIds);
+        Assert.DoesNotContain(rFire.Id, medicIds);
+
+        List<Guid> fireIds = (await service.GetScopedReportsForResponderAsync(ResponderUnitType.FIRE)).Select(r => r.Id).ToList();
+        Assert.Contains(rFire.Id, fireIds);
+        Assert.Contains(rAll.Id, fireIds);
+        Assert.DoesNotContain(rPnp.Id, fireIds);
+        Assert.DoesNotContain(rMedic.Id, fireIds);
+        Assert.DoesNotContain(rPnpMedic.Id, fireIds);
+
+        Assert.Empty(await service.GetScopedReportsForResponderAsync(ResponderUnitType.None));
+
+        // Unrelated civilian sees ONLY AllResponders public incidents (never another civilian's scoped reports)
+        List<Guid> otherCivIds = (await service.GetReportsForCivilianAsync(reporterB.Id)).Select(r => r.Id).ToList();
+        Assert.Single(otherCivIds);
+        Assert.Equal(rAll.Id, otherCivIds[0]);
+
+        // Original reporter sees all 5 of their own reports
+        List<Guid> ownCivIds = (await service.GetReportsForCivilianAsync(reporterA.Id)).Select(r => r.Id).ToList();
+        Assert.Equal(5, ownCivIds.Count);
+    }
+
+    [Fact]
+    public async Task ResponderReportsAndClosures_RequireManualAdminApproval_NeverAutoApproved()
+    {
+        using var db = CreateInMemoryDbContext();
+        User responder = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, "pnp.manual@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.manual@resqtrack.gov.ph");
+
+        var onlineSceneVision = new AlwaysGenuineOnlineVisionStrategy();
+        var autoApprovalStrategy = new ClaudeIncidentAutoApprovalStrategy();
+        var alwaysApproveClosureAi = new AlwaysAutoApproveClosureAiStrategy();
+
+        ReportService service = CreateReportService(
+            db,
+            visionStrategy: onlineSceneVision,
+            autoApprovalStrategy: autoApprovalStrategy,
+            closureAiStrategy: alwaysApproveClosureAi);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"resq_resp_manual_{Guid.NewGuid():N}");
+        try
+        {
+            // 1. Responder-submitted report must NEVER be auto-approved even with online genuine AI vision
+            ReportResponse created = await service.CreateReportAsync(
+                responder.Id,
+                new CreateReportRequest(
+                    Title: "Highway Collision Field Report",
+                    Note: "Filed directly by responding PNP patrol",
+                    Category: IncidentCategory.VehicularAccident,
+                    Severity: IncidentSeverity.High,
+                    Latitude: 8.5142,
+                    Longitude: 123.2815,
+                    GpsAccuracyMeters: 4.0,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: false,
+                    LocationLabel: "Katipunan Boulevard",
+                    ImageDataUrl: TinyPngDataUrl),
+                tempDir);
+
+            Assert.Equal(ReportStatus.Reported, created.Status);
+            Assert.True(created.RequiresManualVerification);
+            Assert.False(created.AiAutoApproved);
+            Assert.Equal("AWAITING_ADMIN_MANUAL_APPROVAL", created.AiVerificationStatus);
+
+            // 2. Triggering AutoApprovePendingReportWithAiAsync on a responder report must fail closed
+            AiAutoApproveReportResult autoApproveAttempt = await service.AutoApprovePendingReportWithAiAsync(
+                created.Id,
+                admin.Id,
+                CancellationToken.None);
+
+            Assert.False(autoApproveAttempt.AutoApproved);
+            Assert.Equal(ReportStatus.Reported, autoApproveAttempt.Status);
+            Assert.Equal("ADMIN_MANUAL_APPROVAL_REQUIRED", autoApproveAttempt.AiVerificationStatus);
+
+            // 3. Responder-submitted closure evidence must NEVER auto-resolve even with TriggerAiAutoApprove=true
+            var (closureOk, _, _, closureErr, closureResult) = await service.SubmitClosureEvidenceAsync(
+                created.Id,
+                new SubmitClosureEvidenceRequest(
+                    ImageDataUrl: TinyPngDataUrl,
+                    Notes: "Scene cleared by patrol unit",
+                    RequestedOutcome: "Resolved",
+                    TriggerAiAutoApprove: true),
+                responder.Id,
+                UserRole.Responder,
+                ResponderUnitType.PNP,
+                responder.FullName,
+                tempDir,
+                CancellationToken.None);
+
+            Assert.True(closureOk, closureErr);
+            Assert.NotNull(closureResult);
+            Assert.False(closureResult!.AutoApproved);
+            Assert.Equal(ReportStatus.InProgress, closureResult.ReportStatus);
+            Assert.Equal("AWAITING_ADMIN_MANUAL_APPROVAL", closureResult.ApprovalMode);
+            Assert.True(closureResult.Report.RequiresManualVerification);
+
+            // 4. Only LDRRMO_Admin manual approval transitions closure to Resolved
+            var (approveOk, _, approveForbidden, approveErr, approveResult) = await service.ApproveClosureAsync(
+                created.Id,
+                new ApproveClosureRequest(UseAi: false, TargetStatus: ReportStatus.Resolved, AdminNote: "Verified by LDRRMO Command"),
+                admin.Id,
+                UserRole.LDRRMO_Admin,
+                admin.FullName,
+                CancellationToken.None);
+
+            Assert.True(approveOk, approveErr);
+            Assert.False(approveForbidden);
+            Assert.NotNull(approveResult);
+            Assert.Equal(ReportStatus.Resolved, approveResult!.ReportStatus);
+            Assert.Equal("ADMIN_MANUAL_APPROVED_CLOSURE", approveResult.ApprovalMode);
+            Assert.False(approveResult.Report.RequiresManualVerification);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private static TriageService CreateTriageService(AppDbContext db) =>
+        new(
+            new ReportRepository(db),
+            new DutyUnitRepository(db),
+            new IncidentFixtureRepository(db),
+            new AuditLogRepository(db),
+            new UserRepository(db),
+            alertRepo: new AlertRepository(db),
+            db: db);
+
+    private static IncidentsController CreateIncidentsController(
+        TriageService triageService,
+        ReportService reportService,
+        UserRole role,
+        Guid userId,
+        ResponderUnitType unit = ResponderUnitType.None)
+    {
+        var controller = new IncidentsController(triageService, reportService);
+        var httpContext = new DefaultHttpContext();
+        httpContext.Items["UserRole"] = role;
+        httpContext.Items["UserId"] = userId;
+        httpContext.Items["UserUnit"] = unit;
+        controller.ControllerContext = new ControllerContext { HttpContext = httpContext };
+        return controller;
+    }
+
+    private static StandbyAiController CreateStandbyAiController(
+        AppDbContext db,
+        UserRole role,
+        Guid userId)
+    {
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Claude:StandbyAutoDispatchRespondersEnabled"] = "true"
+            })
+            .Build();
+        var controller = new StandbyAiController(
+            config,
+            new ClaudeAutoApproveGovIdStrategy(db, config),
+            new ClaudeAutoDispatchResponderStrategy(db));
+        var httpContext = new DefaultHttpContext();
+        httpContext.Items["UserRole"] = role;
+        httpContext.Items["UserId"] = userId;
+        controller.ControllerContext = new ControllerContext { HttpContext = httpContext };
+        return controller;
+    }
+
+    private static async Task<DutyUnit> SeedDutyUnitAsync(
+        AppDbContext db,
+        string unitCode,
+        string unitName,
+        ResponderUnitType agency,
+        DutyStatus status = DutyStatus.OnDuty,
+        double lat = 8.5140,
+        double lng = 123.2850)
+    {
+        var unit = new DutyUnit
+        {
+            UnitCode = unitCode,
+            UnitName = unitName,
+            Agency = agency,
+            CommanderName = $"{unitCode} Commander",
+            Status = status,
+            BaseLatitude = lat,
+            BaseLongitude = lng
+        };
+        db.DutyUnits.Add(unit);
+        await db.SaveChangesAsync();
+        return unit;
+    }
+
+    private static async Task<Report> SeedVerifiedReportAsync(
+        AppDbContext db,
+        User reporter,
+        string referenceCode,
+        string? recommendedAgencyUnit = null)
+    {
+        var report = new Report
+        {
+            ReferenceCode = referenceCode,
+            ReporterId = reporter.Id,
+            ReporterName = reporter.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = $"Incident {referenceCode}",
+            Note = "Multi-unit dispatch verification report",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            VerifiedAt = DateTime.UtcNow,
+            Latitude = 8.5142,
+            Longitude = 123.2855,
+            LocationLabel = "Katipunan National Highway",
+            RecommendedAgencyUnit = recommendedAgencyUnit
+        };
+        db.Reports.Add(report);
+        await db.SaveChangesAsync();
+        return report;
+    }
+
+    [Fact]
+    public async Task ClaudeAutoDispatch_TwoPnpAndTwoMedics_CreatesFourDistinctDispatchRecords_AndHydratesDispatchedUnits()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.multi4@resqtrack.gov.ph");
+        DutyUnit pnp1 = await SeedDutyUnitAsync(db, "PNP-ALPHA-1", "PNP Patrol Alpha 1", ResponderUnitType.PNP, DutyStatus.OnDuty, 8.5141, 123.2851);
+        DutyUnit pnp2 = await SeedDutyUnitAsync(db, "PNP-BRAVO-2", "PNP Patrol Bravo 2", ResponderUnitType.PNP, DutyStatus.OnDuty, 8.5145, 123.2854);
+        DutyUnit rhu1 = await SeedDutyUnitAsync(db, "RHU-MED-1", "RHU Ambulance 1", ResponderUnitType.RHU, DutyStatus.OnDuty, 8.5143, 123.2852);
+        DutyUnit rhu2 = await SeedDutyUnitAsync(db, "RHU-MED-2", "RHU Ambulance 2", ResponderUnitType.RHU, DutyStatus.OnDuty, 8.5147, 123.2858);
+        Report report = await SeedVerifiedReportAsync(db, civilian, "RESQ-AUTO-4UNITS");
+
+        var strategy = new ClaudeAutoDispatchResponderStrategy(db);
+        StandbyAutoDispatchResult dispatchResult = await strategy.SelectAndDispatchOptimalUnitAsync(
+            new StandbyAutoDispatchRequest(
+                IncidentId: 1,
+                IncidentLat: report.Latitude,
+                IncidentLng: report.Longitude,
+                IncidentType: report.Category.ToString(),
+                Severity: report.Severity.ToString(),
+                ApplyDispatch: true,
+                TargetReportId: report.Id,
+                RequestedUnitIds: [pnp1.Id, pnp2.Id, rhu1.Id, rhu2.Id]),
+            CancellationToken.None);
+
+        Assert.True(dispatchResult.Success);
+        Assert.NotNull(dispatchResult.DispatchedUnits);
+        Assert.Equal(4, dispatchResult.DispatchedUnits!.Count);
+
+        List<DispatchRequestRecord> activeDispatches = (await db.DispatchRequests
+            .AsNoTracking()
+            .Where(d => d.IncidentId == report.Id && d.AllocatedUnitId != null)
+            .ToListAsync())
+            .Where(d => !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status))
+            .ToList();
+
+        Assert.Equal(4, activeDispatches.Count);
+        Guid[] expectedUnitIds = [pnp1.Id, pnp2.Id, rhu1.Id, rhu2.Id];
+        List<Guid> distinctAllocatedUnitIds = activeDispatches.Select(d => d.AllocatedUnitId!.Value).Distinct().ToList();
+        Assert.Equal(4, distinctAllocatedUnitIds.Count);
+        Assert.All(expectedUnitIds, id => Assert.Contains(id, distinctAllocatedUnitIds));
+
+        List<DutyUnit> persistedUnits = await db.DutyUnits
+            .AsNoTracking()
+            .Where(u => expectedUnitIds.Contains(u.Id))
+            .ToListAsync();
+        Assert.Equal(4, persistedUnits.Count);
+        Assert.All(persistedUnits, u => Assert.Equal(DutyStatus.Dispatched, u.Status));
+
+        Report persistedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.Equal(ResponderVisibilityScope.PnpAndMedic, persistedReport.VisibilityScope);
+        Assert.Equal(ReportStatus.Allocated, persistedReport.Status);
+
+        ReportService reportService = CreateReportService(db);
+        List<ReportResponse> allReports = await reportService.GetAllReportsAsync(CancellationToken.None);
+        ReportResponse hydratedReport = Assert.Single(allReports, r => r.Id == report.Id);
+        Assert.NotNull(hydratedReport.DispatchedUnits);
+        Assert.Equal(4, hydratedReport.DispatchedUnits!.Count);
+
+        List<DispatchedUnitSummaryDto> dispatchedUnits = await reportService.GetDispatchedUnitsAsync(report.Id, CancellationToken.None);
+        Assert.Equal(4, dispatchedUnits.Count);
+        Assert.Equal(4, dispatchedUnits.Select(u => u.UnitId).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task ModifyDeployAsync_ReducesTwoPnpAndTwoMedics_ToOnePnpAndOneMedic_ReleasesCancelledAndReanchorsPrimary()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.mod4to2@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.mod4to2@resqtrack.gov.ph");
+        DutyUnit pnp1 = await SeedDutyUnitAsync(db, "PNP-MOD-1", "PNP Unit 1", ResponderUnitType.PNP);
+        DutyUnit pnp2 = await SeedDutyUnitAsync(db, "PNP-MOD-2", "PNP Unit 2", ResponderUnitType.PNP);
+        DutyUnit rhu1 = await SeedDutyUnitAsync(db, "RHU-MOD-1", "RHU Unit 1", ResponderUnitType.RHU);
+        DutyUnit rhu2 = await SeedDutyUnitAsync(db, "RHU-MOD-2", "RHU Unit 2", ResponderUnitType.RHU);
+        Report report = await SeedVerifiedReportAsync(db, civilian, "RESQ-MOD-4TO2");
+
+        TriageService triageService = CreateTriageService(db);
+        var (allocOk, allocErr) = await triageService.AllocateUnitsAsync(
+            report.Id,
+            admin.Id,
+            [pnp1.Id, pnp2.Id, rhu1.Id, rhu2.Id],
+            append: true,
+            CancellationToken.None);
+        Assert.True(allocOk, allocErr);
+
+        Report allocatedBefore = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.Equal(pnp1.Id, allocatedBefore.AllocatedUnitId);
+
+        var (success, notFound, error, result) = await triageService.ModifyDeployAsync(
+            report.Id,
+            admin.Id,
+            new ModifyDeployRequest(
+                CancelUnitIds: [pnp1.Id, rhu1.Id],
+                Reason: "Reassigning 1 PNP and 1 Medic to secondary sector"),
+            CancellationToken.None);
+
+        Assert.True(success, error);
+        Assert.False(notFound);
+        Assert.NotNull(result);
+        Assert.True(result!.Success);
+        Assert.Equal(2, result.ActiveDispatchedUnits.Count);
+        Assert.Contains(pnp2.Id, result.ActiveDispatchedUnits.Select(u => u.UnitId));
+        Assert.Contains(rhu2.Id, result.ActiveDispatchedUnits.Select(u => u.UnitId));
+        Assert.Contains(pnp1.Id, result.ReleasedToOnDutyUnitIds);
+        Assert.Contains(rhu1.Id, result.ReleasedToOnDutyUnitIds);
+
+        DutyUnit persistedPnp1 = await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == pnp1.Id);
+        DutyUnit persistedRhu1 = await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == rhu1.Id);
+        DutyUnit persistedPnp2 = await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == pnp2.Id);
+        DutyUnit persistedRhu2 = await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == rhu2.Id);
+        Assert.Equal(DutyStatus.OnDuty, persistedPnp1.Status);
+        Assert.Equal(DutyStatus.OnDuty, persistedRhu1.Status);
+        Assert.Equal(DutyStatus.Dispatched, persistedPnp2.Status);
+        Assert.Equal(DutyStatus.Dispatched, persistedRhu2.Status);
+
+        Report persistedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.NotNull(persistedReport.AllocatedUnitId);
+        Assert.NotEqual(pnp1.Id, persistedReport.AllocatedUnitId!.Value);
+        Assert.Contains(persistedReport.AllocatedUnitId.Value, new[] { pnp2.Id, rhu2.Id });
+        Assert.Equal(ReportStatus.Allocated, persistedReport.Status);
+        Assert.Equal(ResponderVisibilityScope.PnpAndMedic, persistedReport.VisibilityScope);
+
+        bool hasDeployModifiedAudit = await db.AuditLogs
+            .AsNoTracking()
+            .AnyAsync(a => a.Action == "DEPLOY_MODIFIED" && a.Payload.Contains(report.Id.ToString()));
+        Assert.True(hasDeployModifiedAudit);
+    }
+
+    [Fact]
+    public async Task ModifyDeployAsync_CancelsAllRemainingUnits_RespectsCrossIncidentOccupancy_AndUpdatesAgencyVisibility()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.cancelall@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.cancelall@resqtrack.gov.ph");
+        DutyUnit pnp1 = await SeedDutyUnitAsync(db, "PNP-CASE-1", "PNP Case Unit", ResponderUnitType.PNP);
+        DutyUnit rhu1 = await SeedDutyUnitAsync(db, "RHU-CASE-1", "RHU Shared Unit", ResponderUnitType.RHU);
+        DutyUnit pnpSolo = await SeedDutyUnitAsync(db, "PNP-SOLO-2", "PNP Solo Unit", ResponderUnitType.PNP);
+
+        Report report1 = await SeedVerifiedReportAsync(db, civilian, "RESQ-CASE-R1", "Joint Dispatch: Medic (RHU) + PNP / Traffic");
+        Report report2 = await SeedVerifiedReportAsync(db, civilian, "RESQ-CASE-R2");
+        Report report3 = await SeedVerifiedReportAsync(db, civilian, "RESQ-CASE-R3", "PNP / Traffic");
+
+        TriageService triageService = CreateTriageService(db);
+        Assert.True((await triageService.AllocateUnitsAsync(report1.Id, admin.Id, [pnp1.Id, rhu1.Id], append: true)).Success);
+        Assert.True((await triageService.AllocateUnitAsync(report2.Id, admin.Id, rhu1.Id)).Success);
+        Assert.True((await triageService.AllocateUnitAsync(report3.Id, admin.Id, pnpSolo.Id)).Success);
+
+        // Case A: Cancelling only PNP when PNP+Medic are deployed shrinks VisibilityScope to MedicOnly and clears "PNP" from RecommendedAgencyUnit
+        var (caseAOk, _, caseAErr, caseAResult) = await triageService.ModifyDeployAsync(
+            report1.Id,
+            admin.Id,
+            new ModifyDeployRequest(CancelUnitIds: [pnp1.Id], Reason: "PNP stood down; medic remains"),
+            CancellationToken.None);
+
+        Assert.True(caseAOk, caseAErr);
+        Assert.NotNull(caseAResult);
+        Report afterCaseA = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report1.Id);
+        Assert.Equal(ResponderVisibilityScope.MedicOnly, afterCaseA.VisibilityScope);
+        Assert.DoesNotContain("PNP", afterCaseA.RecommendedAgencyUnit ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(DutyStatus.OnDuty, (await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == pnp1.Id)).Status);
+
+        // Case B1: Cancelling rhu1 on report1 while rhu1 is still actively deployed on report2 leaves DutyStatus.Dispatched
+        var (caseB1Ok, _, caseB1Err, caseB1Result) = await triageService.ModifyDeployAsync(
+            report1.Id,
+            admin.Id,
+            new ModifyDeployRequest(CancelUnitIds: [rhu1.Id], Reason: "Cancel report1 deployment while rhu1 remains on report2"),
+            CancellationToken.None);
+
+        Assert.True(caseB1Ok, caseB1Err);
+        Assert.NotNull(caseB1Result);
+        Assert.Empty(caseB1Result!.ActiveDispatchedUnits);
+        Assert.DoesNotContain(rhu1.Id, caseB1Result.ReleasedToOnDutyUnitIds);
+        Assert.Equal(DutyStatus.Dispatched, (await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == rhu1.Id)).Status);
+
+        Report report1AfterClear = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report1.Id);
+        Assert.Null(report1AfterClear.AllocatedUnitId);
+        Assert.Equal(ReportStatus.Verified, report1AfterClear.Status);
+        Assert.Equal(ResponderVisibilityScope.UnassignedOrAdminOnly, report1AfterClear.VisibilityScope);
+
+        // Case B2: Cancelling an unoccupied last unit releases it to DutyStatus.OnDuty and resets report state
+        var (caseB2Ok, _, caseB2Err, caseB2Result) = await triageService.ModifyDeployAsync(
+            report3.Id,
+            admin.Id,
+            new ModifyDeployRequest(CancelUnitIds: [pnpSolo.Id], Reason: "All units recalled"),
+            CancellationToken.None);
+
+        Assert.True(caseB2Ok, caseB2Err);
+        Assert.NotNull(caseB2Result);
+        Assert.Empty(caseB2Result!.ActiveDispatchedUnits);
+        Assert.Contains(pnpSolo.Id, caseB2Result.ReleasedToOnDutyUnitIds);
+        Assert.Equal(DutyStatus.OnDuty, (await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == pnpSolo.Id)).Status);
+
+        Report report3AfterClear = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report3.Id);
+        Assert.Null(report3AfterClear.AllocatedUnitId);
+        Assert.Equal(ReportStatus.Verified, report3AfterClear.Status);
+        Assert.Equal(ResponderVisibilityScope.UnassignedOrAdminOnly, report3AfterClear.VisibilityScope);
+    }
+
+    [Fact]
+    public async Task ModifyDeploy_And_StandbyAutoDispatch_EnforceAdminOnlyRbac()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.rbac@resqtrack.gov.ph");
+        User responder = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, "pnp.rbac@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.rbac@resqtrack.gov.ph");
+        DutyUnit pnp1 = await SeedDutyUnitAsync(db, "PNP-RBAC-1", "PNP RBAC Patrol", ResponderUnitType.PNP);
+        Report report = await SeedVerifiedReportAsync(db, civilian, "RESQ-RBAC-DEPLOY");
+
+        TriageService triageService = CreateTriageService(db);
+        ReportService reportService = CreateReportService(db);
+        var modifyRequest = new ModifyDeployRequest(AddUnitIds: [pnp1.Id], Reason: "RBAC check");
+
+        IncidentsController civIncidents = CreateIncidentsController(triageService, reportService, UserRole.Civilian, civilian.Id);
+        ObjectResult civModifyResult = Assert.IsType<ObjectResult>(
+            await civIncidents.ModifyDeployAsync(report.Id, modifyRequest, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, civModifyResult.StatusCode);
+
+        IncidentsController respIncidents = CreateIncidentsController(triageService, reportService, UserRole.Responder, responder.Id, ResponderUnitType.PNP);
+        ObjectResult respModifyResult = Assert.IsType<ObjectResult>(
+            await respIncidents.ModifyDeployAsync(report.Id, modifyRequest, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, respModifyResult.StatusCode);
+
+        IncidentsController adminIncidents = CreateIncidentsController(triageService, reportService, UserRole.LDRRMO_Admin, admin.Id, ResponderUnitType.LDRRMO);
+        OkObjectResult adminModifyResult = Assert.IsType<OkObjectResult>(
+            await adminIncidents.ModifyDeployAsync(report.Id, modifyRequest, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status200OK, adminModifyResult.StatusCode);
+
+        StandbyAiController civStandby = CreateStandbyAiController(db, UserRole.Civilian, civilian.Id);
+        ObjectResult civAutoDispatchResult = Assert.IsType<ObjectResult>(
+            await civStandby.AutoDispatchResponderAsync(
+                new StandbyAutoDispatchRequest(
+                    IncidentId: 1,
+                    IncidentLat: report.Latitude,
+                    IncidentLng: report.Longitude,
+                    IncidentType: report.Category.ToString(),
+                    Severity: report.Severity.ToString(),
+                    ApplyDispatch: true,
+                    TargetReportId: report.Id),
+                CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, civAutoDispatchResult.StatusCode);
+    }
+
+    private sealed class AlwaysGenuineOnlineVisionStrategy : IIncidentSceneAiAnalysisStrategy
+    {
+        public Task<IncidentImageAiAnalysisResponseDto> AnalyzeAsync(
+            AnalyzeIncidentImageRequest request,
+            CancellationToken ct = default) =>
+            Task.FromResult(new IncidentImageAiAnalysisResponseDto(
+                RoboflowModelId: "accident-and-non-accident-label-image-dataset/14",
+                RoboflowPrediction: "Accident",
+                RoboflowConfidence: 0.96,
+                RoboflowNeedsReview: false,
+                RoboflowAuthTransport: "Authorization: Bearer (header)",
+                ClaudeModelUsed: "claude-haiku-4-5-20251001",
+                IsGenuineIncident: true,
+                DetectedCategory: "VehicularAccident",
+                RecommendedSeverity: "High",
+                PointerIconType: "car-crash",
+                SituationDescription: "Confirmed two-vehicle collision on paved roadway.",
+                VisibleHazards: "Traffic obstruction",
+                UncertaintyNotes: string.Empty,
+                VerificationStatus: "AI_AUTO_APPROVED",
+                RecommendedAgencyUnit: "PNP (Police Traffic)",
+                AutoApproveEligible: true,
+                AiVerificationStatus: "AI_AUTO_APPROVED",
+                ClaudeRanOnline: true));
+    }
+
+    private sealed class AlwaysAutoApproveClosureAiStrategy : IIncidentClosureAiStrategy
+    {
+        public Task<IncidentClosureAiEvaluation> EvaluateClosureEvidenceAsync(
+            IncidentClosureAiInput input,
+            CancellationToken ct = default) =>
+            Task.FromResult(new IncidentClosureAiEvaluation(
+                Verdict: "Done",
+                EvidenceCategory: "FieldClosureEvidence",
+                AutoApproved: true,
+                Confidence: 0.99,
+                Reasoning: "Scene cleared.",
+                ModelUsed: "claude-haiku-4-5-20251001",
+                RanOnline: true));
+    }
+
+    private sealed class TestHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new();
+    }
+
+    private sealed class TestWebHostEnvironment(string contentRootPath) : IWebHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "Backend.Tests";
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public string WebRootPath { get; set; } = contentRootPath;
+        public string EnvironmentName { get; set; } = "Testing";
+        public string ContentRootPath { get; set; } = contentRootPath;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+}

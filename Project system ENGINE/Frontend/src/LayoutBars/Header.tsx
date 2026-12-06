@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { UserSessionChip, UserSessionChipProps } from './UserSessionChip';
 import { useDrawerSidebar } from '@/Shared/ToggleDrawerSidebarMenu';
-import { requestJson } from '@/Endpoints/apiClient';
+import { logoutUser } from '@/Endpoints/authApi';
 import {
   getAlerts,
   getAllReports,
@@ -1333,7 +1333,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
   const handleLogout = async () => {
     try {
-      await requestJson<{ message?: string }>('/api/logout', { method: 'POST' });
+      await logoutUser();
     } catch (err) {
       console.error('Logout error encountered:', err);
     } finally {

@@ -31,6 +31,28 @@ public record RegistrationResponse(
     int TrainedFrameCount = 0
 );
 
+public sealed record BiometricLoginValidationLayerDto(
+    int Layer,
+    int LayerNumber,
+    string Name,
+    string LayerCode,
+    string LayerName,
+    string Status,
+    bool Passed,
+    double Score,
+    string Detail,
+    double? CosineSimilarity = null,
+    double? Threshold = null,
+    string? Verdict = null
+);
+
+public sealed record BiometricLoginErrorResponse(
+    string Message,
+    string ValidationVerdict = "INVALID",
+    string? BiometricStrategyUsed = null,
+    IReadOnlyList<BiometricLoginValidationLayerDto>? ValidationLayers = null
+);
+
 public record SessionResponse(
     Guid UserId,
     string FullName,
@@ -116,6 +138,19 @@ public record UserResponse(
     bool IsCliProtectedSuperAdmin = false
 );
 
+public record DispatchedUnitSummaryDto(
+    Guid UnitId,
+    string UnitCode,
+    string UnitName,
+    ResponderUnitType Agency,
+    DutyStatus UnitStatus,
+    Guid? DispatchRequestId,
+    string? DispatchRequestCode,
+    string DispatchStatus,
+    bool IsPrimary,
+    DateTime? DispatchedAtUtc = null
+);
+
 public record ReportResponse(
     Guid Id,
     string ReferenceCode,
@@ -168,7 +203,20 @@ public record ReportResponse(
     List<TaggedColleagueDto>? TaggedColleagues = null,
     string? CaptureSource = null,
     ResponderVisibilityScope VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly,
-    List<string>? InvolvedAgencies = null
+    List<string>? InvolvedAgencies = null,
+    InvestigationStatus InvestigationStatus = InvestigationStatus.Unspecified,
+    DateTime? InvestigationStatusUpdatedAt = null,
+    List<DispatchedUnitSummaryDto>? DispatchedUnits = null
+);
+
+public record ModifyDeployResponse(
+    bool Success,
+    string Message,
+    ReportResponse Report,
+    List<DispatchedUnitSummaryDto> ActiveDispatchedUnits,
+    List<Guid> AddedUnitIds,
+    List<Guid> CancelledUnitIds,
+    List<Guid> ReleasedToOnDutyUnitIds
 );
 
 public record TaggedColleagueDto(

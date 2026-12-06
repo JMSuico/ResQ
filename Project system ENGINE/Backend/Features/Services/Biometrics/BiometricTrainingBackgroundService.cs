@@ -49,21 +49,37 @@ public sealed class BiometricTrainingBackgroundService(
     ILogger<BiometricTrainingBackgroundService>? logger = null) : BackgroundService
 {
     private const int MaxExtractedTrainingFrames = 12;
+    private static readonly TimeSpan PeriodicRecoveryInterval = TimeSpan.FromSeconds(15);
     private static readonly string[] OrderedPoseKeys = ["CENTER", "RIGHT", "LEFT", "BLINK", "UP"];
+    private readonly SemaphoreSlim _processingGate = new(1, 1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await RecoverPendingLearningEnrollmentsAsync(stoppingToken);
 
-        if (queue is not BiometricTrainingChannelQueue channelQueue)
-        {
-            return;
-        }
+        Task timerTask = RunPeriodicRecoveryLoopAsync(stoppingToken);
+        Task channelTask = queue is BiometricTrainingChannelQueue channelQueue
+            ? ConsumeChannelQueueAsync(channelQueue, stoppingToken)
+            : Task.CompletedTask;
 
+        await Task.WhenAll(timerTask, channelTask);
+    }
+
+    public override void Dispose()
+    {
+        _processingGate.Dispose();
+        base.Dispose();
+    }
+
+    private async Task ConsumeChannelQueueAsync(
+        BiometricTrainingChannelQueue channelQueue,
+        CancellationToken stoppingToken)
+    {
         try
         {
             await foreach (Guid enrollmentId in channelQueue.Reader.ReadAllAsync(stoppingToken))
             {
+                await _processingGate.WaitAsync(stoppingToken);
                 try
                 {
                     await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
@@ -78,6 +94,10 @@ public sealed class BiometricTrainingBackgroundService(
                 {
                     break;
                 }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
                 catch (Exception ex)
                 {
                     logger?.LogWarning(
@@ -85,11 +105,39 @@ public sealed class BiometricTrainingBackgroundService(
                         "[BiometricTrainingBackgroundService] Unhandled error processing enrollment {EnrollmentId}.",
                         enrollmentId);
                 }
+                finally
+                {
+                    _processingGate.Release();
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // Graceful host shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Host or channel disposed during shutdown/test teardown.
+        }
+    }
+
+    private async Task RunPeriodicRecoveryLoopAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(PeriodicRecoveryInterval);
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                await RecoverPendingLearningEnrollmentsAsync(stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Graceful host shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Host or scope factory disposed during shutdown/test teardown.
         }
     }
 
@@ -101,8 +149,12 @@ public sealed class BiometricTrainingBackgroundService(
 
     private async Task RecoverPendingLearningEnrollmentsAsync(CancellationToken ct)
     {
+        bool gateAcquired = false;
         try
         {
+            await _processingGate.WaitAsync(ct);
+            gateAcquired = true;
+
             await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
             AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             IClaudeMessagesClient? claudeClient = scope.ServiceProvider.GetService<IClaudeMessagesClient>();
@@ -130,9 +182,20 @@ public sealed class BiometricTrainingBackgroundService(
         {
             // Shutdown during recovery sweep.
         }
+        catch (ObjectDisposedException)
+        {
+            // Scope factory or DbContext disposed during test teardown or host shutdown.
+        }
         catch (Exception ex)
         {
-            logger?.LogDebug(ex, "[BiometricTrainingBackgroundService] Startup recovery sweep skipped.");
+            logger?.LogDebug(ex, "[BiometricTrainingBackgroundService] Recovery sweep skipped.");
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                _processingGate.Release();
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 // Responsibility: Exposes Claude Standby AI Governance (Auto-Approve Uploaded Gov ID) and Multi-Objective Responder Auto-Dispatch endpoints.
 // Universal Lambda Expressions (=>). Strategy Pattern (OCP). Zero emojis.
 
+using Backend.Features.Data.Enums;
 using Backend.Features.Services.Vision;
 using Microsoft.AspNetCore.Mvc;
 using ResQTrack.Backend.Features.Services.Standby;
@@ -42,7 +43,15 @@ public class StandbyAiController(
                 disabled = true,
                 message = "Standby AI Responder auto-dispatch is disabled by configuration (Claude:StandbyAutoDispatchRespondersEnabled)."
             })
-            : Ok(await dispatchStrategy.SelectAndDispatchOptimalUnitAsync(request, ct));
+            : request.ApplyDispatch &&
+              HttpContext?.Items.TryGetValue("UserRole", out object? rawRole) == true &&
+              rawRole is not null &&
+              (rawRole is not UserRole callerRole || callerRole != UserRole.LDRRMO_Admin)
+                ? StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    message = "Only LDRRMO Administrators may apply responder auto-dispatch changes."
+                })
+                : Ok(await dispatchStrategy.SelectAndDispatchOptimalUnitAsync(request, ct));
 
     private object BuildStatusPayload()
     {

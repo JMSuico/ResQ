@@ -236,6 +236,7 @@ const IncidentPointerBadge: React.FC<{
     false
   );
   const isNonIncident = meta.code === 'NON_INCIDENT' || isNonIncidentHint;
+  const CategoryIcon = meta.icon;
 
   return (
     <span
@@ -253,18 +254,7 @@ const IncidentPointerBadge: React.FC<{
         {isNonIncident ? (
           <User className="w-3 h-3" aria-label={beacon.ariaLabel} />
         ) : (
-          <svg
-            role="img"
-            aria-label={beacon.ariaLabel}
-            className="w-3 h-3"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2.2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            dangerouslySetInnerHTML={{ __html: beacon.svgMarkup }}
-          />
+          <CategoryIcon className="w-3 h-3" aria-label={beacon.ariaLabel} />
         )}
       </span>
       <span className="truncate">

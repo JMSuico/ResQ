@@ -1081,9 +1081,14 @@ export const RegisterPage: React.FC = () => {
       setStatusMessage(summaryMsg);
       setStatusTone('ok');
 
+      const cleanEmail = (res?.email || email).trim().toLowerCase();
       setTimeout(() => {
         navigate('/login', {
-          state: { postRegisterLearningNotice: AI_LEARNING_REMINDER_TEXT }
+          state: {
+            postRegisterLearningNotice: AI_LEARNING_REMINDER_TEXT,
+            registeredEmail: cleanEmail,
+            biometricTrainingReadyTargetUtc: res?.biometricTrainingReadyTargetUtc
+          }
         });
       }, 2800);
     } catch (err: unknown) {

@@ -376,32 +376,40 @@ public class ClaudeCachedPoseIdentityStrategy(
         {
             using var doc = JsonDocument.Parse(poseFramesJson);
             JsonElement root = doc.RootElement;
+            var collected = new List<(string PoseKey, byte[] Bytes, string MimeType)>(MaxCachedPoseFrames);
+            var seenPoses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                CollectPosesFromArray(root, collected, seenPoses);
+                return collected;
+            }
+
             if (root.ValueKind != JsonValueKind.Object)
             {
                 return [];
             }
 
-            if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "bestFrames", out JsonElement bestObj) &&
-                bestObj.ValueKind == JsonValueKind.Object)
+            string[] containerKeys = ["bestFrames", "poses", "frameBundles", "poseSamples"];
+            foreach (string key in containerKeys)
             {
-                List<(string PoseKey, byte[] Bytes, string MimeType)> fromBest = ExtractPosesFromContainer(bestObj);
-                if (fromBest.Count > 0)
+                if (collected.Count >= MaxCachedPoseFrames)
                 {
-                    return fromBest;
+                    break;
+                }
+
+                if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, key, out JsonElement containerEl))
+                {
+                    CollectPosesFromElement(containerEl, collected, seenPoses);
                 }
             }
 
-            if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "poses", out JsonElement posesObj) &&
-                posesObj.ValueKind == JsonValueKind.Object)
+            if (collected.Count < MaxCachedPoseFrames)
             {
-                List<(string PoseKey, byte[] Bytes, string MimeType)> fromPoses = ExtractPosesFromContainer(posesObj);
-                if (fromPoses.Count > 0)
-                {
-                    return fromPoses;
-                }
+                CollectPosesFromObject(root, collected, seenPoses);
             }
 
-            return ExtractPosesFromContainer(root);
+            return collected;
         }
         catch (JsonException)
         {
@@ -409,43 +417,153 @@ public class ClaudeCachedPoseIdentityStrategy(
         }
     }
 
-    private static List<(string PoseKey, byte[] Bytes, string MimeType)> ExtractPosesFromContainer(JsonElement container)
+    private static void CollectPosesFromElement(
+        JsonElement container,
+        List<(string PoseKey, byte[] Bytes, string MimeType)> collected,
+        HashSet<string> seenPoses)
     {
-        var poses = new List<(string PoseKey, byte[] Bytes, string MimeType)>(MaxCachedPoseFrames);
+        if (container.ValueKind == JsonValueKind.Object)
+        {
+            CollectPosesFromObject(container, collected, seenPoses);
+        }
+        else if (container.ValueKind == JsonValueKind.Array)
+        {
+            CollectPosesFromArray(container, collected, seenPoses);
+        }
+    }
 
+    private static void CollectPosesFromObject(
+        JsonElement container,
+        List<(string PoseKey, byte[] Bytes, string MimeType)> collected,
+        HashSet<string> seenPoses)
+    {
         foreach (string poseKey in OrderedPoseKeys)
         {
-            if (poses.Count >= MaxCachedPoseFrames)
+            if (collected.Count >= MaxCachedPoseFrames)
             {
                 break;
             }
 
-            if (!SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(container, poseKey, out JsonElement poseEl))
+            if (seenPoses.Contains(poseKey) ||
+                !SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(container, poseKey, out JsonElement poseEl))
             {
                 continue;
             }
 
             string? rawImage = ExtractPoseImageString(poseEl);
+            if (TryDecodeImageDataUrlOrBase64(rawImage, out byte[] bytes, out string mime) &&
+                seenPoses.Add(poseKey))
+            {
+                collected.Add((poseKey, bytes, mime));
+            }
+        }
+    }
+
+    private static void CollectPosesFromArray(
+        JsonElement arrayEl,
+        List<(string PoseKey, byte[] Bytes, string MimeType)> collected,
+        HashSet<string> seenPoses)
+    {
+        var candidatesByPose = new Dictionary<string, (byte[] Bytes, string MimeType)>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (JsonElement item in arrayEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string? rawPose =
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "pose") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "poseKey") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "poseName") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "label") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "step") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "angle");
+
+            string? canonicalPose = NormalizePoseKey(rawPose);
+            if (canonicalPose == null || seenPoses.Contains(canonicalPose) || candidatesByPose.ContainsKey(canonicalPose))
+            {
+                continue;
+            }
+
+            string? rawImage = ExtractPoseImageString(item);
             if (TryDecodeImageDataUrlOrBase64(rawImage, out byte[] bytes, out string mime))
             {
-                poses.Add((poseKey, bytes, mime));
+                candidatesByPose[canonicalPose] = (bytes, mime);
             }
         }
 
-        return poses;
+        foreach (string poseKey in OrderedPoseKeys)
+        {
+            if (collected.Count >= MaxCachedPoseFrames)
+            {
+                break;
+            }
+
+            if (!seenPoses.Contains(poseKey) &&
+                candidatesByPose.TryGetValue(poseKey, out var entry) &&
+                seenPoses.Add(poseKey))
+            {
+                collected.Add((poseKey, entry.Bytes, entry.MimeType));
+            }
+        }
     }
 
-    private static string? ExtractPoseImageString(JsonElement poseEl) =>
-        poseEl.ValueKind switch
+    private static string? NormalizePoseKey(string? rawPose)
+    {
+        if (string.IsNullOrWhiteSpace(rawPose))
         {
-            JsonValueKind.String => poseEl.GetString(),
-            JsonValueKind.Object =>
-                SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "bestFrameDataUrl") ??
-                SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "frameDataUrl") ??
-                SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "dataUrl") ??
-                SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "base64"),
-            _ => null
-        };
+            return null;
+        }
+
+        string trimmed = rawPose.Trim();
+        return OrderedPoseKeys.FirstOrDefault(k => string.Equals(k, trimmed, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string? ExtractPoseImageString(JsonElement poseEl)
+    {
+        switch (poseEl.ValueKind)
+        {
+            case JsonValueKind.String:
+                return poseEl.GetString();
+
+            case JsonValueKind.Array:
+                foreach (JsonElement item in poseEl.EnumerateArray())
+                {
+                    string? candidate = ExtractPoseImageString(item);
+                    if (!string.IsNullOrWhiteSpace(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+                return null;
+
+            case JsonValueKind.Object:
+                string? direct =
+                    SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "bestFrameDataUrl") ??
+                    SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "frameDataUrl") ??
+                    SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "imageDataUrl") ??
+                    SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "dataUrl") ??
+                    SharedGovIdForensicsEvaluator.TryReadOptionalString(poseEl, "base64");
+
+                if (!string.IsNullOrWhiteSpace(direct))
+                {
+                    return direct;
+                }
+
+                if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(poseEl, "frames", out JsonElement framesEl) &&
+                    framesEl.ValueKind == JsonValueKind.Array)
+                {
+                    return ExtractPoseImageString(framesEl);
+                }
+
+                return null;
+
+            default:
+                return null;
+        }
+    }
 
     private static bool TryDecodeImageDataUrlOrBase64(
         string? raw,

@@ -74,3 +74,71 @@ export const updateSystemSetting = (key: string, value: string): Promise<{ messa
 
 export const getAuditLogs = (): Promise<AuditLogEntry[]> =>
   requestJson<AuditLogEntry[]>('/api/settings/audit', { method: 'GET' });
+
+export interface StandbyAutoDispatchRequestPayload {
+  incidentId?: number;
+  targetReportId?: string;
+  incidentLat: number;
+  incidentLng: number;
+  incidentType?: string;
+  severity?: string;
+  requiredAgencyType?: string;
+  applyDispatch?: boolean;
+}
+
+export interface StandbyCandidateScoreDto {
+  responderUnitId: number;
+  unitId?: string;
+  unitCode: string;
+  unitName: string;
+  agencyType: string;
+  distanceKm: number;
+  historicalDispatchCount: number;
+  neverChosenBefore: boolean;
+  proximityScore: number;
+  fairnessRotationScore: number;
+  workloadScore: number;
+  compositeScore: number;
+  selectionReason: string;
+}
+
+export interface StandbyAutoDispatchApiResponseDto {
+  success: boolean;
+  strategyName: string;
+  providerUsed: string;
+  incidentId: number;
+  selectedUnit: StandbyCandidateScoreDto | null;
+  rankedCandidates: StandbyCandidateScoreDto[];
+  tacticalAiReasoning: string;
+  evaluatedAtUtc: string;
+}
+
+export interface StandbyAutoApproveGovIdApiResponseDto {
+  approved: boolean;
+  decisionStatus: string;
+  strategyName?: string;
+  providerUsed: string;
+  confidenceScore?: number;
+  confidence?: number;
+  reasoning?: string;
+  reason?: string;
+  userId?: string;
+  evaluatedAtUtc?: string;
+}
+
+export const postStandbyAutoDispatch = (
+  payload: StandbyAutoDispatchRequestPayload
+): Promise<StandbyAutoDispatchApiResponseDto> =>
+  requestJson<StandbyAutoDispatchApiResponseDto>('/api/standby-ai/auto-dispatch-responder', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+export const postStandbyAutoApproveGovId = (
+  userId: string,
+  applyToDatabase: boolean = true
+): Promise<StandbyAutoApproveGovIdApiResponseDto> =>
+  requestJson<StandbyAutoApproveGovIdApiResponseDto>('/api/standby-ai/auto-approve-gov-id', {
+    method: 'POST',
+    body: JSON.stringify({ userId, applyToDatabase })
+  });

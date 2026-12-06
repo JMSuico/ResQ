@@ -4,13 +4,17 @@
 // Universal lambda expressions (=>).
 // DO NOT put feature-specific or API business logic here.
 
-import React, { ReactNode, useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { ReactNode, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export interface DropdownItem<T = string> {
   id?: string;
   value: T;
   label: string;
+  group?: string;
   icon?: string;
   badge?: string | number;
   description?: string;
@@ -39,6 +43,7 @@ export interface DropdownProps<T = string> {
   searchPlaceholder?: string;
   emptyMessage?: string;
   fullWidth?: boolean;
+  portal?: boolean;
   id?: string;
 }
 
@@ -63,6 +68,7 @@ export const Dropdown = <T = string,>({
   searchPlaceholder = 'Search...',
   emptyMessage = 'No matching options',
   fullWidth = false,
+  portal = false,
   id,
 }: DropdownProps<T>) => {
   const normalizedItems: DropdownItem<T>[] = useMemo(() => {
@@ -80,12 +86,15 @@ export const Dropdown = <T = string,>({
   const isPagination = variant === 'pagination';
   const effectiveDirection = direction ?? (isPagination ? 'up' : 'auto');
   const effectiveMenuWidth = fullWidth ? 'w-full' : menuWidth ?? (isPagination ? 'w-24' : 'w-56');
+  const portalMenuWidthClass = fullWidth ? '' : menuWidth ?? (isPagination ? 'w-24' : 'w-56');
 
   const [isOpen, setIsOpen] = useState(false);
   const [actualDirection, setActualDirection] = useState<'down' | 'up'>(effectiveDirection === 'up' ? 'up' : 'down');
+  const [portalStyle, setPortalStyle] = useState<React.CSSProperties | null>(null);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(-1);
   const containerRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const visibleItems = useMemo(() => {
@@ -110,18 +119,60 @@ export const Dropdown = <T = string,>({
     }
   }, [isOpen, searchable]);
 
+  const computeDirection = useCallback(
+    (rect: DOMRect): 'down' | 'up' => {
+      if (effectiveDirection === 'up') return 'up';
+      if (effectiveDirection === 'down') return 'down';
+      const spaceBelow = window.innerHeight - rect.bottom;
+      return spaceBelow < (searchable ? 320 : 240) ? 'up' : 'down';
+    },
+    [effectiveDirection, searchable]
+  );
+
+  const updatePortalPosition = useCallback(() => {
+    if (!portal || !isOpen || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const nextDir = computeDirection(rect);
+    setActualDirection(nextDir);
+
+    const nextStyle: React.CSSProperties = {
+      position: 'fixed',
+      zIndex: 200000,
+      ...(fullWidth ? { width: `${rect.width}px` } : {}),
+      ...(nextDir === 'up'
+        ? { bottom: `${window.innerHeight - rect.top + 6}px` }
+        : { top: `${rect.bottom + 6}px` }),
+      ...(align === 'right'
+        ? { right: `${Math.max(8, window.innerWidth - rect.right)}px` }
+        : { left: `${Math.max(8, rect.left)}px` }),
+    };
+    setPortalStyle(nextStyle);
+  }, [portal, isOpen, computeDirection, fullWidth, align]);
+
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || portal) return;
     if (effectiveDirection === 'up') {
       setActualDirection('up');
     } else if (effectiveDirection === 'down') {
       setActualDirection('down');
     } else if (containerRef.current) {
-      const rect = containerRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setActualDirection(spaceBelow < (searchable ? 320 : 240) ? 'up' : 'down');
+      setActualDirection(computeDirection(containerRef.current.getBoundingClientRect()));
     }
-  }, [isOpen, effectiveDirection, searchable]);
+  }, [isOpen, portal, effectiveDirection, computeDirection]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!portal || !isOpen) {
+      setPortalStyle(null);
+      return;
+    }
+    updatePortalPosition();
+    window.addEventListener('scroll', updatePortalPosition, true);
+    window.addEventListener('resize', updatePortalPosition);
+    return () => {
+      window.removeEventListener('scroll', updatePortalPosition, true);
+      window.removeEventListener('resize', updatePortalPosition);
+    };
+  }, [portal, isOpen, updatePortalPosition]);
 
   const selectedItem = normalizedItems.find((item) => item.value === effectiveSelectedValue);
 
@@ -138,7 +189,10 @@ export const Dropdown = <T = string,>({
   // Close when clicking outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const insideContainer = containerRef.current?.contains(target) ?? false;
+      const insideMenu = menuRef.current?.contains(target) ?? false;
+      if (!insideContainer && !insideMenu) {
         setIsOpen(false);
       }
     };
@@ -254,129 +308,163 @@ export const Dropdown = <T = string,>({
       )}
 
       {/* Dropdown Menu Panel */}
-      {isOpen && (
-        <div
-          className={`clay-surface absolute ${
-            actualDirection === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          } ${
-            align === 'right' ? 'right-0' : 'left-0'
-          } ${effectiveMenuWidth} bg-[#F7F1EA] rounded-xl shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] border border-[#E9D9D0] py-1.5 z-[200000] animate-scaleUp overflow-hidden`}
-        >
-          {searchable && (
-            <div className="px-2 pt-1.5 pb-1 border-b border-[#E9D9D0]">
-              <div className="flex items-center gap-2 bg-[#FFFBF7] rounded-lg px-2.5 py-1.5 border border-[#D8C1B5] focus-within:ring-2 focus-within:ring-[#A83B4D]/30">
-                <Search className="w-4 h-4 text-[#7A4E59] shrink-0" aria-hidden="true" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    setActiveIndex(0);
-                  }}
-                  onKeyDown={handleSearchKeyDown}
-                  placeholder={searchPlaceholder}
-                  aria-label={searchPlaceholder}
-                  className="flex-1 min-w-0 bg-transparent outline-none border-none text-sm text-[#3B1722] placeholder:text-[#9B727D]"
-                />
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuery('');
-                      searchInputRef.current?.focus();
+      {isOpen && (!portal || portalStyle !== null) && (() => {
+        const menuNode = (
+          <div
+            ref={menuRef}
+            style={portal && portalStyle ? portalStyle : undefined}
+            className={`clay-surface ${
+              portal
+                ? portalMenuWidthClass
+                : `absolute ${
+                    actualDirection === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                  } ${align === 'right' ? 'right-0' : 'left-0'} ${effectiveMenuWidth} z-[200000]`
+            } bg-[#F7F1EA] rounded-xl shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] border border-[#E9D9D0] py-1.5 animate-scaleUp overflow-hidden`}
+          >
+            {searchable && (
+              <div className="px-2 pt-1.5 pb-1 border-b border-[#E9D9D0]">
+                <div className="flex items-center gap-2 bg-[#FFFBF7] rounded-lg px-2.5 py-1.5 border border-[#D8C1B5] focus-within:ring-2 focus-within:ring-[#A83B4D]/30">
+                  <Search className="w-4 h-4 text-[#7A4E59] shrink-0" aria-hidden="true" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={query}
+                    onChange={(e) => {
+                      setQuery(e.target.value);
+                      setActiveIndex(0);
                     }}
-                    className="text-[#7A4E59] hover:text-[#670626] cursor-pointer flex items-center justify-center"
-                    aria-label="Clear search"
-                  >
-                    <X className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                )}
+                    onKeyDown={handleSearchKeyDown}
+                    placeholder={searchPlaceholder}
+                    aria-label={searchPlaceholder}
+                    className="flex-1 min-w-0 bg-transparent outline-none border-none text-sm text-[#3B1722] placeholder:text-[#9B727D]"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuery('');
+                        searchInputRef.current?.focus();
+                      }}
+                      className="text-[#7A4E59] hover:text-[#670626] cursor-pointer flex items-center justify-center"
+                      aria-label="Clear search"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
-          <div className="max-h-64 overflow-y-auto p-1 space-y-0.5" role="listbox">
-            {searchable && visibleItems.length === 0 && (
-              <div className="px-3 py-3 text-center text-sm text-[#7A4E59]">{emptyMessage}</div>
             )}
-            {visibleItems.map((item, index) => {
-              const isSelected = item.value === effectiveSelectedValue;
-              const isActive = searchable && index === activeIndex;
+            <div className="max-h-64 overflow-y-auto p-1 space-y-0.5" role="listbox">
+              {searchable && visibleItems.length === 0 && (
+                <div className="px-3 py-3 text-center text-sm text-[#7A4E59]">{emptyMessage}</div>
+              )}
+              {visibleItems.map((item, index) => {
+                const isSelected = item.value === effectiveSelectedValue;
+                const isActive = searchable && index === activeIndex;
+                const prevGroup = index > 0 ? visibleItems[index - 1]?.group : undefined;
+                const showGroupHeader = Boolean(item.group && item.group !== prevGroup);
 
-              if (isPagination) {
-                return (
-                  <button
-                    key={`${item.label}-${index}`}
-                    type="button"
-                    disabled={item.disabled}
-                    onClick={() => handleSelect(item)}
-                    className={`w-full text-center px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer select-none ${
-                      item.disabled
-                        ? 'opacity-40 cursor-not-allowed'
-                        : isSelected
-                        ? 'bg-[#670626] text-[#F7F1EA] font-bold'
-                        : 'text-[#3B1722] hover:bg-[#E9D9D0]/70'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              }
-
-              return (
-                <button
-                  key={`${item.label}-${index}`}
-                  type="button"
-                  disabled={item.disabled}
-                  onClick={() => handleSelect(item)}
-                  className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center justify-between transition-all duration-150 cursor-pointer select-none ${
-                    item.disabled
-                      ? 'opacity-40 cursor-not-allowed'
-                      : isSelected
-                      ? 'bg-[#F3E4E7] text-[#670626] font-bold border border-[#A83B4D]/35 shadow-sm'
-                      : isActive
-                      ? 'bg-[#E9D9D0]/80 text-[#670626] ring-1 ring-[#A83B4D]/30'
-                      : item.danger
-                      ? 'text-[#991B1B] hover:bg-rose-100'
-                      : 'text-[#3B1722] hover:bg-[#E9D9D0]/70 hover:text-[#670626]'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    {item.icon && (
-                      <span
-                        className={`material-symbols-outlined text-[18px] transition-colors ${
-                          item.danger ? 'text-[#991B1B]' : isSelected ? 'text-[#670626]' : 'text-[#7A4E59]'
+                if (isPagination) {
+                  return (
+                    <React.Fragment key={`${item.label}-${index}`}>
+                      {showGroupHeader && (
+                        <div
+                          role="presentation"
+                          className={`px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-[#7A4E59] select-none ${
+                            index > 0 ? 'mt-1.5 pt-2 border-t border-[#E9D9D0]' : ''
+                          }`}
+                        >
+                          {item.group}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={item.disabled}
+                        onClick={() => handleSelect(item)}
+                        className={`w-full text-center px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer select-none ${
+                          item.disabled
+                            ? 'opacity-40 cursor-not-allowed'
+                            : isSelected
+                            ? 'bg-[#670626] text-[#F7F1EA] font-bold'
+                            : 'text-[#3B1722] hover:bg-[#E9D9D0]/70'
                         }`}
                       >
-                        {item.icon}
-                      </span>
-                    )}
-                    <div className="flex flex-col min-w-0">
-                      <span className="truncate">{item.label}</span>
-                      {item.description && (
-                        <span className="text-xs text-[#7A4E59] truncate">
-                          {item.description}
-                        </span>
-                      )}
-                    </div>
-                  </div>
+                        {item.label}
+                      </button>
+                    </React.Fragment>
+                  );
+                }
 
-                  <div className="flex items-center gap-1.5 flex-shrink-0">
-                    {item.badge !== undefined && (
-                      <span className="px-1.5 py-0.5 rounded-full text-xs font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#D4B8AA]">
-                        {item.badge}
-                      </span>
+                return (
+                  <React.Fragment key={`${item.label}-${index}`}>
+                    {showGroupHeader && (
+                      <div
+                        role="presentation"
+                        className={`px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-[#7A4E59] select-none ${
+                          index > 0 ? 'mt-1.5 pt-2 border-t border-[#E9D9D0]' : ''
+                        }`}
+                      >
+                        {item.group}
+                      </div>
                     )}
-                    {isSelected && (
-                      <Check className="w-4 h-4 text-[#670626] flex-shrink-0" aria-hidden="true" />
-                    )}
-                  </div>
-                </button>
-              );
-            })}
+                    <button
+                      type="button"
+                      disabled={item.disabled}
+                      onClick={() => handleSelect(item)}
+                      className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center justify-between transition-all duration-150 cursor-pointer select-none ${
+                        item.disabled
+                          ? 'opacity-40 cursor-not-allowed'
+                          : isSelected
+                          ? 'bg-[#F3E4E7] text-[#670626] font-bold border border-[#A83B4D]/35 shadow-sm'
+                          : isActive
+                          ? 'bg-[#E9D9D0]/80 text-[#670626] ring-1 ring-[#A83B4D]/30'
+                          : item.danger
+                          ? 'text-[#991B1B] hover:bg-rose-100'
+                          : 'text-[#3B1722] hover:bg-[#E9D9D0]/70 hover:text-[#670626]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {item.icon && (
+                          <span
+                            className={`material-symbols-outlined text-[18px] transition-colors ${
+                              item.danger ? 'text-[#991B1B]' : isSelected ? 'text-[#670626]' : 'text-[#7A4E59]'
+                            }`}
+                          >
+                            {item.icon}
+                          </span>
+                        )}
+                        <div className="flex flex-col min-w-0">
+                          <span className="truncate">{item.label}</span>
+                          {item.description && (
+                            <span className="text-xs text-[#7A4E59] truncate">
+                              {item.description}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {item.badge !== undefined && (
+                          <span className="px-1.5 py-0.5 rounded-full text-xs font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#D4B8AA]">
+                            {item.badge}
+                          </span>
+                        )}
+                        {isSelected && (
+                          <Check className="w-4 h-4 text-[#670626] flex-shrink-0" aria-hidden="true" />
+                        )}
+                      </div>
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        );
+
+        return portal && typeof document !== 'undefined'
+          ? createPortal(menuNode, document.body)
+          : menuNode;
+      })()}
     </div>
   );
 };

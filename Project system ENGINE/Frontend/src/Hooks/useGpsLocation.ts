@@ -8,7 +8,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
 import {
   resolveStreetAddressSync,
-  resolveStreetAddressAsync
+  resolveStreetAddressAsync,
+  isStaleOrGenericAddressForCoords
 } from '@/Libs/Map/addressResolver';
 
 export interface GpsCoordinates {
@@ -64,6 +65,13 @@ export const useGpsLocation = () => {
   }, []);
 
   const handlePositionSuccess = useCallback((pos: GeolocationPosition) => {
+    if (
+      !Number.isFinite(pos.coords.latitude) ||
+      !Number.isFinite(pos.coords.longitude)
+    ) {
+      return;
+    }
+
     const telemetry: GpsCoordinates = {
       latitude: pos.coords.latitude,
       longitude: pos.coords.longitude,
@@ -162,11 +170,17 @@ export const useGpsLocation = () => {
     const syncAddr = resolveStreetAddressSync(coords.latitude, coords.longitude);
     setResolvedAddress(syncAddr);
 
-    void resolveStreetAddressAsync(coords.latitude, coords.longitude).then((asyncAddr) => {
-      if (!isCancelled && asyncAddr) {
-        setResolvedAddress(asyncAddr);
-      }
-    });
+    void resolveStreetAddressAsync(coords.latitude, coords.longitude)
+      .then((asyncAddr) => {
+        if (
+          !isCancelled &&
+          asyncAddr &&
+          !isStaleOrGenericAddressForCoords(asyncAddr, coords.latitude, coords.longitude)
+        ) {
+          setResolvedAddress(asyncAddr);
+        }
+      })
+      .catch(() => {});
 
     return () => {
       isCancelled = true;

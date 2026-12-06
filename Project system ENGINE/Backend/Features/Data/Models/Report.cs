@@ -135,4 +135,8 @@ public class Report
     public string? AiAnalysisJson { get; set; }
 
     public ResponderVisibilityScope VisibilityScope { get; set; } = ResponderVisibilityScope.UnassignedOrAdminOnly;
+
+    public InvestigationStatus InvestigationStatus { get; set; } = InvestigationStatus.Unspecified;
+
+    public DateTime? InvestigationStatusUpdatedAt { get; set; }
 }

@@ -12,6 +12,7 @@ import {
   getAllReports,
   getAgencyReports,
   ReportItem,
+  DispatchedUnitSummary,
   ResponderVisibilityScope,
   TaggedColleagueItem,
   ClosureEvidenceSubmissionResult
@@ -120,7 +121,14 @@ export interface TacticalRadarPointer {
   note: string;
   createdAt: string;
   agency: 'RHU' | 'FIRE' | 'PNP' | 'MDRRMO' | 'JOINT';
+  allocatedUnitId?: string | null;
+  allocatedUnitCode?: string | null;
+  dispatchedUnits?: DispatchedUnitSummary[];
 }
+
+type TacticalMapMarker = MapMarker & {
+  dispatchedUnits?: DispatchedUnitSummary[];
+};
 
 const isSolvedStatus = (
   status?: string | null,
@@ -446,7 +454,10 @@ export const ResponderDashboard: React.FC = () => {
               d.recommendedAgencyUnit || d.allocatedUnitCode,
               isMedic,
               d.category
-            )
+            ),
+            allocatedUnitId: d.allocatedUnitId ?? null,
+            allocatedUnitCode: d.allocatedUnitCode ?? null,
+            dispatchedUnits: d.dispatchedUnits
           };
         }),
     [allReports]
@@ -462,7 +473,8 @@ export const ResponderDashboard: React.FC = () => {
           recommendedAgency: ptr.agency,
           category: ptr.category,
           title: ptr.title,
-          description: ptr.note
+          description: ptr.note,
+          allocatedUnitCode: ptr.allocatedUnitCode
         },
         activeUnit
       ),
@@ -799,7 +811,7 @@ export const ResponderDashboard: React.FC = () => {
   }, [analyticsDashboard, dispatches]);
 
   const markers: MapMarker[] = useMemo(() => {
-    const list: MapMarker[] = [
+    const list: TacticalMapMarker[] = [
       {
         id: 'self-gps',
         lat: coords.latitude,
@@ -856,6 +868,9 @@ export const ResponderDashboard: React.FC = () => {
         closureSummary: ptr.closureSummary,
         closureApprovalMode: ptr.closureApprovalMode,
         taggedColleagues: ptr.taggedColleagues,
+        allocatedUnitId: ptr.allocatedUnitId ?? null,
+        allocatedUnitCode: ptr.allocatedUnitCode ?? null,
+        dispatchedUnits: ptr.dispatchedUnits,
         severity: ptr.severity
       });
     });

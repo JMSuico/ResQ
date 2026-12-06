@@ -101,14 +101,19 @@ public class AuthController(
         string ip = ClientNetworkHelper.ResolveClientIpAddress(HttpContext) ?? "127.0.0.1";
         string ua = Request.Headers.UserAgent.ToString();
 
-        var (success, error, rawToken, session) = await authService.BiometricLoginAsync(request, ip, ua, ct);
+        var (success, error, rawToken, session, errorDetails) = await authService.BiometricLoginWithDetailsAsync(request, ip, ua, ct);
         if (!success || session == null || string.IsNullOrWhiteSpace(rawToken))
         {
             bool isForbidden = (error?.Contains("suspended", StringComparison.OrdinalIgnoreCase) == true
                             || error?.Contains("restricted", StringComparison.OrdinalIgnoreCase) == true
                             || error?.Contains("Access Denied", StringComparison.OrdinalIgnoreCase) == true)
                             && error?.Contains("mismatch", StringComparison.OrdinalIgnoreCase) != true;
-            return StatusCode(isForbidden ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized, new { message = error });
+            BiometricLoginErrorResponse errorPayload = errorDetails ?? new BiometricLoginErrorResponse(
+                Message: error ?? "Biometric verification failed.",
+                ValidationVerdict: "INVALID",
+                BiometricStrategyUsed: "MultiLayerClaudeBiometricLoginStrategy",
+                ValidationLayers: []);
+            return StatusCode(isForbidden ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized, errorPayload);
         }
 
         SessionCookieHelper.AppendSessionCookie(Response, rawToken, DateTime.UtcNow.AddDays(7), Request.IsHttps);

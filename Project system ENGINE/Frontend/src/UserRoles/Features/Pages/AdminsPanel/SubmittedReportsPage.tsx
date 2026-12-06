@@ -25,13 +25,18 @@ import {
   Loader2,
   Users,
   ShieldCheck,
-  User
+  User,
+  ClipboardList,
+  ChevronDown
 } from 'lucide-react';
 import {
   getAllReports,
+  getReportEvidences,
   verifyReport,
   autoApproveReportWithAi,
   approveReportClosure,
+  updateReportInvestigationStatus,
+  InvestigationStatus,
   ReportItem,
   TaggedColleagueItem,
   ResponderVisibilityScope
@@ -39,10 +44,10 @@ import {
 import { AuthenticatedImage } from '@/Shared';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { getPcrRecords, PatientCareRecord } from '@/Endpoints/responderOpsApi';
-import { requestJson } from '@/Endpoints/apiClient';
 import {
   SearchBar,
   Dropdown,
+  DropdownItem,
   TableCardToggle,
   ViewMode,
   ImageLightboxModal,
@@ -63,7 +68,10 @@ import {
   CLAY_SURFACE,
   CLAY_WELL,
   formatIncidentStatusBadge,
-  canVerifyOrReject
+  canVerifyOrReject,
+  INVESTIGATION_STATUS_OPTIONS,
+  formatInvestigationStatusBadge,
+  type InvestigationStatusGroup
 } from './Shared/adminCommandHelpers';
 
 export interface PcrCasualtyItem {
@@ -156,6 +164,8 @@ export interface SubmittedReportRecord {
   aiVerificationStatus?: string | null;
   closureSummary?: string | null;
   closureApprovalMode?: string | null;
+  investigationStatus?: InvestigationStatus;
+  investigationStatusUpdatedAt?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
 }
 
@@ -208,6 +218,7 @@ export const SubmittedReportsPage: FC = () => {
   const debouncedSearch = useDebounce(searchRaw, 250);
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [investigationFilter, setInvestigationFilter] = useState<string>('ALL');
   const [sortOrder, setSortOrder] = useState<string>('newest');
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [isDetailModalOpen, setIsDetailModalOpen] = useState<boolean>(false);
@@ -219,6 +230,7 @@ export const SubmittedReportsPage: FC = () => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [aiProcessingId, setAiProcessingId] = useState<string | null>(null);
   const [closureProcessingId, setClosureProcessingId] = useState<string | null>(null);
+  const [investigationUpdatingId, setInvestigationUpdatingId] = useState<string | null>(null);
 
   const loadSubmittedReports = useCallback(async (): Promise<void> => {
     try {
@@ -292,6 +304,8 @@ export const SubmittedReportsPage: FC = () => {
             aiVerificationStatus: rep.aiVerificationStatus ?? null,
             closureSummary: rep.closureSummary ?? null,
             closureApprovalMode: rep.closureApprovalMode ?? null,
+            investigationStatus: rep.investigationStatus ?? 'Unspecified',
+            investigationStatusUpdatedAt: rep.investigationStatusUpdatedAt ?? null,
             taggedColleagues: Array.isArray(rep.taggedColleagues) ? rep.taggedColleagues : []
           };
         });
@@ -310,9 +324,7 @@ export const SubmittedReportsPage: FC = () => {
     try {
       const [pcrs, evidences] = await Promise.all([
         getPcrRecords(reportId).catch(() => [] as PatientCareRecord[]),
-        requestJson<ReportEvidenceApiItem[]>(`/api/reports/${encodeURIComponent(reportId)}/evidences`, {
-          method: 'GET'
-        }).catch(() => [] as ReportEvidenceApiItem[])
+        getReportEvidences(reportId).catch(() => [] as ReportEvidenceApiItem[])
       ]);
 
       if (Array.isArray(pcrs)) {
@@ -640,6 +652,181 @@ export const SubmittedReportsPage: FC = () => {
     [loadSubmittedReports, reports]
   );
 
+  const handleUpdateInvestigationStatus = useCallback(
+    async (reportId: string, nextStatus: InvestigationStatus): Promise<void> => {
+      const targetReport = reports.find((r) => r.id === reportId);
+      const previousStatus = targetReport?.investigationStatus ?? 'Unspecified';
+      const previousUpdatedAt = targetReport?.investigationStatusUpdatedAt ?? null;
+      if (previousStatus === nextStatus) return;
+
+      const updatedTimestamp = new Date().toISOString();
+      setInvestigationUpdatingId(reportId);
+      setErrorBanner(null);
+
+      setReports((prev) =>
+        prev.map((r) =>
+          r.id === reportId
+            ? {
+                ...r,
+                investigationStatus: nextStatus,
+                investigationStatusUpdatedAt: updatedTimestamp
+              }
+            : r
+        )
+      );
+
+      try {
+        const res = await updateReportInvestigationStatus(reportId, nextStatus);
+        const persistedStatus = res.report?.investigationStatus ?? nextStatus;
+        const persistedUpdatedAt = res.report?.investigationStatusUpdatedAt ?? updatedTimestamp;
+
+        setReports((prev) =>
+          prev.map((r) =>
+            r.id === reportId
+              ? {
+                  ...r,
+                  investigationStatus: persistedStatus,
+                  investigationStatusUpdatedAt: persistedUpdatedAt
+                }
+              : r
+          )
+        );
+
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              id: reportId,
+              reportId,
+              referenceCode: res.report?.referenceCode || targetReport?.referenceCode,
+              title: res.report?.title || targetReport?.title,
+              category: res.report?.category || targetReport?.category,
+              targetUnit:
+                res.report?.allocatedUnitCode ||
+                targetReport?.allocatedUnitCode ||
+                targetReport?.responderUnit,
+              status: res.report?.status || targetReport?.status,
+              investigationStatus: persistedStatus,
+              investigationStatusUpdatedAt: persistedUpdatedAt
+            }
+          })
+        );
+
+        const invBadge = formatInvestigationStatusBadge(persistedStatus);
+        setToastMessage(`Investigation status: ${invBadge.label}`);
+        await loadSubmittedReports();
+      } catch (err: unknown) {
+        setReports((prev) =>
+          prev.map((r) =>
+            r.id === reportId
+              ? {
+                  ...r,
+                  investigationStatus: previousStatus,
+                  investigationStatusUpdatedAt: previousUpdatedAt
+                }
+              : r
+          )
+        );
+        const msg =
+          err instanceof Error ? err.message : 'Failed to update investigation status.';
+        setErrorBanner(msg);
+        setToastMessage(msg);
+      } finally {
+        setInvestigationUpdatingId(null);
+        setTimeout(() => setToastMessage(null), 4000);
+      }
+    },
+    [loadSubmittedReports, reports]
+  );
+
+  const investigationDropdownItems: DropdownItem<InvestigationStatus>[] = useMemo(
+    () =>
+      INVESTIGATION_STATUS_OPTIONS.map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        group: opt.group
+      })),
+    []
+  );
+
+  const investigationFilterItems: DropdownItem<string>[] = useMemo(
+    () => [
+      { value: 'ALL', label: 'All Investigation States' },
+      { value: 'GROUP:Not Finished', label: 'Not Finished', group: 'By Category' },
+      { value: 'GROUP:Under Investigation', label: 'Under Investigation', group: 'By Category' },
+      { value: 'GROUP:Done', label: 'Done', group: 'By Category' },
+      { value: 'GROUP:Unassigned', label: 'Unassigned', group: 'By Category' },
+      ...INVESTIGATION_STATUS_OPTIONS.map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        group: opt.group
+      }))
+    ],
+    []
+  );
+
+  const renderInvestigationDropdown = (
+    report: SubmittedReportRecord,
+    options?: {
+      portal?: boolean;
+      align?: 'left' | 'right';
+      direction?: 'down' | 'up' | 'auto';
+      fullLabel?: boolean;
+    }
+  ) => {
+    const invBadge = formatInvestigationStatusBadge(report.investigationStatus);
+    const isUpdating = investigationUpdatingId === report.id;
+    const usePortal = options?.portal ?? true;
+    const align = options?.align ?? 'left';
+    const direction = options?.direction ?? 'auto';
+    const displayLabel =
+      invBadge.group === 'Unassigned'
+        ? 'Investigation'
+        : options?.fullLabel
+        ? invBadge.label
+        : invBadge.shortLabel;
+
+    return (
+      <div onClick={(e) => e.stopPropagation()} className="inline-block">
+        <Dropdown<InvestigationStatus>
+          items={investigationDropdownItems}
+          value={report.investigationStatus ?? 'Unspecified'}
+          onChange={(nextStatus) => void handleUpdateInvestigationStatus(report.id, nextStatus)}
+          portal={usePortal}
+          align={align}
+          direction={direction}
+          menuWidth="w-72"
+          disabled={isUpdating}
+          trigger={(isOpen) => (
+            <button
+              type="button"
+              disabled={isUpdating}
+              title={
+                invBadge.group === 'Unassigned'
+                  ? 'Set Investigation Status'
+                  : `${invBadge.group}: ${invBadge.label}`
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold transition-all cursor-pointer select-none hover:ring-2 hover:ring-[#A83B4D]/30 ${invBadge.pillClass} ${
+                isUpdating ? 'opacity-70 cursor-wait' : ''
+              }`}
+            >
+              {isUpdating ? (
+                <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
+              ) : (
+                <ClipboardList className="w-3 h-3 flex-shrink-0" />
+              )}
+              <span className="truncate max-w-[190px]">{displayLabel}</span>
+              <ChevronDown
+                className={`w-3 h-3 flex-shrink-0 transition-transform duration-150 ${
+                  isOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+          )}
+        />
+      </div>
+    );
+  };
+
   const renderAiStatusPill = (r: SubmittedReportRecord) => {
     if (aiProcessingId === r.id || closureProcessingId === r.id) {
       return (
@@ -708,6 +895,16 @@ export const SubmittedReportsPage: FC = () => {
       });
     }
 
+    if (investigationFilter !== 'ALL') {
+      result = result.filter((r) => {
+        if (investigationFilter.startsWith('GROUP:')) {
+          const targetGroup = investigationFilter.slice('GROUP:'.length) as InvestigationStatusGroup;
+          return formatInvestigationStatusBadge(r.investigationStatus).group === targetGroup;
+        }
+        return (r.investigationStatus || 'Unspecified') === investigationFilter;
+      });
+    }
+
     if (debouncedSearch.trim()) {
       const query = debouncedSearch.toLowerCase();
       result = result.filter(
@@ -744,7 +941,7 @@ export const SubmittedReportsPage: FC = () => {
     });
 
     return result;
-  }, [reports, statusFilter, debouncedSearch, sortOrder]);
+  }, [reports, statusFilter, investigationFilter, debouncedSearch, sortOrder]);
 
   const {
     paginatedItems,
@@ -783,6 +980,11 @@ export const SubmittedReportsPage: FC = () => {
       taggedColleagues: Array.from(colleagueMap.values())
     };
   }, [reports, selectedReportId, dossierPcrByReportId, dossierEvidencesByReportId, dossierColleaguesByReportId]);
+
+  const selectedInvestigationBadge = useMemo(
+    () => (selectedReport ? formatInvestigationStatusBadge(selectedReport.investigationStatus) : null),
+    [selectedReport]
+  );
 
   const openLightbox = (images: Array<{ url: string; timestamp?: string; caption?: string }>, idx: number) => {
     setLightboxImages(images.map((img) => ({ url: img.url, timestamp: img.timestamp, caption: img.caption })));
@@ -910,12 +1112,23 @@ export const SubmittedReportsPage: FC = () => {
           ))}
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <SearchBar
             value={searchRaw}
             onChange={setSearchRaw}
             placeholder="Search reports, responder, code..."
             className="w-full sm:w-64"
+          />
+          <Dropdown<string>
+            items={investigationFilterItems}
+            value={investigationFilter}
+            onChange={(v) => setInvestigationFilter(v)}
+            label="Investigation"
+            portal={true}
+            searchable={true}
+            searchPlaceholder="Filter investigation state..."
+            menuWidth="w-72"
+            className="min-w-[210px]"
           />
           <Dropdown
             value={sortOrder}
@@ -1085,6 +1298,7 @@ export const SubmittedReportsPage: FC = () => {
                           <span className={`inline-block px-2.5 py-1 rounded font-bold text-xs ${statusBadge.pillClass}`}>
                             {statusBadge.label}
                           </span>
+                          <div>{renderInvestigationDropdown(r, { portal: true, align: 'left' })}</div>
                           <div>{renderAiStatusPill(r)}</div>
                           {r.closureApprovalMode && !r.isClosed && (
                             <div className="text-[11px] text-[#A83B4D] font-bold">
@@ -1312,9 +1526,12 @@ export const SubmittedReportsPage: FC = () => {
                   className="flex items-center justify-between pt-3 border-t border-[#670626]/15 gap-2 flex-wrap"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <span className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${statusBadge.pillClass}`}>
-                    {statusBadge.label}
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${statusBadge.pillClass}`}>
+                      {statusBadge.label}
+                    </span>
+                    {renderInvestigationDropdown(r, { portal: true, align: 'left' })}
+                  </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {isVerifyEligible && isResponder ? (
@@ -1427,7 +1644,7 @@ export const SubmittedReportsPage: FC = () => {
           className="max-w-4xl max-h-[90vh] overflow-y-auto"
         >
           <div className="space-y-6 text-sm text-[#670626]">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
               <div className={`${CLAY_WELL} p-3.5`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Severity</span>
                 <p className="text-base font-black text-[#670626] mt-1">
@@ -1439,6 +1656,18 @@ export const SubmittedReportsPage: FC = () => {
                 <p className="text-base font-black text-[#670626] mt-1">
                   {formatIncidentStatusBadge(selectedReport.status, selectedReport.allocatedUnitCode, selectedReport.verifiedAt, selectedReport.closedAt).label}
                 </p>
+              </div>
+              <div className={`${CLAY_WELL} p-3.5`}>
+                <span className="text-xs font-mono text-[#A83B4D] uppercase">Investigation</span>
+                <div className="mt-1.5">
+                  {selectedInvestigationBadge && (
+                    <span
+                      className={`inline-block px-2.5 py-0.5 rounded-md text-xs font-mono font-bold ${selectedInvestigationBadge.pillClass}`}
+                    >
+                      {selectedInvestigationBadge.label}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className={`${CLAY_WELL} p-3.5`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Terminal IP</span>
@@ -1641,7 +1870,19 @@ export const SubmittedReportsPage: FC = () => {
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-4 border-t border-[#670626]/15">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#670626]/15">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-mono font-bold uppercase text-[#A83B4D]">
+                  Investigation:
+                </span>
+                {renderInvestigationDropdown(selectedReport, {
+                  portal: false,
+                  align: 'left',
+                  direction: 'up',
+                  fullLabel: true
+                })}
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
               {canVerifyOrReject(selectedReport) && isResponderSubmitted(selectedReport) ? (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
                   <ShieldCheck className="w-3.5 h-3.5" />
@@ -1725,6 +1966,7 @@ export const SubmittedReportsPage: FC = () => {
               <AdminButton variant="outline" size="sm" onClick={() => setIsDetailModalOpen(false)}>
                 Dismiss
               </AdminButton>
+              </div>
             </div>
           </div>
         </AdminModalCard>

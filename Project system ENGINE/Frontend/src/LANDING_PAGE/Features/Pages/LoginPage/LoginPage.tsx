@@ -3,7 +3,7 @@
 // Role-Based Access Control (RBAC): Clean, authentic login form with automatic operational routing based on account credentials.
 // Katipuneros architecture with Universal Lambdas (=>), Shared primitives, and useFluidResposiveness.
 
-import React, { useState, useEffect, FC } from 'react';
+import React, { useState, useEffect, useRef, FC } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { User, Lock, Eye, EyeOff, Check, ArrowRight, Camera, Cpu, X } from 'lucide-react';
 import { loginUser, LoginResponse } from '@/Endpoints/authApi';
@@ -34,9 +34,15 @@ export const LoginPage: FC = () => {
   const [isSuccess, setIsSuccess] = useState<boolean>(false);
   const [isBiometricModalOpen, setIsBiometricModalOpen] = useState<boolean>(false);
   const [postRegisterNotice, setPostRegisterNotice] = useState<string>('');
+  const [registeredTrainingTargetUtc, setRegisteredTrainingTargetUtc] = useState<string>('');
+  const appliedNavKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const navState = location.state as { postRegisterLearningNotice?: string } | null;
+    const navState = location.state as {
+      postRegisterLearningNotice?: string;
+      registeredEmail?: string;
+      biometricTrainingReadyTargetUtc?: string;
+    } | null;
     const fromState =
       typeof navState?.postRegisterLearningNotice === 'string'
         ? navState.postRegisterLearningNotice.trim()
@@ -51,7 +57,19 @@ export const LoginPage: FC = () => {
     if (resolved) {
       setPostRegisterNotice(resolved);
     }
-  }, [location.state]);
+
+    const regEmail =
+      typeof navState?.registeredEmail === 'string' ? navState.registeredEmail.trim() : '';
+    const navKey = `${location.key}:${regEmail}`;
+    if (regEmail && appliedNavKeyRef.current !== navKey) {
+      appliedNavKeyRef.current = navKey;
+      setEmail(regEmail);
+      setEmailError('');
+    }
+    if (typeof navState?.biometricTrainingReadyTargetUtc === 'string') {
+      setRegisteredTrainingTargetUtc(navState.biometricTrainingReadyTargetUtc.trim());
+    }
+  }, [location.key, location.state]);
 
   const dismissPostRegisterNotice = () => {
     setPostRegisterNotice('');
@@ -471,6 +489,7 @@ export const LoginPage: FC = () => {
         isOpen={isBiometricModalOpen}
         onClose={() => setIsBiometricModalOpen(false)}
         initialEmail={email}
+        initialTrainingReadyTargetUtc={registeredTrainingTargetUtc}
         portalOrigin={isDedicatedAdminPort ? 'Admin' : 'ResponderCivilian'}
         onLoginSuccess={(res) => {
           setIsBiometricModalOpen(false);

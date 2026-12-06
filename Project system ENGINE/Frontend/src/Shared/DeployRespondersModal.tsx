@@ -6,7 +6,7 @@
 // to penalize over-selected units and prioritize fresh units that have not been chosen yet.
 // Strictly 100% arrow functions (=>), ZERO 'any', and ZERO emojis.
 
-import React, { FC, useState, useMemo, useEffect } from 'react';
+import React, { FC, useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   Send,
   Zap,
@@ -19,7 +19,12 @@ import {
   CheckCircle2,
   AlertCircle,
   Sliders,
-  Check
+  SlidersHorizontal,
+  Check,
+  Trash2,
+  Loader2,
+  Lock,
+  Users
 } from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
@@ -29,9 +34,16 @@ import {
   getDutyRoster,
   getDispatchRequests,
   createMedicDispatchRequest,
+  updateUnitDutyStatus,
+  updateDispatchRequestStatus,
   DispatchRequestRecord
 } from '@/Endpoints/responderOpsApi';
-import { assignUnitToReport } from '@/Endpoints/reportsApi';
+import {
+  DispatchedUnitSummary,
+  getReportDispatchedUnits,
+  modifyReportDeploy,
+  allocateReportUnits
+} from '@/Endpoints/reportsApi';
 import { IncidentPinData } from './SatelliteCommandMap';
 
 export interface DeployRespondersModalProps {
@@ -39,7 +51,9 @@ export interface DeployRespondersModalProps {
   onClose: () => void;
   incident: IncidentPinData | null;
   rosterProp?: DutyUnit[];
+  mode?: 'deploy' | 'modify';
   onDeploySuccess?: (unit: DutyUnit, incident: IncidentPinData) => void;
+  onModifySuccess?: (incident: IncidentPinData, remainingCount: number) => void;
 }
 
 export interface EvaluatedResponderUnit extends DutyUnit {
@@ -105,28 +119,77 @@ const computeReadinessScore = (status: string | undefined): number => {
   return 10;
 };
 
+const TERMINAL_DISPATCH_STATUSES = new Set([
+  'CANCELLED',
+  'CANCELED',
+  'DECLINED',
+  'CLOSED'
+]);
+
+const isTerminalDispatchStatus = (status?: string | null): boolean =>
+  TERMINAL_DISPATCH_STATUSES.has((status || '').trim().toUpperCase());
+
+const isActiveDispatchRecord = (req: DispatchRequestRecord): boolean => {
+  const upper = (req.status || '').trim().toUpperCase();
+  if (isTerminalDispatchStatus(upper)) return false;
+  if (upper === 'PENDING' && req.direction !== 'ADMIN_ORDER') return false;
+  return true;
+};
+
+const normalizeIncidentId = (id?: string | null): string =>
+  (id || '').trim().replace(/^(my-report-|community-report-)/i, '');
+
+const normalizeAgencyLabel = (agency?: string | null, fallbackCode?: string | null): string => {
+  const upper = (agency || '').trim().toUpperCase();
+  if (upper === 'BFP') return 'FIRE';
+  if (upper) return upper;
+  const codeUpper = (fallbackCode || '').trim().toUpperCase();
+  if (codeUpper.startsWith('RHU') || codeUpper.startsWith('MED')) return 'RHU';
+  if (codeUpper.startsWith('PNP') || codeUpper.startsWith('POL')) return 'PNP';
+  if (codeUpper.startsWith('FIRE') || codeUpper.startsWith('BFP')) return 'FIRE';
+  if (codeUpper.startsWith('LDRRMO') || codeUpper.startsWith('RES')) return 'LDRRMO';
+  return 'UNIT';
+};
+
 export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
   isOpen,
   onClose,
   incident,
   rosterProp,
-  onDeploySuccess
+  mode,
+  onDeploySuccess,
+  onModifySuccess
 }) => {
   const [dutyRoster, setDutyRoster] = useState<DutyUnit[]>(rosterProp || []);
   const [dispatchHistory, setDispatchHistory] = useState<DispatchRequestRecord[]>([]);
-  const [selectedUnitId, setSelectedUnitId] = useState<string>('');
+  const [fetchedDispatchedUnits, setFetchedDispatchedUnits] = useState<DispatchedUnitSummary[]>([]);
+  const [hasFetchedDispatchedUnits, setHasFetchedDispatchedUnits] = useState<boolean>(false);
+  const [locallyCancelledKeys, setLocallyCancelledKeys] = useState<string[]>([]);
+  const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([]);
+  const [cancellingUnitId, setCancellingUnitId] = useState<string | null>(null);
   const [sortStrategy, setSortStrategy] = useState<'BALANCED' | 'PROXIMITY' | 'FRESH'>('BALANCED');
   const [agencyFilter, setAgencyFilter] = useState<string>('ALL');
   const [searchQuery] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const hasInitializedSelectionRef = useRef<boolean>(false);
+  const closeTimerRef = useRef<number | null>(null);
 
-  // Sync duty roster and dispatch history from real PostgreSQL APIs
+  const cleanIncidentId = useMemo(() => normalizeIncidentId(incident?.id), [incident?.id]);
+
+  // Sync duty roster, dispatch history, and per-report dispatched units from PostgreSQL APIs
   useEffect(() => {
     if (!isOpen) return;
     let isMounted = true;
+    hasInitializedSelectionRef.current = false;
+    setSelectedUnitIds([]);
+    setCancellingUnitId(null);
+    setSuccessBanner(null);
     setErrorBanner(null);
+    setLocallyCancelledKeys([]);
+    setHasFetchedDispatchedUnits(false);
+    setFetchedDispatchedUnits(incident?.dispatchedUnits || []);
 
     if (rosterProp && rosterProp.length > 0) {
       setDutyRoster(rosterProp);
@@ -154,10 +217,33 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         }
       });
 
+    if (cleanIncidentId && !incident?.isFixture) {
+      getReportDispatchedUnits(cleanIncidentId)
+        .then((units) => {
+          if (isMounted) {
+            setFetchedDispatchedUnits(Array.isArray(units) ? units : []);
+            setHasFetchedDispatchedUnits(true);
+          }
+        })
+        .catch(() => {
+          if (isMounted) {
+            setHasFetchedDispatchedUnits(false);
+          }
+        });
+    }
+
     return () => {
       isMounted = false;
     };
-  }, [isOpen, rosterProp]);
+  }, [isOpen, cleanIncidentId, incident?.isFixture, rosterProp]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
 
   const dispatchCountMap = useMemo(() => {
     const map: Record<string, number> = {};
@@ -257,19 +343,157 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     });
   }, [dutyRoster, incident, dispatchCountMap]);
 
-  // Determine the overall optimal unit recommended by the AI engine
-  const optimalUnit = useMemo(() => {
-    if (evaluatedUnits.length === 0) return null;
-    const sorted = [...evaluatedUnits].sort((a, b) => b.compositeScore - a.compositeScore);
-    return sorted[0];
-  }, [evaluatedUnits]);
+  const deployedUnits: DispatchedUnitSummary[] = useMemo(() => {
+    if (!incident) return [];
+    const cancelledSet = new Set(locallyCancelledKeys.map((k) => k.trim().toUpperCase()));
+    const isLocallyCancelled = (unitId?: string | null, unitCode?: string | null): boolean =>
+      Boolean(
+        (unitId && cancelledSet.has(unitId.trim().toUpperCase())) ||
+          (unitCode && cancelledSet.has(unitCode.trim().toUpperCase()))
+      );
 
-  // Pre-select optimal unit on mount or incident change
-  useEffect(() => {
-    if (optimalUnit && (!selectedUnitId || !dutyRoster.some((u) => u.id === selectedUnitId))) {
-      setSelectedUnitId(optimalUnit.id);
+    const byKey = new Map<string, DispatchedUnitSummary>();
+    const seedList = hasFetchedDispatchedUnits ? fetchedDispatchedUnits : incident.dispatchedUnits || [];
+
+    seedList.forEach((item) => {
+      if (isTerminalDispatchStatus(item.dispatchStatus)) return;
+      if (isLocallyCancelled(item.unitId, item.unitCode)) return;
+      const key = (item.unitId || item.unitCode || '').trim().toUpperCase();
+      if (!key) return;
+      byKey.set(key, {
+        ...item,
+        agency: normalizeAgencyLabel(item.agency, item.unitCode)
+      });
+    });
+
+    dispatchHistory.forEach((req) => {
+      const reqIncId = normalizeIncidentId(req.incidentId);
+      const reqCodeId = normalizeIncidentId(req.incidentCode);
+      if (reqIncId !== cleanIncidentId && reqCodeId !== cleanIncidentId) return;
+      if (!isActiveDispatchRecord(req)) return;
+
+      const matchedUnit = dutyRoster.find(
+        (u) =>
+          (req.allocatedUnitId && u.id === req.allocatedUnitId) ||
+          (req.responderId && u.id === req.responderId) ||
+          (req.targetUnit &&
+            (u.unitCode || '').trim().toUpperCase() === req.targetUnit.trim().toUpperCase())
+      );
+
+      const resolvedUnitId = matchedUnit?.id || req.allocatedUnitId || req.responderId || req.targetUnit || req.id;
+      const resolvedUnitCode = matchedUnit?.unitCode || req.targetUnit || req.responderName || resolvedUnitId;
+      if (isLocallyCancelled(resolvedUnitId, resolvedUnitCode)) return;
+
+      const keyById = resolvedUnitId.trim().toUpperCase();
+      const keyByCode = resolvedUnitCode.trim().toUpperCase();
+      if (byKey.has(keyById) || byKey.has(keyByCode)) return;
+
+      byKey.set(keyById, {
+        unitId: resolvedUnitId,
+        unitCode: resolvedUnitCode,
+        unitName: matchedUnit?.unitName || req.responderName || resolvedUnitCode,
+        agency: normalizeAgencyLabel(matchedUnit?.agency, resolvedUnitCode),
+        unitStatus: matchedUnit?.status || 'Dispatched',
+        dispatchRequestId: req.id,
+        dispatchRequestCode: req.incidentCode,
+        dispatchStatus: req.status,
+        isPrimary: byKey.size === 0,
+        dispatchedAtUtc: req.requestedAt
+      });
+    });
+
+    if (byKey.size === 0 && (incident.allocatedUnitId || incident.allocatedUnitCode)) {
+      if (!isLocallyCancelled(incident.allocatedUnitId, incident.allocatedUnitCode)) {
+        const matchedUnit = dutyRoster.find(
+          (u) =>
+            (incident.allocatedUnitId && u.id === incident.allocatedUnitId) ||
+            (incident.allocatedUnitCode &&
+              (u.unitCode || '').trim().toUpperCase() === incident.allocatedUnitCode.trim().toUpperCase())
+        );
+        const fallbackId = matchedUnit?.id || incident.allocatedUnitId || incident.allocatedUnitCode || '';
+        const fallbackCode = matchedUnit?.unitCode || incident.allocatedUnitCode || fallbackId;
+        if (fallbackId) {
+          byKey.set(fallbackId.trim().toUpperCase(), {
+            unitId: fallbackId,
+            unitCode: fallbackCode,
+            unitName: matchedUnit?.unitName || fallbackCode,
+            agency: normalizeAgencyLabel(matchedUnit?.agency || incident.recommendedAgency, fallbackCode),
+            unitStatus: matchedUnit?.status || 'Dispatched',
+            dispatchStatus: 'DEPLOY',
+            isPrimary: true
+          });
+        }
+      }
     }
-  }, [optimalUnit, selectedUnitId, dutyRoster]);
+
+    return Array.from(byKey.values());
+  }, [
+    incident,
+    cleanIncidentId,
+    hasFetchedDispatchedUnits,
+    fetchedDispatchedUnits,
+    dispatchHistory,
+    dutyRoster,
+    locallyCancelledKeys
+  ]);
+
+  const deployedUnitIdSet = useMemo(
+    () => new Set(deployedUnits.map((u) => u.unitId.trim().toUpperCase())),
+    [deployedUnits]
+  );
+
+  const deployedUnitCodeSet = useMemo(
+    () => new Set(deployedUnits.map((u) => (u.unitCode || '').trim().toUpperCase()).filter(Boolean)),
+    [deployedUnits]
+  );
+
+  const isUnitAlreadyDeployed = useCallback(
+    (unit: Pick<DutyUnit, 'id' | 'unitCode'>): boolean =>
+      deployedUnitIdSet.has(unit.id.trim().toUpperCase()) ||
+      Boolean(unit.unitCode && deployedUnitCodeSet.has(unit.unitCode.trim().toUpperCase())),
+    [deployedUnitIdSet, deployedUnitCodeSet]
+  );
+
+  const deployedAgencyBreakdown = useMemo(() => {
+    const counts = new Map<string, number>();
+    deployedUnits.forEach((u) => {
+      const ag = normalizeAgencyLabel(u.agency, u.unitCode);
+      counts.set(ag, (counts.get(ag) || 0) + 1);
+    });
+    return Array.from(counts.entries()).map(([agency, count]) => ({ agency, count }));
+  }, [deployedUnits]);
+
+  const isModifyMode = mode === 'modify' || deployedUnits.length > 0;
+
+  // Determine the overall optimal available unit recommended by the AI engine
+  const optimalUnit = useMemo(() => {
+    const available = evaluatedUnits.filter((u) => !isUnitAlreadyDeployed(u));
+    if (available.length === 0) return null;
+    const sorted = [...available].sort((a, b) => b.compositeScore - a.compositeScore);
+    return sorted[0];
+  }, [evaluatedUnits, isUnitAlreadyDeployed]);
+
+  // Initialize selection once per modal open: pre-select optimal unit for fresh deploys, empty for modify mode
+  useEffect(() => {
+    if (!isOpen || hasInitializedSelectionRef.current) return;
+    if (isModifyMode) {
+      setSelectedUnitIds([]);
+      hasInitializedSelectionRef.current = true;
+      return;
+    }
+    if (optimalUnit) {
+      setSelectedUnitIds([optimalUnit.id]);
+      hasInitializedSelectionRef.current = true;
+    }
+  }, [isOpen, isModifyMode, optimalUnit]);
+
+  const toggleSelectUnit = (unitId: string) => {
+    const unit = evaluatedUnits.find((u) => u.id === unitId);
+    if (unit && isUnitAlreadyDeployed(unit)) return;
+    setSelectedUnitIds((prev) =>
+      prev.includes(unitId) ? prev.filter((id) => id !== unitId) : [...prev, unitId]
+    );
+  };
 
   // Filter and sort evaluated units based on active UI controls
   const filteredAndSortedUnits = useMemo(() => {
@@ -322,91 +546,279 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
 
   const incTitle = incident ? (incident.title || incident.type || incident.place || 'Incident') : 'Incident';
 
-  // Execute deployment of target unit
-  const handleConfirmDeploy = async (targetUnit?: EvaluatedResponderUnit) => {
-    const unitToDeploy = targetUnit || evaluatedUnits.find((u) => u.id === selectedUnitId);
-    if (!unitToDeploy || !incident) return;
+  // Cancel a specific currently deployed responder unit
+  const handleCancelDeployedUnit = async (unit: DispatchedUnitSummary) => {
+    if (!incident || cancellingUnitId || isSubmitting) return;
+    setCancellingUnitId(unit.unitId);
+    setSuccessBanner(null);
+    setErrorBanner(null);
+
+    const cancelReason = 'Responder cancelled by LDRRMO Admin via Modify Deploy.';
+    const targetId = cleanIncidentId || incident.id;
+
+    try {
+      let remainingActive: DispatchedUnitSummary[] = [];
+      let updatedReportStatus = incident.status;
+      let nextAllocatedUnitId: string | null | undefined = incident.allocatedUnitId;
+      let nextAllocatedUnitCode: string | null | undefined = incident.allocatedUnitCode;
+
+      try {
+        const modRes = await modifyReportDeploy(targetId, {
+          cancelUnitIds: [unit.unitId],
+          reason: cancelReason
+        });
+        remainingActive = (modRes.activeDispatchedUnits || []).filter(
+          (u) => !isTerminalDispatchStatus(u.dispatchStatus)
+        );
+        if (modRes.report) {
+          updatedReportStatus = modRes.report.status;
+          nextAllocatedUnitId = modRes.report.allocatedUnitId ?? null;
+          nextAllocatedUnitCode = modRes.report.allocatedUnitCode ?? null;
+        } else {
+          nextAllocatedUnitId = remainingActive[0]?.unitId ?? null;
+          nextAllocatedUnitCode = remainingActive[0]?.unitCode ?? null;
+        }
+      } catch (modErr: unknown) {
+        if (unit.dispatchRequestId) {
+          await updateDispatchRequestStatus(unit.dispatchRequestId, 'DECLINED', cancelReason);
+          await updateUnitDutyStatus(unit.unitId, 'OnDuty').catch(() => undefined);
+          remainingActive = deployedUnits.filter(
+            (u) => u.unitId.trim().toUpperCase() !== unit.unitId.trim().toUpperCase()
+          );
+          nextAllocatedUnitId = remainingActive[0]?.unitId ?? null;
+          nextAllocatedUnitCode = remainingActive[0]?.unitCode ?? null;
+        } else {
+          throw modErr;
+        }
+      }
+
+      setFetchedDispatchedUnits(remainingActive);
+      setHasFetchedDispatchedUnits(true);
+      setLocallyCancelledKeys((prev) => [
+        ...prev,
+        unit.unitId,
+        ...(unit.unitCode ? [unit.unitCode] : [])
+      ]);
+      setDispatchHistory((prev) =>
+        prev.map((rec) => {
+          const sameIncident =
+            normalizeIncidentId(rec.incidentId) === targetId ||
+            normalizeIncidentId(rec.incidentCode) === targetId;
+          const sameUnit =
+            rec.allocatedUnitId === unit.unitId ||
+            rec.responderId === unit.unitId ||
+            (unit.unitCode &&
+              (rec.targetUnit || '').trim().toUpperCase() === unit.unitCode.trim().toUpperCase()) ||
+            (unit.dispatchRequestId && rec.id === unit.dispatchRequestId);
+          return sameIncident && sameUnit ? { ...rec, status: 'DECLINED' } : rec;
+        })
+      );
+
+      const updatedIncident: IncidentPinData = {
+        ...incident,
+        status:
+          remainingActive.length > 0
+            ? updatedReportStatus
+            : updatedReportStatus === 'Allocated' || updatedReportStatus === 'Dispatched'
+            ? 'Verified'
+            : updatedReportStatus,
+        allocatedUnitId: nextAllocatedUnitId,
+        allocatedUnitCode: nextAllocatedUnitCode,
+        dispatchedUnits: remainingActive
+      };
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              id: targetId,
+              reportId: targetId,
+              incidentId: targetId,
+              referenceCode: targetId,
+              type: 'MODIFY_DEPLOY',
+              cancelledUnitId: unit.unitId,
+              cancelledUnitCode: unit.unitCode,
+              activeDispatchedUnits: remainingActive,
+              remainingCount: remainingActive.length
+            }
+          })
+        );
+      }
+
+      onModifySuccess?.(updatedIncident, remainingActive.length);
+      setSuccessBanner(
+        `Cancelled ${unit.unitCode}. ${remainingActive.length} deployed unit(s) remaining.`
+      );
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : `Failed to cancel ${unit.unitCode}.`);
+    } finally {
+      setCancellingUnitId(null);
+    }
+  };
+
+  // Execute deployment of one or multiple selected responder units
+  const handleConfirmDeploy = async (targetUnitsOverride?: EvaluatedResponderUnit[]) => {
+    const unitsToDeploy =
+      targetUnitsOverride && targetUnitsOverride.length > 0
+        ? targetUnitsOverride.filter((u) => !isUnitAlreadyDeployed(u))
+        : evaluatedUnits.filter((u) => selectedUnitIds.includes(u.id) && !isUnitAlreadyDeployed(u));
+
+    if (unitsToDeploy.length === 0 || !incident) return;
+
+    const targetId = cleanIncidentId || incident.id;
+    const unitIds = unitsToDeploy.map((u) => u.id);
 
     setIsSubmitting(true);
     setSuccessBanner(null);
     setErrorBanner(null);
 
     try {
-      // 1. Call backend API to allocate unit to report
-      await assignUnitToReport(incident.id, unitToDeploy.id);
+      let finalDispatchedUnits: DispatchedUnitSummary[] = [];
+      let nextAllocatedUnitId: string | null = unitsToDeploy[0].id;
+      let nextAllocatedUnitCode: string | null = unitsToDeploy[0].unitCode;
+      let nextStatus = 'Allocated';
 
-      const incLat = Number(incident.lat);
-      const incLng = Number(incident.lng);
-      const safeLat = Number.isNaN(incLat) ? 8.51145 : incLat;
-      const safeLng = Number.isNaN(incLng) ? 123.28261 : incLng;
-      const resolvedTargetUnit = unitToDeploy.unitCode || unitToDeploy.agency || unitToDeploy.id;
+      if (mode === 'modify' || deployedUnits.length > 0) {
+        try {
+          const modRes = await modifyReportDeploy(targetId, { addUnitIds: unitIds });
+          finalDispatchedUnits = (modRes.activeDispatchedUnits || []).filter(
+            (u) => !isTerminalDispatchStatus(u.dispatchStatus)
+          );
+          if (modRes.report) {
+            nextStatus = modRes.report.status || nextStatus;
+            nextAllocatedUnitId = modRes.report.allocatedUnitId ?? nextAllocatedUnitId;
+            nextAllocatedUnitCode = modRes.report.allocatedUnitCode ?? nextAllocatedUnitCode;
+          }
+        } catch {
+          await allocateReportUnits(targetId, unitIds, true);
+          const refreshed = await getReportDispatchedUnits(targetId).catch(() => [] as DispatchedUnitSummary[]);
+          finalDispatchedUnits = refreshed.filter((u) => !isTerminalDispatchStatus(u.dispatchStatus));
+        }
+      } else {
+        try {
+          await allocateReportUnits(targetId, unitIds, true);
+          const refreshed = await getReportDispatchedUnits(targetId).catch(() => [] as DispatchedUnitSummary[]);
+          finalDispatchedUnits = refreshed.filter((u) => !isTerminalDispatchStatus(u.dispatchStatus));
+        } catch (allocErr: unknown) {
+          const msg = allocErr instanceof Error ? allocErr.message : '';
+          if (/404|not found/i.test(msg)) {
+            const incLat = Number(incident.lat);
+            const incLng = Number(incident.lng);
+            const safeLat = Number.isNaN(incLat) ? 8.51145 : incLat;
+            const safeLng = Number.isNaN(incLng) ? 123.28261 : incLng;
 
-      // 2. Persist dispatch order into PostgreSQL via POST /api/dispatch-requests
-      const createdOrder = await createMedicDispatchRequest({
-        incidentId: incident.id,
-        incidentCode: incident.id,
-        incidentTitle: incTitle,
-        category: incident.category || 'General',
-        severity: incident.severity || 'Medium',
-        location: incident.place || 'Katipunan Sector',
-        coordinates: `${safeLat.toFixed(4)}° N, ${safeLng.toFixed(4)}° E`,
-        latitude: safeLat,
-        longitude: safeLng,
-        ipAddress: incident.ipAddress,
-        evidenceUrl: incident.evidenceUrl,
-        responderId: unitToDeploy.id,
-        targetUnit: resolvedTargetUnit,
-        originUnit: 'LDRRMO',
-        responderName: `${unitToDeploy.unitName} (${resolvedTargetUnit})`,
-        direction: 'ADMIN_ORDER',
-        status: 'TO BE DEPLOYED',
-        notes: `Dispatched via C2 (${unitToDeploy.compositeScore}%, ${unitToDeploy.distanceKm} km).`
-      });
+            const createdRecords = await Promise.all(
+              unitsToDeploy.map((unitToDeploy) => {
+                const resolvedTargetUnit = unitToDeploy.unitCode || unitToDeploy.agency || unitToDeploy.id;
+                return createMedicDispatchRequest({
+                  incidentId: targetId,
+                  incidentCode: targetId,
+                  incidentTitle: incTitle,
+                  category: incident.category || 'General',
+                  severity: incident.severity || 'Medium',
+                  location: incident.place || 'Katipunan Sector',
+                  coordinates: `${safeLat.toFixed(4)}° N, ${safeLng.toFixed(4)}° E`,
+                  latitude: safeLat,
+                  longitude: safeLng,
+                  ipAddress: incident.ipAddress,
+                  evidenceUrl: incident.evidenceUrl,
+                  responderId: unitToDeploy.id,
+                  allocatedUnitId: unitToDeploy.id,
+                  targetUnit: resolvedTargetUnit,
+                  originUnit: 'LDRRMO',
+                  responderName: `${unitToDeploy.unitName} (${resolvedTargetUnit})`,
+                  direction: 'ADMIN_ORDER',
+                  status: 'TO BE DEPLOYED',
+                  notes: `Dispatched via C2 (${unitToDeploy.compositeScore}%, ${unitToDeploy.distanceKm} km).`
+                });
+              })
+            );
+            setDispatchHistory((prev) => [...createdRecords, ...prev]);
+          } else {
+            throw allocErr;
+          }
+        }
+      }
 
-      setDispatchHistory((prev) => [createdOrder, ...prev]);
+      if (finalDispatchedUnits.length === 0) {
+        const mergedMap = new Map<string, DispatchedUnitSummary>();
+        deployedUnits.forEach((u) => mergedMap.set(u.unitId.trim().toUpperCase(), u));
+        unitsToDeploy.forEach((u) => {
+          mergedMap.set(u.id.trim().toUpperCase(), {
+            unitId: u.id,
+            unitCode: u.unitCode,
+            unitName: u.unitName,
+            agency: normalizeAgencyLabel(u.agency, u.unitCode),
+            unitStatus: 'Dispatched',
+            dispatchStatus: 'TO BE DEPLOYED',
+            isPrimary: mergedMap.size === 0
+          });
+        });
+        finalDispatchedUnits = Array.from(mergedMap.values());
+      }
 
-      // 3. Dispatch global window event for real-time reactivity across C2 deck
+      setFetchedDispatchedUnits(finalDispatchedUnits);
+      setHasFetchedDispatchedUnits(true);
+      setSelectedUnitIds([]);
+
+      const latestDispatchRows = await getDispatchRequests().catch(() => null);
+      if (Array.isArray(latestDispatchRows)) {
+        setDispatchHistory(latestDispatchRows);
+      }
+
+      const updatedIncident: IncidentPinData = {
+        ...incident,
+        status: nextStatus,
+        allocatedUnitId: nextAllocatedUnitId || finalDispatchedUnits[0]?.unitId || unitsToDeploy[0].id,
+        allocatedUnitCode: nextAllocatedUnitCode || finalDispatchedUnits[0]?.unitCode || unitsToDeploy[0].unitCode,
+        dispatchedUnits: finalDispatchedUnits
+      };
+
+      // Dispatch global window event for real-time reactivity across C2 deck
       if (typeof window !== 'undefined') {
+        const unitCodesJoined = unitsToDeploy.map((u) => u.unitCode).join(', ');
         window.dispatchEvent(
           new CustomEvent('resqtrack:report', {
             detail: {
-              id: incident.id,
-              reportId: incident.id,
-              referenceCode: incident.id,
+              id: targetId,
+              reportId: targetId,
+              referenceCode: targetId,
               title: incident.title || 'Responder Dispatched',
               category: incident.category,
-              targetUnit: unitToDeploy.unitCode || unitToDeploy.agency,
+              targetUnit: unitCodesJoined,
               notificationType: 'REQUEST DISPATCH DEPLOY',
-              type: 'ADMIN_APPROVED_DEPLOY',
-              incidentId: incident.id,
-              unitId: unitToDeploy.id,
-              unitCode: unitToDeploy.unitCode
+              type: isModifyMode ? 'MODIFY_DEPLOY' : 'ADMIN_APPROVED_DEPLOY',
+              incidentId: targetId,
+              unitId: unitsToDeploy[0].id,
+              unitIds,
+              unitCode: unitCodesJoined,
+              activeDispatchedUnits: finalDispatchedUnits
             }
           })
         );
       }
 
-      setSuccessBanner(
-        `${unitToDeploy.unitCode} -> ${incTitle} (${unitToDeploy.compositeScore}%)`
-      );
+      const deployedCodes = unitsToDeploy.map((u) => u.unitCode).join(', ');
+      setSuccessBanner(`${deployedCodes} -> ${incTitle} (${unitsToDeploy.length} unit${unitsToDeploy.length > 1 ? 's' : ''})`);
 
-      onDeploySuccess?.(unitToDeploy, incident);
+      onDeploySuccess?.(unitsToDeploy[0], updatedIncident);
+      onModifySuccess?.(updatedIncident, finalDispatchedUnits.length);
 
       // Auto-close modal after brief confirmation
-      setTimeout(() => {
+      closeTimerRef.current = window.setTimeout(() => {
         setIsSubmitting(false);
         setSuccessBanner(null);
         onClose();
-      }, 1400);
+      }, 1200);
     } catch (err: unknown) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to deploy responder unit.');
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to deploy responder unit(s).');
       setIsSubmitting(false);
     }
   };
 
   const handleAutoDeployOptimal = () => {
     if (optimalUnit) {
-      handleConfirmDeploy(optimalUnit);
+      void handleConfirmDeploy([optimalUnit]);
     }
   };
 
@@ -416,7 +828,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     <DefaultFloatingModalCard
       isOpen={isOpen}
       onClose={onClose}
-      title="Deploy Responders"
+      title={isModifyMode ? 'Modify Deploy / Manage Responders' : 'Deploy Responders'}
       subtitle={incTitle}
       maxWidth="4xl"
       className="p-1"
@@ -512,6 +924,110 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
           </div>
         </div>
 
+        {/* Section 1: Currently Deployed Units (shown when >= 1 active unit is deployed) */}
+        {deployedUnits.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-emerald-50/85 border border-emerald-300 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-emerald-800" />
+                <span className="font-mono font-extrabold text-xs uppercase tracking-wider text-emerald-950">
+                  Currently Deployed Units ({deployedUnits.length})
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {deployedAgencyBreakdown.map((item) => (
+                  <span
+                    key={item.agency}
+                    className="px-2 py-0.5 rounded-md bg-white border border-emerald-300 text-emerald-900 font-mono font-extrabold text-xs"
+                  >
+                    {item.count} {item.agency}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {deployedUnits.map((unit) => {
+                const isCancelling = cancellingUnitId === unit.unitId;
+                return (
+                  <div
+                    key={unit.unitId}
+                    className="p-2.5 rounded-xl bg-[#FFFBF7] border border-emerald-300/90 flex items-center justify-between gap-2.5 shadow-sm"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+                          unit.agency === 'RHU'
+                            ? 'bg-sky-100 border-sky-300 text-sky-700'
+                            : unit.agency === 'FIRE' || unit.agency === 'BFP'
+                            ? 'bg-orange-100 border-orange-300 text-orange-700'
+                            : 'bg-blue-100 border-blue-300 text-blue-700'
+                        }`}
+                      >
+                        {unit.agency === 'RHU' ? (
+                          <HeartPulse className="w-4 h-4" />
+                        ) : unit.agency === 'FIRE' || unit.agency === 'BFP' ? (
+                          <Flame className="w-4 h-4" />
+                        ) : (
+                          <Shield className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-bold text-xs text-[#3B1722] truncate">
+                            {unit.unitName}
+                          </span>
+                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-bold">
+                            {unit.unitCode}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5 text-[11px] font-mono">
+                          <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-900 font-bold">
+                            {unit.agency}
+                          </span>
+                          <span className="text-[#7A4E59] font-semibold">
+                            {unit.dispatchStatus || 'DEPLOY'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelDeployedUnit(unit)}
+                      disabled={Boolean(cancellingUnitId) || isSubmitting}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-[#991B1B] border border-rose-300 font-mono font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                      title={`Cancel ${unit.unitCode} deployment`}
+                    >
+                      {isCancelling ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isCancelling ? 'Cancelling...' : 'Cancel Unit'}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Section 2: Strategy Controls Bar + Available Units Multi-Select */}
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <div className="flex items-center gap-1.5 text-xs font-mono font-extrabold uppercase tracking-wider text-[#670626]">
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>
+              {deployedUnits.length > 0
+                ? 'Add Responders (Multi-Select)'
+                : 'Available Units to Deploy (Multi-Select)'}
+            </span>
+          </div>
+          <span className="text-xs font-mono font-bold text-[#7A4E59]">
+            {selectedUnitIds.length} selected
+          </span>
+        </div>
+
         {/* 3. Strategy Controls Bar: Sort Mode + Agency Filter */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-3 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5] text-sm">
           {/* Strategy Sort Tabs */}
@@ -582,20 +1098,28 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
             </div>
           ) : (
             filteredAndSortedUnits.map((u) => {
-              const isSelected = selectedUnitId === u.id;
-              const isOptimal = optimalUnit?.id === u.id;
+              const isAlreadyDeployed = isUnitAlreadyDeployed(u);
+              const isSelected = !isAlreadyDeployed && selectedUnitIds.includes(u.id);
+              const isOptimal = !isAlreadyDeployed && optimalUnit?.id === u.id;
               const hasFatigueWarning = u.recommendationTag === 'CLOSEST_BUT_FATIGUED';
 
               return (
                 <div
                   key={u.id}
-                  onClick={() => setSelectedUnitId(u.id)}
-                  className={`p-3.5 rounded-xl border cursor-pointer transition-all flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                    isSelected
-                      ? 'bg-[#FFFBF7] border-emerald-600 shadow-[0_6px_18px_-4px_rgba(5,150,105,0.25)] ring-1 ring-emerald-500/40'
+                  onClick={() => {
+                    if (!isAlreadyDeployed) {
+                      toggleSelectUnit(u.id);
+                    }
+                  }}
+                  aria-disabled={isAlreadyDeployed}
+                  className={`p-3.5 rounded-xl border transition-all flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                    isAlreadyDeployed
+                      ? 'bg-emerald-50/55 border-emerald-300/80 opacity-80 cursor-not-allowed'
+                      : isSelected
+                      ? 'bg-[#FFFBF7] border-emerald-600 shadow-[0_6px_18px_-4px_rgba(5,150,105,0.25)] ring-1 ring-emerald-500/40 cursor-pointer'
                       : isOptimal
-                      ? 'bg-emerald-50/70 border-emerald-400 hover:border-emerald-600'
-                      : 'bg-[#E9D9D0]/50 border-[#D8C1B5] hover:border-[#A83B4D] hover:bg-[#E9D9D0]/75'
+                      ? 'bg-emerald-50/70 border-emerald-400 hover:border-emerald-600 cursor-pointer'
+                      : 'bg-[#E9D9D0]/50 border-[#D8C1B5] hover:border-[#A83B4D] hover:bg-[#E9D9D0]/75 cursor-pointer'
                   }`}
                 >
                   {/* Left: Agency Icon + Unit Info */}
@@ -624,20 +1148,26 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                         <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-bold">
                           {u.unitCode}
                         </span>
-                        {/* Tag Label */}
-                        <span
-                          className={`text-xs font-mono font-extrabold px-2 py-0.5 rounded ${
-                            u.recommendationTag === 'OPTIMAL_BALANCED'
-                              ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                              : hasFatigueWarning
-                              ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                              : u.recommendationTag === 'FRESH_UNCHOSEN'
-                              ? 'bg-[#F3E4E7] text-[#670626] border border-[#A83B4D]/40'
-                              : 'bg-[#F7F1EA] text-[#5C313E] border border-[#D4B8AA]'
-                          }`}
-                        >
-                          {u.tagLabel}
-                        </span>
+                        {isAlreadyDeployed ? (
+                          <span className="text-xs font-mono font-extrabold px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 inline-flex items-center gap-1">
+                            <Lock className="w-3 h-3" />
+                            <span>Deployed</span>
+                          </span>
+                        ) : (
+                          <span
+                            className={`text-xs font-mono font-extrabold px-2 py-0.5 rounded ${
+                              u.recommendationTag === 'OPTIMAL_BALANCED'
+                                ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                : hasFatigueWarning
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                : u.recommendationTag === 'FRESH_UNCHOSEN'
+                                ? 'bg-[#F3E4E7] text-[#670626] border border-[#A83B4D]/40'
+                                : 'bg-[#F7F1EA] text-[#5C313E] border border-[#D4B8AA]'
+                            }`}
+                          >
+                            {u.tagLabel}
+                          </span>
+                        )}
                       </div>
 
                       <div className="text-xs font-mono text-[#7A4E59] flex items-center gap-2 mt-1 flex-wrap">
@@ -650,7 +1180,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Right: Metrics + Workload + Score + Radio */}
+                  {/* Right: Metrics + Workload + Score + Multi-Select Checkbox */}
                   <div className="flex items-center gap-4 shrink-0 justify-between md:justify-end">
                     {/* Distance & ETA */}
                     <div className="flex flex-col text-right font-mono text-sm">
@@ -687,14 +1217,35 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                       </div>
                     </div>
 
-                    {/* Radio Button */}
-                    <div
-                      className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-all ${
-                        isSelected ? 'border-emerald-600 bg-emerald-600' : 'border-[#A83B4D]/50 bg-[#FFFBF7]'
+                    {/* Multi-Select Checkbox */}
+                    <button
+                      type="button"
+                      disabled={isAlreadyDeployed}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!isAlreadyDeployed) {
+                          toggleSelectUnit(u.id);
+                        }
+                      }}
+                      aria-label={isAlreadyDeployed ? `${u.unitCode} already deployed` : `Select ${u.unitCode}`}
+                      aria-checked={isSelected || isAlreadyDeployed}
+                      role="checkbox"
+                      className={`w-5 h-5 rounded-md border-2 flex items-center justify-center transition-all ${
+                        isAlreadyDeployed
+                          ? 'border-emerald-500 bg-emerald-200 cursor-not-allowed'
+                          : isSelected
+                          ? 'border-emerald-600 bg-emerald-600 cursor-pointer'
+                          : 'border-[#A83B4D]/50 bg-[#FFFBF7] cursor-pointer'
                       }`}
                     >
-                      {isSelected && <Check className="w-3 h-3 text-white stroke-[3]" />}
-                    </div>
+                      {(isSelected || isAlreadyDeployed) && (
+                        <Check
+                          className={`w-3 h-3 stroke-[3] ${
+                            isAlreadyDeployed ? 'text-emerald-900' : 'text-white'
+                          }`}
+                        />
+                      )}
+                    </button>
                   </div>
                 </div>
               );
@@ -715,8 +1266,13 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={onClose} disabled={isSubmitting}>
-              Cancel
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onClose}
+              disabled={isSubmitting || Boolean(cancellingUnitId)}
+            >
+              {isModifyMode ? 'Close' : 'Cancel'}
             </Button>
 
             {/* Automatic Deploy Optimal Button */}
@@ -725,7 +1281,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                 variant="action-green"
                 size="sm"
                 onClick={handleAutoDeployOptimal}
-                disabled={isSubmitting}
+                disabled={isSubmitting || Boolean(cancellingUnitId)}
                 className="font-mono font-bold flex items-center gap-1.5"
               >
                 <Zap className="w-3.5 h-3.5 text-white" />
@@ -733,16 +1289,24 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               </Button>
             )}
 
-            {/* Manual Deploy Selected Button */}
+            {/* Manual Multi-Select Deploy / Add Responders Button */}
             <Button
               variant="primary"
               size="sm"
-              onClick={() => handleConfirmDeploy()}
-              disabled={!selectedUnitId || isSubmitting}
+              onClick={() => void handleConfirmDeploy()}
+              disabled={selectedUnitIds.length === 0 || isSubmitting || Boolean(cancellingUnitId)}
               className="font-mono font-bold flex items-center gap-1.5"
             >
               <Send className="w-3.5 h-3.5 text-[#F7F1EA]" />
-              <span>{isSubmitting ? 'Deploying...' : 'Deploy Selected'}</span>
+              <span>
+                {isSubmitting
+                  ? deployedUnits.length > 0
+                    ? 'Updating Deploy...'
+                    : 'Deploying...'
+                  : deployedUnits.length > 0 || isModifyMode
+                  ? `Add Responders (${selectedUnitIds.length})`
+                  : `Deploy Selected (${selectedUnitIds.length})`}
+              </span>
             </Button>
           </div>
         </div>

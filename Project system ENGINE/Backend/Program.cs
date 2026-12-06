@@ -154,6 +154,7 @@ builder.Services.AddScoped<IClaudeIncidentVisionStrategy, ClaudeHaikuIncidentVis
 builder.Services.AddScoped<IIncidentSceneAiAnalysisStrategy, DualStageIncidentSceneAiStrategy>();
 builder.Services.AddScoped<IIncidentAutoApprovalStrategy, ClaudeIncidentAutoApprovalStrategy>();
 builder.Services.AddScoped<IIncidentClosureAiStrategy, ClaudeIncidentClosureAiStrategy>();
+builder.Services.AddScoped<IInvestigationStatusTransitionStrategy, InvestigationStatusTransitionStrategy>();
 builder.Services.AddSingleton<IBiometricTrainingQueue, BiometricTrainingChannelQueue>();
 builder.Services.AddHostedService<BiometricTrainingBackgroundService>();
 

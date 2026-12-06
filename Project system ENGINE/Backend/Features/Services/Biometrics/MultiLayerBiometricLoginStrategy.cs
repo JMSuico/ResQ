@@ -192,6 +192,7 @@ public class MultiLayerBiometricLoginStrategy(
                 return result;
             }
 
+            DateTime nowUtc = DateTime.UtcNow;
             List<BiometricEnrollment> userEnrollments = await db.BiometricEnrollments
                 .AsNoTracking()
                 .Include(b => b.User)
@@ -199,8 +200,9 @@ public class MultiLayerBiometricLoginStrategy(
                     b.UserId == targetUser.Id &&
                     b.RevokedAtUtc == null &&
                     b.EnrollmentStatus == "ACTIVE" &&
-                    b.TrainingStatus != "LEARNING" &&
-                    b.TrainingStatus != "FAILED" &&
+                    (b.TrainingStatus == "READY" ||
+                     (b.TrainingStatus != "LEARNING" && b.TrainingStatus != "FAILED") ||
+                     (b.TrainingStatus == "LEARNING" && b.TrainingReadyTargetUtc != null && b.TrainingReadyTargetUtc <= nowUtc)) &&
                     (b.EncryptedTemplateData.Length >= 4 || (b.PoseFramesJson != null && b.PoseFramesJson != "")))
                 .OrderByDescending(b => b.EnrolledAtUtc)
                 .Take(5)
@@ -224,13 +226,15 @@ public class MultiLayerBiometricLoginStrategy(
         }
         else
         {
+            DateTime nowUtc = DateTime.UtcNow;
             var metadataEnrollments = await db.BiometricEnrollments
                 .AsNoTracking()
                 .Where(b =>
                     b.RevokedAtUtc == null &&
                     b.EnrollmentStatus == "ACTIVE" &&
-                    b.TrainingStatus != "LEARNING" &&
-                    b.TrainingStatus != "FAILED" &&
+                    (b.TrainingStatus == "READY" ||
+                     (b.TrainingStatus != "LEARNING" && b.TrainingStatus != "FAILED") ||
+                     (b.TrainingStatus == "LEARNING" && b.TrainingReadyTargetUtc != null && b.TrainingReadyTargetUtc <= nowUtc)) &&
                     b.User != null &&
                     !b.User.IsDeleted &&
                     b.User.Status == AccountStatus.Verified &&
@@ -985,29 +989,54 @@ public class MultiLayerBiometricLoginStrategy(
 
     private static float[]? ExtractEnrolledVector(BiometricEnrollment enrollment)
     {
+        byte[] decryptedBytes = CaptureStorageHelper.TryDecryptBiometricTemplateBytes(enrollment.EncryptedTemplateData);
+        if (decryptedBytes is { Length: >= sizeof(float) } && decryptedBytes.Length % sizeof(float) == 0)
+        {
+            var stored = new float[decryptedBytes.Length / sizeof(float)];
+            Buffer.BlockCopy(decryptedBytes, 0, stored, 0, decryptedBytes.Length);
+            if (IsValidFiniteNonZeroVector(stored))
+            {
+                return stored;
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(enrollment.DescriptorVectorJson))
         {
             try
             {
-                var parsed = JsonSerializer.Deserialize<float[]>(enrollment.DescriptorVectorJson);
-                if (parsed is { Length: > 0 })
+                float[]? parsed = JsonSerializer.Deserialize<float[]>(enrollment.DescriptorVectorJson);
+                if (parsed is { Length: 128 } && IsValidFiniteNonZeroVector(parsed))
+                {
                     return parsed;
+                }
             }
             catch
             {
-                // Fallback to binary buffer
+                // Ignore malformed fallback descriptor JSON
             }
         }
 
-        byte[] decryptedBytes = CaptureStorageHelper.TryDecryptBiometricTemplateBytes(enrollment.EncryptedTemplateData);
-        if (decryptedBytes is { Length: >= sizeof(float) })
+        return null;
+    }
+
+    private static bool IsValidFiniteNonZeroVector(float[]? vector)
+    {
+        if (vector is not { Length: > 0 })
         {
-            var stored = new float[decryptedBytes.Length / sizeof(float)];
-            Buffer.BlockCopy(decryptedBytes, 0, stored, 0, stored.Length * sizeof(float));
-            return stored;
+            return false;
         }
 
-        return null;
+        double sumSq = 0.0;
+        for (int i = 0; i < vector.Length; i++)
+        {
+            if (!float.IsFinite(vector[i]))
+            {
+                return false;
+            }
+            sumSq += vector[i] * vector[i];
+        }
+
+        return sumSq > 1e-8;
     }
 
     private static double ComputeL2Norm(float[]? vector)

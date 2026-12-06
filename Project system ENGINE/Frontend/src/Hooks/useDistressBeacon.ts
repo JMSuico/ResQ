@@ -5,7 +5,8 @@
 // Strict TypeScript with ZERO 'any'. 100% Universal Lambda syntax (=>). Zero emojis.
 
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { requestJson } from '@/Endpoints/apiClient';
+import { sendDistressBeacon } from '@/Endpoints/reportsApi';
+import { resolveStreetAddressAsync, resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
 
 export interface DistressBeaconOptions {
   readonly activeIncidentId?: string | null;
@@ -55,14 +56,15 @@ export const useDistressBeacon = (options: DistressBeaconOptions = {}): Distress
           const timestamp = position.timestamp || Date.now();
 
           try {
-            await requestJson<{ message: string }>(`/api/reports/${activeIncidentId}/beacon`, {
-              method: 'POST',
-              body: JSON.stringify({
-                latitude: lat,
-                longitude: lng,
-                gpsAccuracyMeters: accuracy,
-                timestamp
-              })
+            const matchedLocationLabel = await resolveStreetAddressAsync(lat, lng).catch(() =>
+              resolveStreetAddressSync(lat, lng)
+            );
+            await sendDistressBeacon(activeIncidentId, {
+              latitude: lat,
+              longitude: lng,
+              gpsAccuracyMeters: accuracy,
+              timestamp,
+              locationLabel: matchedLocationLabel
             });
 
             const nextCount = beaconCountRef.current + 1;

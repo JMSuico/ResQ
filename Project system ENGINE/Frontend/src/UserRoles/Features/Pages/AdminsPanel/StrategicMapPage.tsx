@@ -25,10 +25,9 @@ import {
   User
 } from 'lucide-react';
 import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
-import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
+import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { getAnalyticsSummary, AnalyticsSummaryDto } from '@/Endpoints/analyticsApi';
-import { requestJson } from '@/Endpoints/apiClient';
 import { SatelliteCommandMap, MapMarker, IncidentPinData } from '@/Shared/SatelliteCommandMap';
 import { Dropdown } from '@/Shared';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
@@ -222,6 +221,7 @@ export const StrategicMapPage: FC = () => {
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [roster, setRoster] = useState<DutyUnit[]>([]);
   const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
+  const [dispatchRequests, setDispatchRequests] = useState<DispatchRequestRecord[]>([]);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummaryDto | null>(null);
   const [filterAgency, setFilterAgency] = useState<string>('ALL');
   const [selectedTarget, setSelectedTarget] = useState<SelectedMapTarget | null>(null);
@@ -234,17 +234,18 @@ export const StrategicMapPage: FC = () => {
 
   const loadData = useCallback(async () => {
     try {
-      const [r, u, f, s] = await Promise.all([
+      const [r, u, f, s, dr] = await Promise.all([
         getAllReports().catch(() => [] as ReportItem[]),
-        requestJson<DutyUnit[]>('/api/responder-ops/roster', { method: 'GET' })
-          .catch(() => getDutyRoster().catch(() => [] as DutyUnit[])),
+        getDutyRoster().catch(() => [] as DutyUnit[]),
         getIncidentFixtures().catch(() => [] as IncidentFixture[]),
-        getAnalyticsSummary().catch(() => null as AnalyticsSummaryDto | null)
+        getAnalyticsSummary().catch(() => null as AnalyticsSummaryDto | null),
+        getDispatchRequests().catch(() => [] as DispatchRequestRecord[])
       ]);
       setReports(Array.isArray(r) ? r : []);
       setRoster(Array.isArray(u) ? u : []);
       setFixtures(Array.isArray(f) ? f : []);
       setAnalyticsSummary(s || null);
+      setDispatchRequests(Array.isArray(dr) ? dr : []);
     } catch (err) {
       console.error('[StrategicMapPage] Telemetry sync error:', err);
     }
@@ -299,7 +300,8 @@ export const StrategicMapPage: FC = () => {
         locationLabel: rep.locationLabel || resolveStreetAddressSync(Number(rep.currentLatitude ?? rep.latitude), Number(rep.currentLongitude ?? rep.longitude)),
         description: rep.note || undefined,
         allocatedUnitId: rep.allocatedUnitId,
-        allocatedUnitCode: rep.allocatedUnitCode
+        allocatedUnitCode: rep.allocatedUnitCode,
+        dispatchedUnits: rep.dispatchedUnits
       })),
     ...roster
       .filter((u) => {
@@ -634,6 +636,7 @@ export const StrategicMapPage: FC = () => {
             <SatelliteCommandMap
               markers={markers}
               responders={mappedResponders}
+              dispatchRequests={dispatchRequests}
               selectedIncidentId={selectedIncident?.id ?? selectedFixture?.id}
               roleFilter={filterAgency === 'RHU' ? 'RHU' : 'LDRRMO'}
               onCloseCallout={handleCloseCallout}
