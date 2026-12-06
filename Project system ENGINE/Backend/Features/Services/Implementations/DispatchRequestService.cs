@@ -25,6 +25,8 @@ public class DispatchRequestService(
         "PENDING",
         "APPROVED",
         "DECLINED",
+        "CANCELLED",
+        "CANCELED",
         "ACCEPTED",
         "DISPATCHED",
         "DEPLOY",
@@ -70,6 +72,27 @@ public class DispatchRequestService(
                 : "PENDING";
 
         string direction = Truncate(InputSanitizer.Sanitize(string.IsNullOrWhiteSpace(request.Direction) ? "MEDIC_REQUEST" : request.Direction), 40);
+        if (string.Equals(direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) &&
+            request.IncidentId is { } existingIncidentId &&
+            existingIncidentId != Guid.Empty &&
+            request.AllocatedUnitId is { } existingUnitId &&
+            existingUnitId != Guid.Empty)
+        {
+            DispatchRequestRecord? existingRecord = (await db.DispatchRequests
+                .Where(d => d.IncidentId == existingIncidentId && d.AllocatedUnitId == existingUnitId)
+                .OrderBy(d => d.CreatedAtUtc)
+                .ToListAsync(ct))
+                .FirstOrDefault(d =>
+                    string.Equals(d.Direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) &&
+                    !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status));
+
+            if (existingRecord is not null)
+            {
+                await EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(existingIncidentId, existingUnitId, ct);
+                return MapToResponse(existingRecord);
+            }
+        }
+
         string? category = TruncateOptional(InputSanitizer.Sanitize(request.Category), 64);
         string originUnit = NormalizeDispatchUnit(request.OriginUnit, null, direction, "RHU");
         string targetUnit = NormalizeDispatchUnit(
@@ -104,6 +127,15 @@ public class DispatchRequestService(
 
         await db.DispatchRequests.AddAsync(record, ct);
         await db.SaveChangesAsync(ct);
+
+        if (string.Equals(direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) &&
+            record.IncidentId is { } linkedIncidentId &&
+            linkedIncidentId != Guid.Empty &&
+            record.AllocatedUnitId is { } linkedUnitId &&
+            linkedUnitId != Guid.Empty)
+        {
+            await EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(linkedIncidentId, linkedUnitId, ct);
+        }
 
         await AppendAuditLogAsync(
             effectiveUserId == Guid.Empty ? null : effectiveUserId,
@@ -241,24 +273,28 @@ public class DispatchRequestService(
                 changed = true;
             }
 
-            if (!linkedReport.AllocatedUnitId.HasValue)
+            DutyUnit? unit = await ResolveDispatchUnitAsync(record, linkedReport, ct);
+            if (unit is not null && unit.Status != DutyStatus.OffDuty)
             {
-                DutyUnit? unit = record.AllocatedUnitId.HasValue
-                    ? (unitRepo is not null
-                        ? await unitRepo.GetByIdAsync(record.AllocatedUnitId.Value, ct)
-                        : await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == record.AllocatedUnitId.Value, ct))
-                    : await ResolvePreferredActiveUnitAsync(record.TargetUnit, ct);
-
-                if (unit is not null && unit.Status != DutyStatus.OffDuty)
+                if (!linkedReport.AllocatedUnitId.HasValue)
                 {
                     linkedReport.AllocatedUnitId = unit.Id;
                     linkedReport.AllocatedUnitCode = unit.UnitCode;
-                    if (!record.AllocatedUnitId.HasValue)
-                    {
-                        record.AllocatedUnitId = unit.Id;
-                        await db.SaveChangesAsync(ct);
-                    }
-                    await SetDutyUnitStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+                    changed = true;
+                }
+
+                if (!record.AllocatedUnitId.HasValue)
+                {
+                    record.AllocatedUnitId = unit.Id;
+                    await db.SaveChangesAsync(ct);
+                }
+
+                await SetDutyUnitStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+
+                ResponderVisibilityScope updatedScope = MergeUnitAgencyIntoVisibilityScope(linkedReport.VisibilityScope, unit.Agency);
+                if (updatedScope != linkedReport.VisibilityScope)
+                {
+                    linkedReport.VisibilityScope = updatedScope;
                     changed = true;
                 }
             }
@@ -284,41 +320,285 @@ public class DispatchRequestService(
                 linkedReport.ResolvedAt ??= closedNow;
                 linkedReport.ClosedAt ??= closedNow;
                 linkedReport.ClosureApprovalMode ??= "DISPATCH_CLOSED";
-                await SaveLinkedReportAsync(linkedReport, ct);
-                if (linkedReport.AllocatedUnitId.HasValue)
+
+                List<DispatchRequestRecord> reportDispatches = await db.DispatchRequests
+                    .Where(d => d.IncidentId == linkedReport.Id)
+                    .ToListAsync(ct);
+
+                HashSet<Guid> unitsToRelease = [];
+                if (record.AllocatedUnitId is { } recordUnitId && recordUnitId != Guid.Empty)
+                    unitsToRelease.Add(recordUnitId);
+                if (linkedReport.AllocatedUnitId is { } reportUnitId && reportUnitId != Guid.Empty)
+                    unitsToRelease.Add(reportUnitId);
+
+                bool dispatchesClosed = false;
+                foreach (DispatchRequestRecord dispatch in reportDispatches)
                 {
-                    await SetDutyUnitStatusAsync(linkedReport.AllocatedUnitId.Value, DutyStatus.OnDuty, ct);
+                    if (dispatch.AllocatedUnitId is { } dispatchUnitId && dispatchUnitId != Guid.Empty)
+                        unitsToRelease.Add(dispatchUnitId);
+
+                    if (!DispatchAllocationHelper.IsTerminalDispatchStatus(dispatch.Status))
+                    {
+                        dispatch.Status = "CLOSED";
+                        dispatch.UpdatedAtUtc = closedNow;
+                        dispatchesClosed = true;
+                    }
+                }
+
+                if (dispatchesClosed)
+                    await db.SaveChangesAsync(ct);
+
+                await SaveLinkedReportAsync(linkedReport, ct);
+
+                foreach (Guid unitId in unitsToRelease)
+                {
+                    if (!await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, unitId, linkedReport.Id, ct))
+                    {
+                        await ReleaseDutyUnitIfDispatchedAsync(unitId, ct);
+                    }
                 }
             }
         }
-        else if (normalizedStatus == "DECLINED")
+        else if (normalizedStatus is "DECLINED" or "CANCELLED" or "CANCELED")
         {
-            Guid? unitToRelease = null;
-            if (record.AllocatedUnitId.HasValue)
+            Guid? declinedUnitId = ResolveDeclinedOrCancelledUnitId(record, linkedReport);
+
+            List<DispatchRequestRecord> remainingActiveDispatches = (await db.DispatchRequests
+                .Where(d => d.IncidentId == linkedReport.Id && d.Id != record.Id)
+                .OrderBy(d => d.CreatedAtUtc)
+                .ToListAsync(ct))
+                .Where(d => !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status))
+                .ToList();
+
+            List<DispatchRequestRecord> remainingUnitDispatches = remainingActiveDispatches
+                .Where(d => d.AllocatedUnitId.HasValue && d.AllocatedUnitId.Value != Guid.Empty)
+                .ToList();
+
+            bool reportChanged = false;
+            HashSet<Guid> remainingUnitIds = remainingUnitDispatches
+                .Select(d => d.AllocatedUnitId!.Value)
+                .ToHashSet();
+
+            Dictionary<Guid, DutyUnit> remainingUnitsById = remainingUnitIds.Count > 0
+                ? await LoadDutyUnitsMapAsync(remainingUnitIds, ct)
+                : new Dictionary<Guid, DutyUnit>();
+
+            if (remainingUnitDispatches.Count >= 1)
             {
-                if (linkedReport.AllocatedUnitId == record.AllocatedUnitId.Value)
+                if (linkedReport.AllocatedUnitId == declinedUnitId || !linkedReport.AllocatedUnitId.HasValue)
                 {
-                    unitToRelease = linkedReport.AllocatedUnitId.Value;
+                    DispatchRequestRecord nextDispatch = remainingUnitDispatches[0];
+                    Guid nextUnitId = nextDispatch.AllocatedUnitId!.Value;
+                    DutyUnit? nextUnit = remainingUnitsById.TryGetValue(nextUnitId, out DutyUnit? foundNext)
+                        ? foundNext
+                        : await LoadDutyUnitByIdAsync(nextUnitId, ct);
+
+                    linkedReport.AllocatedUnitId = nextUnitId;
+                    linkedReport.AllocatedUnitCode = nextUnit?.UnitCode ?? nextDispatch.TargetUnit;
+                    reportChanged = true;
+                }
+
+                ResponderVisibilityScope recomputedScope = ComputeVisibilityScopeFromRemaining(
+                    remainingUnitDispatches,
+                    remainingUnitsById,
+                    linkedReport,
+                    declinedUnitId);
+
+                if (recomputedScope != linkedReport.VisibilityScope)
+                {
+                    linkedReport.VisibilityScope = recomputedScope;
+                    reportChanged = true;
                 }
             }
-            else if (linkedReport.AllocatedUnitId.HasValue &&
-                     UnitMatchesTarget(linkedReport.AllocatedUnitCode, linkedReport.AllocatedUnit?.Agency, record.TargetUnit))
-            {
-                unitToRelease = linkedReport.AllocatedUnitId.Value;
-            }
-
-            if (unitToRelease.HasValue)
+            else if (declinedUnitId.HasValue && linkedReport.AllocatedUnitId == declinedUnitId.Value)
             {
                 linkedReport.AllocatedUnitId = null;
                 linkedReport.AllocatedUnitCode = null;
-                if (linkedReport.Status == ReportStatus.Allocated)
+                if (linkedReport.Status is ReportStatus.Allocated or ReportStatus.EnRoute or ReportStatus.OnScene or ReportStatus.InProgress)
                 {
                     linkedReport.Status = linkedReport.VerifiedAt.HasValue ? ReportStatus.Verified : ReportStatus.Reported;
                 }
+                linkedReport.VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly;
+                reportChanged = true;
+            }
+            else if (linkedReport.AllocatedUnitId.HasValue && linkedReport.AllocatedUnitId != declinedUnitId)
+            {
+                ResponderVisibilityScope recomputedScope = ComputeVisibilityScopeFromRemaining(
+                    remainingUnitDispatches,
+                    remainingUnitsById,
+                    linkedReport,
+                    declinedUnitId);
+
+                if (recomputedScope != linkedReport.VisibilityScope)
+                {
+                    linkedReport.VisibilityScope = recomputedScope;
+                    reportChanged = true;
+                }
+            }
+
+            if (reportChanged)
                 await SaveLinkedReportAsync(linkedReport, ct);
-                await SetDutyUnitStatusAsync(unitToRelease.Value, DutyStatus.OnDuty, ct);
+
+            if (declinedUnitId.HasValue &&
+                !remainingUnitIds.Contains(declinedUnitId.Value) &&
+                linkedReport.AllocatedUnitId != declinedUnitId.Value &&
+                !await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, declinedUnitId.Value, linkedReport.Id, ct))
+            {
+                await ReleaseDutyUnitIfDispatchedAsync(declinedUnitId.Value, ct);
             }
         }
+    }
+
+    private async Task EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(Guid incidentId, Guid allocatedUnitId, CancellationToken ct)
+    {
+        DutyUnit? unit = await LoadDutyUnitByIdAsync(allocatedUnitId, ct);
+        if (unit is null || unit.Status == DutyStatus.OffDuty)
+            return;
+
+        if (unit.Status != DutyStatus.Dispatched)
+            await SetDutyUnitStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+
+        Report? linkedReport = reportRepo is not null
+            ? await reportRepo.GetByIdAsync(incidentId, ct)
+            : await db.Reports.Include(r => r.AllocatedUnit).FirstOrDefaultAsync(r => r.Id == incidentId, ct);
+
+        if (linkedReport is null)
+            return;
+
+        ResponderVisibilityScope updatedScope = MergeUnitAgencyIntoVisibilityScope(linkedReport.VisibilityScope, unit.Agency);
+        if (updatedScope != linkedReport.VisibilityScope)
+        {
+            linkedReport.VisibilityScope = updatedScope;
+            await SaveLinkedReportAsync(linkedReport, ct);
+        }
+    }
+
+    private async Task<DutyUnit?> ResolveDispatchUnitAsync(DispatchRequestRecord record, Report linkedReport, CancellationToken ct)
+    {
+        if (record.AllocatedUnitId.HasValue)
+            return await LoadDutyUnitByIdAsync(record.AllocatedUnitId.Value, ct);
+
+        if (!linkedReport.AllocatedUnitId.HasValue)
+            return await ResolvePreferredActiveUnitAsync(record.TargetUnit, ct);
+
+        if (UnitMatchesTarget(linkedReport.AllocatedUnitCode, linkedReport.AllocatedUnit?.Agency, record.TargetUnit))
+            return await LoadDutyUnitByIdAsync(linkedReport.AllocatedUnitId.Value, ct);
+
+        return await ResolvePreferredActiveUnitAsync(record.TargetUnit, ct);
+    }
+
+    private async Task<DutyUnit?> LoadDutyUnitByIdAsync(Guid unitId, CancellationToken ct) =>
+        unitRepo is not null
+            ? await unitRepo.GetByIdAsync(unitId, ct)
+            : await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == unitId, ct);
+
+    private async Task<Dictionary<Guid, DutyUnit>> LoadDutyUnitsMapAsync(HashSet<Guid> unitIds, CancellationToken ct)
+    {
+        if (unitRepo is not null)
+        {
+            List<DutyUnit> allUnits = await unitRepo.GetAllAsync(ct);
+            return allUnits
+                .Where(u => unitIds.Contains(u.Id))
+                .ToDictionary(u => u.Id);
+        }
+
+        return await db.DutyUnits
+            .AsNoTracking()
+            .Where(u => unitIds.Contains(u.Id))
+            .ToDictionaryAsync(u => u.Id, ct);
+    }
+
+    private async Task ReleaseDutyUnitIfDispatchedAsync(Guid unitId, CancellationToken ct)
+    {
+        DutyUnit? unit = await LoadDutyUnitByIdAsync(unitId, ct);
+        if (unit is not null && unit.Status == DutyStatus.Dispatched)
+            await SetDutyUnitStatusAsync(unitId, DutyStatus.OnDuty, ct);
+    }
+
+    private static Guid? ResolveDeclinedOrCancelledUnitId(DispatchRequestRecord record, Report linkedReport)
+    {
+        if (record.AllocatedUnitId is { } recordUnitId && recordUnitId != Guid.Empty)
+            return recordUnitId;
+
+        if (linkedReport.AllocatedUnitId is { } reportUnitId &&
+            reportUnitId != Guid.Empty &&
+            UnitMatchesTarget(linkedReport.AllocatedUnitCode, linkedReport.AllocatedUnit?.Agency, record.TargetUnit))
+        {
+            return reportUnitId;
+        }
+
+        return null;
+    }
+
+    private static ResponderVisibilityScope MergeUnitAgencyIntoVisibilityScope(
+        ResponderVisibilityScope currentScope,
+        ResponderUnitType agency)
+    {
+        ResponderUnitType effectiveAgency = agency == ResponderUnitType.Security ? ResponderUnitType.PNP : agency;
+        int agencyMask = (int)DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+        return (ResponderVisibilityScope)(((int)currentScope | agencyMask) & (int)ResponderAgencyMask.All);
+    }
+
+    private static ResponderVisibilityScope ComputeVisibilityScopeFromRemaining(
+        IReadOnlyList<DispatchRequestRecord> remainingUnitDispatches,
+        IReadOnlyDictionary<Guid, DutyUnit> remainingUnitsById,
+        Report linkedReport,
+        Guid? excludedUnitId)
+    {
+        ResponderAgencyMask mask = ResponderAgencyMask.None;
+
+        foreach (DispatchRequestRecord dispatch in remainingUnitDispatches)
+        {
+            if (dispatch.AllocatedUnitId is not { } unitId || unitId == Guid.Empty)
+                continue;
+
+            if (remainingUnitsById.TryGetValue(unitId, out DutyUnit? unit))
+            {
+                ResponderUnitType effectiveAgency = unit.Agency == ResponderUnitType.Security ? ResponderUnitType.PNP : unit.Agency;
+                mask |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+            }
+            else if (TryMapCanonicalUnit(dispatch.TargetUnit, out string canonical))
+            {
+                mask |= canonical switch
+                {
+                    "RHU" => ResponderAgencyMask.Medic,
+                    "FIRE" => ResponderAgencyMask.Fire,
+                    "PNP" => ResponderAgencyMask.Pnp,
+                    _ => ResponderAgencyMask.None
+                };
+            }
+        }
+
+        if (linkedReport.AllocatedUnitId is { } primaryId &&
+            primaryId != Guid.Empty &&
+            primaryId != excludedUnitId)
+        {
+            if (remainingUnitsById.TryGetValue(primaryId, out DutyUnit? primaryUnit))
+            {
+                ResponderUnitType effectiveAgency = primaryUnit.Agency == ResponderUnitType.Security ? ResponderUnitType.PNP : primaryUnit.Agency;
+                mask |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+            }
+            else if (linkedReport.AllocatedUnit is not null)
+            {
+                ResponderUnitType effectiveAgency = linkedReport.AllocatedUnit.Agency == ResponderUnitType.Security
+                    ? ResponderUnitType.PNP
+                    : linkedReport.AllocatedUnit.Agency;
+                mask |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+            }
+            else if (!string.IsNullOrWhiteSpace(linkedReport.AllocatedUnitCode) &&
+                     TryMapCanonicalUnit(linkedReport.AllocatedUnitCode, out string primaryCanonical))
+            {
+                mask |= primaryCanonical switch
+                {
+                    "RHU" => ResponderAgencyMask.Medic,
+                    "FIRE" => ResponderAgencyMask.Fire,
+                    "PNP" => ResponderAgencyMask.Pnp,
+                    _ => ResponderAgencyMask.None
+                };
+            }
+        }
+
+        return (ResponderVisibilityScope)(int)(mask & ResponderAgencyMask.All);
     }
 
     private async Task<DutyUnit?> ResolvePreferredActiveUnitAsync(string targetUnit, CancellationToken ct)

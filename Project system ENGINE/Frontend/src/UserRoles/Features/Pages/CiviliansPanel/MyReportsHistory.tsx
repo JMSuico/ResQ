@@ -28,13 +28,12 @@ import {
   Wrench,
   User
 } from 'lucide-react';
-import { getMyReports, ReportItem } from '@/Endpoints/reportsApi';
+import { getMyReports, submitReportFeedback, ReportItem } from '@/Endpoints/reportsApi';
 import {
   getRoleAnalyticsDashboard,
   toManilaParts,
   RoleAnalyticsDashboardDto
 } from '@/Endpoints/analyticsApi';
-import { requestJson } from '@/Endpoints/apiClient';
 import { ImageLightboxModal } from '@/Shared/ImageLightboxModal';
 import { AuthenticatedImage } from '@/Shared';
 import { SearchBar } from '@/Shared/SearchBar';
@@ -360,13 +359,11 @@ export const MyReportsHistory: React.FC = () => {
     setIsSubmittingFeedback(true);
     setFeedbackError(null);
     try {
-      await requestJson<{ message?: string }>(`/api/reports/${selectedFeedbackReport.id}/feedback`, {
-        method: 'POST',
-        body: JSON.stringify({
-          rating: feedbackRating,
-          comment: feedbackComment.trim()
-        })
-      });
+      await submitReportFeedback(
+        selectedFeedbackReport.id,
+        feedbackRating,
+        feedbackComment.trim()
+      );
       const refCode = selectedFeedbackReport.referenceCode;
       setSelectedFeedbackReport(null);
       setFeedbackComment('');

@@ -223,3 +223,36 @@ export const updateUserStatus = (userId: string, status: AccountStatus): Promise
     method: 'POST',
     body: JSON.stringify({ status })
   });
+
+export interface UserProfileDto {
+  userId?: string;
+  id?: string;
+  fullName?: string;
+  email?: string;
+  phoneNumber?: string;
+  rankOrTitle?: string;
+  employeeOrResidentId?: string;
+  avatarDataUrl?: string | null;
+  avatarUrl?: string | null;
+  isCliProtectedSuperAdmin?: boolean;
+}
+
+export interface UpdateMyProfilePayload {
+  fullName?: string;
+  firstName?: string;
+  surname?: string;
+  phoneNumber?: string;
+  rankOrTitle?: string;
+  employeeOrResidentId?: string;
+  avatarDataUrl?: string | null;
+  clearAvatar?: boolean;
+}
+
+export const getMyProfile = (): Promise<UserProfileDto> =>
+  requestJson<UserProfileDto>('/api/profile', { method: 'GET' });
+
+export const updateMyProfile = (payload: UpdateMyProfilePayload): Promise<{ message?: string }> =>
+  requestJson<{ message?: string }>('/api/profile', {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  });

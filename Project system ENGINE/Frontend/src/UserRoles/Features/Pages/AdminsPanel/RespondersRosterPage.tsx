@@ -17,7 +17,6 @@ import {
   Clock
 } from 'lucide-react';
 import { getDutyRoster, updateUnitDutyStatus, DutyUnit } from '@/Endpoints/responderOpsApi';
-import { requestJson } from '@/Endpoints/apiClient';
 import {
   SearchBar,
   Dropdown,
@@ -50,12 +49,7 @@ export const RespondersRosterPage: FC = () => {
 
   const loadData = async (): Promise<void> => {
     try {
-      let data: ExtendedDutyUnit[];
-      try {
-        data = await requestJson<ExtendedDutyUnit[]>('/api/responder-ops/roster', { method: 'GET' });
-      } catch {
-        data = (await getDutyRoster()) as ExtendedDutyUnit[];
-      }
+      const data = (await getDutyRoster()) as ExtendedDutyUnit[];
       setRoster(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('[Responders] Error loading roster:', err);
@@ -77,14 +71,7 @@ export const RespondersRosterPage: FC = () => {
   ): Promise<void> => {
     setUpdatingUnitId(unitId);
     try {
-      try {
-        await requestJson<{ message: string }>(`/api/responder-ops/units/${unitId}/status`, {
-          method: 'PUT',
-          body: JSON.stringify({ status: newStatus })
-        });
-      } catch {
-        await updateUnitDutyStatus(unitId, newStatus);
-      }
+      await updateUnitDutyStatus(unitId, newStatus);
 
       setRoster((prev) =>
         prev.map((u) => (u.id === unitId ? { ...u, status: newStatus, updatedAt: new Date().toISOString() } : u))

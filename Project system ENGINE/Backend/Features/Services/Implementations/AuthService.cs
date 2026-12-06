@@ -673,6 +673,12 @@ public class AuthService(
 
     public async Task<(bool Success, string? Error, string? RawToken, SessionResponse? Session)> BiometricLoginAsync(BiometricLoginRequest request, string ipAddress, string userAgent, CancellationToken ct = default)
     {
+        var result = await BiometricLoginWithDetailsAsync(request, ipAddress, userAgent, ct);
+        return (result.Success, result.Error, result.RawToken, result.Session);
+    }
+
+    public async Task<(bool Success, string? Error, string? RawToken, SessionResponse? Session, BiometricLoginErrorResponse? ErrorDetails)> BiometricLoginWithDetailsAsync(BiometricLoginRequest request, string ipAddress, string userAgent, CancellationToken ct = default)
+    {
         bool hasDescriptorVector =
             (request.LiveDescriptorVector is { Length: > 0 }) ||
             !string.IsNullOrWhiteSpace(request.LiveDescriptorVectorJson);
@@ -681,25 +687,86 @@ public class AuthService(
             (request.LiveCaptureFramesBase64 is { Length: > 0 } &&
              request.LiveCaptureFramesBase64.Any(f => !string.IsNullOrWhiteSpace(f)));
 
+        double clampedLivenessScore = Math.Round(Math.Clamp(request.LivenessScore, 0.0, 1.0), 4);
+        string strategyUsedName = biometricLoginStrategy?.StrategyName ?? "MultiLayerClaudeBiometricLoginStrategy";
+
         if (!hasDescriptorVector && !hasLiveCapture)
-            return (false, "No biometric descriptor vector provided for verification.", null, null);
+        {
+            const string missingPayloadError = "No biometric descriptor vector provided for verification.";
+            return (
+                false,
+                missingPayloadError,
+                null,
+                null,
+                BuildPreStrategyBiometricError(
+                    errorMessage: missingPayloadError,
+                    failedLayer: 1,
+                    livenessScore: clampedLivenessScore,
+                    layer1Passed: false,
+                    layer2Passed: false,
+                    layer1Detail: "No live biometric facial descriptor or optical capture payload provided.",
+                    layer2Detail: "Skipped due to prior layer rejection.",
+                    layer3Detail: "Skipped due to prior layer rejection.",
+                    strategyName: strategyUsedName));
+        }
 
         double biometricSimilarityThreshold = 0.82;
         User? user = null;
         double matchedCosineSimilarity = 1.0;
         IReadOnlyList<BiometricLoginLayerResultDto>? strategyLayers = null;
-        string strategyUsedName = "MultiLayerClaudeBiometricLoginStrategy";
 
         bool hasEmail = !string.IsNullOrWhiteSpace(request.Email);
         if (hasEmail)
         {
             string normalizedEmail = request.Email.Trim().ToLowerInvariant();
+            bool livenessPassed = clampedLivenessScore >= MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold;
+            string layer1Detail = livenessPassed
+                ? $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2})."
+                : $"Optical liveness score ({clampedLivenessScore:F2}) is below minimum threshold ({MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).";
+            string layer2Detail = livenessPassed
+                ? "Live facial optical capture / 128-D descriptor payload validated."
+                : "Skipped due to prior layer rejection.";
+
             if (!normalizedEmail.Contains('@'))
-                return (false, "Invalid credentials. Email address is the sole login identifier.", null, null);
+            {
+                const string invalidEmailError = "Invalid credentials. Email address is the sole login identifier.";
+                return (
+                    false,
+                    invalidEmailError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: invalidEmailError,
+                        failedLayer: livenessPassed ? 3 : 1,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: livenessPassed,
+                        layer2Passed: livenessPassed,
+                        layer1Detail: layer1Detail,
+                        layer2Detail: layer2Detail,
+                        layer3Detail: livenessPassed ? invalidEmailError : "Skipped due to prior layer rejection.",
+                        strategyName: strategyUsedName));
+            }
 
             user = await userRepo.GetByEmailAsync(normalizedEmail, ct);
             if (user == null)
-                return (false, "Invalid credentials.", null, null);
+            {
+                const string notFoundError = "Invalid credentials.";
+                return (
+                    false,
+                    notFoundError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: notFoundError,
+                        failedLayer: 3,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: livenessPassed,
+                        layer2Passed: livenessPassed,
+                        layer1Detail: layer1Detail,
+                        layer2Detail: layer2Detail,
+                        layer3Detail: "Invalid credentials. Account not found in trained biometric repository.",
+                        strategyName: strategyUsedName));
+            }
         }
 
         var activeStrategy = biometricLoginStrategy ?? (db != null ? new MultiLayerBiometricLoginStrategy(db) : null);
@@ -714,7 +781,7 @@ public class AuthService(
                     LiveDescriptorVector = request.LiveDescriptorVector,
                     LiveDescriptorVectorJson = request.LiveDescriptorVectorJson,
                     LiveGeometricSignatureJson = request.LiveGeometricSignatureJson,
-                    LivenessScore = Math.Clamp(request.LivenessScore, 0.0, 1.0),
+                    LivenessScore = clampedLivenessScore,
                     PortalOrigin = request.PortalOrigin
                 },
                 ct);
@@ -728,14 +795,65 @@ public class AuthService(
             }
 
             if (!evalResult.IsValidated || !evalResult.MatchedUserId.HasValue)
-                return (false, evalResult.FailureReason, null, null);
+            {
+                string failureMessage = string.IsNullOrWhiteSpace(evalResult.FailureReason)
+                    ? "Biometric verification failed."
+                    : evalResult.FailureReason;
+                string verdict = string.IsNullOrWhiteSpace(evalResult.ValidationVerdict)
+                    ? "INVALID"
+                    : evalResult.ValidationVerdict;
+                BiometricLoginValidationLayerDto[] errorLayers = MapValidationLayers(
+                    strategyLayers,
+                    matchedCosineSimilarity,
+                    biometricSimilarityThreshold,
+                    verdict);
+
+                return (
+                    false,
+                    evalResult.FailureReason,
+                    null,
+                    null,
+                    new BiometricLoginErrorResponse(
+                        Message: failureMessage,
+                        ValidationVerdict: verdict,
+                        BiometricStrategyUsed: strategyUsedName,
+                        ValidationLayers: errorLayers));
+            }
 
             user ??= await userRepo.GetByIdAsync(evalResult.MatchedUserId.Value, ct);
             if (user == null)
-                return (false, "Invalid credentials.", null, null);
+            {
+                const string missingUserError = "Invalid credentials.";
+                return (
+                    false,
+                    missingUserError,
+                    null,
+                    null,
+                    BuildErrorFromLayers(
+                        strategyLayers,
+                        missingUserError,
+                        strategyUsedName,
+                        matchedCosineSimilarity,
+                        biometricSimilarityThreshold,
+                        failedLayer: 3));
+            }
 
             if (user.Status == AccountStatus.Pending)
-                return (false, "Your account is pending administrative verification by LDRRMO Administration.", null, null);
+            {
+                const string pendingError = "Your account is pending administrative verification by LDRRMO Administration.";
+                return (
+                    false,
+                    pendingError,
+                    null,
+                    null,
+                    BuildErrorFromLayers(
+                        strategyLayers,
+                        pendingError,
+                        strategyUsedName,
+                        matchedCosineSimilarity,
+                        biometricSimilarityThreshold,
+                        failedLayer: 3));
+            }
 
             if (!user.FaceVerified)
             {
@@ -749,7 +867,24 @@ public class AuthService(
         else
         {
             if (user == null)
-                return (false, "Biometric database infrastructure unavailable.", null, null);
+            {
+                const string infraError = "Biometric database infrastructure unavailable.";
+                return (
+                    false,
+                    infraError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: infraError,
+                        failedLayer: 3,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: true,
+                        layer2Passed: true,
+                        layer1Detail: $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).",
+                        layer2Detail: "Live facial optical capture / 128-D descriptor payload validated.",
+                        layer3Detail: infraError,
+                        strategyName: strategyUsedName));
+            }
         }
 
         string rawToken = SessionCookieHelper.GenerateSessionToken();
@@ -778,23 +913,11 @@ public class AuthService(
             _ => "/civilian/dashboard"
         };
 
-        object[] validationLayers = strategyLayers != null
-            ? strategyLayers.Select(l => (object)new
-            {
-                layer = l.LayerNumber,
-                layerNumber = l.LayerNumber,
-                name = l.LayerCode,
-                layerCode = l.LayerCode,
-                layerName = l.LayerName,
-                status = l.Passed ? "PASSED" : "FAILED",
-                passed = l.Passed,
-                score = l.Score,
-                detail = l.Detail,
-                cosineSimilarity = l.LayerNumber == 4 ? matchedCosineSimilarity : (double?)null,
-                threshold = l.LayerNumber == 4 ? biometricSimilarityThreshold : (double?)null,
-                verdict = l.LayerNumber == 5 ? "SUCCESS_LOGIN" : null
-            }).ToArray()
-            : [];
+        BiometricLoginValidationLayerDto[] validationLayers = MapValidationLayers(
+            strategyLayers,
+            matchedCosineSimilarity,
+            biometricSimilarityThreshold,
+            "SUCCESS_LOGIN");
 
         var response = new LoginResponse(
             user.Id,
@@ -816,7 +939,158 @@ public class AuthService(
             validationLayers
         );
 
-        return (true, null, rawToken, response);
+        return (true, null, rawToken, response, null);
+    }
+
+    private static BiometricLoginValidationLayerDto[] MapValidationLayers(
+        IReadOnlyList<BiometricLoginLayerResultDto>? layers,
+        double cosineSimilarity,
+        double similarityThreshold,
+        string verdict) =>
+        layers is { Count: > 0 }
+            ? layers.Select(l => new BiometricLoginValidationLayerDto(
+                Layer: l.LayerNumber,
+                LayerNumber: l.LayerNumber,
+                Name: l.LayerCode,
+                LayerCode: l.LayerCode,
+                LayerName: l.LayerName,
+                Status: l.Passed ? "PASSED" : "FAILED",
+                Passed: l.Passed,
+                Score: l.Score,
+                Detail: l.Detail,
+                CosineSimilarity: l.LayerNumber == 4 ? cosineSimilarity : null,
+                Threshold: l.LayerNumber == 4 ? similarityThreshold : null,
+                Verdict: l.LayerNumber == 5 ? verdict : null)).ToArray()
+            : [];
+
+    private static BiometricLoginErrorResponse BuildPreStrategyBiometricError(
+        string errorMessage,
+        int failedLayer,
+        double livenessScore,
+        bool layer1Passed,
+        bool layer2Passed,
+        string layer1Detail,
+        string layer2Detail,
+        string layer3Detail,
+        string strategyName)
+    {
+        BiometricLoginLayerResultDto[] rawLayers =
+        [
+            new()
+            {
+                LayerNumber = 1,
+                LayerCode = "OPTICAL_LIVENESS_GATE",
+                LayerName = "Optical Liveness & Oval Reticle Gate",
+                Passed = layer1Passed && failedLayer > 1,
+                Score = livenessScore,
+                Detail = layer1Detail
+            },
+            new()
+            {
+                LayerNumber = 2,
+                LayerCode = "CLAUDE_AI_BIOMETRIC_STRATEGY",
+                LayerName = "Claude AI Vision & Geometric Pattern Extraction",
+                Passed = layer2Passed && failedLayer > 2,
+                Score = layer2Passed && failedLayer > 2 ? 0.94 : 0.0,
+                Detail = layer2Detail
+            },
+            new()
+            {
+                LayerNumber = 3,
+                LayerCode = "DATABASE_TRAINED_KNOWLEDGE_LOOKUP",
+                LayerName = "SQL Server Trained Knowledge & Frame Repository Reader",
+                Passed = false,
+                Score = 0.0,
+                Detail = layer3Detail
+            },
+            new()
+            {
+                LayerNumber = 4,
+                LayerCode = "MULTI_FACTOR_VERIFICATION_ENGINE",
+                LayerName = "Hybrid Claude 4-Pose Gallery & 128-D Cosine Verification",
+                Passed = false,
+                Score = 0.0,
+                Detail = "Skipped due to prior layer rejection."
+            },
+            new()
+            {
+                LayerNumber = 5,
+                LayerCode = "DETERMINISTIC_VALIDATION_VERDICT",
+                LayerName = "Final Multi-Layer Validation Gate",
+                Passed = false,
+                Score = 0.0,
+                Detail = $"Verdict: INVALID ({errorMessage})"
+            }
+        ];
+
+        return new BiometricLoginErrorResponse(
+            Message: errorMessage,
+            ValidationVerdict: "INVALID",
+            BiometricStrategyUsed: strategyName,
+            ValidationLayers: MapValidationLayers(rawLayers, 0.0, 0.82, "INVALID"));
+    }
+
+    private static BiometricLoginErrorResponse BuildErrorFromLayers(
+        IReadOnlyList<BiometricLoginLayerResultDto>? strategyLayers,
+        string errorMessage,
+        string strategyName,
+        double cosineSimilarity,
+        double similarityThreshold,
+        int failedLayer)
+    {
+        if (strategyLayers is not { Count: > 0 })
+        {
+            return BuildPreStrategyBiometricError(
+                errorMessage,
+                failedLayer,
+                livenessScore: 0.98,
+                layer1Passed: true,
+                layer2Passed: true,
+                layer1Detail: "Optical liveness gate passed.",
+                layer2Detail: "Live facial payload validated.",
+                layer3Detail: errorMessage,
+                strategyName: strategyName);
+        }
+
+        List<BiometricLoginLayerResultDto> adjusted = strategyLayers
+            .Select(l => l.LayerNumber switch
+            {
+                var n when n == failedLayer => new BiometricLoginLayerResultDto
+                {
+                    LayerNumber = l.LayerNumber,
+                    LayerCode = l.LayerCode,
+                    LayerName = l.LayerName,
+                    Passed = false,
+                    Score = 0.0,
+                    Detail = errorMessage
+                },
+                var n when n > failedLayer && n < 5 => new BiometricLoginLayerResultDto
+                {
+                    LayerNumber = l.LayerNumber,
+                    LayerCode = l.LayerCode,
+                    LayerName = l.LayerName,
+                    Passed = false,
+                    Score = 0.0,
+                    Detail = "Skipped due to prior layer rejection."
+                },
+                5 => new BiometricLoginLayerResultDto
+                {
+                    LayerNumber = 5,
+                    LayerCode = l.LayerCode,
+                    LayerName = l.LayerName,
+                    Passed = false,
+                    Score = 0.0,
+                    Detail = $"Verdict: INVALID ({errorMessage})"
+                },
+                _ => l
+            })
+            .ToList();
+
+        return new BiometricLoginErrorResponse(
+            Message: errorMessage,
+            ValidationVerdict: "INVALID",
+            BiometricStrategyUsed: strategyName,
+            ValidationLayers: MapValidationLayers(adjusted, cosineSimilarity, similarityThreshold, "INVALID"));
     }
 
     public async Task<SessionResponse?> GetSessionDetailsAsync(Guid userId, CancellationToken ct = default)

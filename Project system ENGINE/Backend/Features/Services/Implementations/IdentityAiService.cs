@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
+using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Services.Interfaces;
 using Backend.Features.Services.Verification;
@@ -1021,8 +1022,7 @@ public class IdentityAiService : IIdentityAiService
                 Message: "No active biometric enrollment found for this account.");
         }
 
-        var latest = await _db.BiometricEnrollments
-            .AsNoTracking()
+        BiometricEnrollment? latest = await _db.BiometricEnrollments
             .Where(b =>
                 b.RevokedAtUtc == null &&
                 b.EnrollmentStatus == "ACTIVE" &&
@@ -1030,13 +1030,6 @@ public class IdentityAiService : IIdentityAiService
                 !b.User.IsDeleted &&
                 b.User.Email.ToLower() == normalizedEmail)
             .OrderByDescending(b => b.EnrolledAtUtc)
-            .Select(b => new
-            {
-                b.TrainingStatus,
-                b.TrainingReadyTargetUtc,
-                b.TrainingCompletedAtUtc,
-                b.TrainedFrameCount
-            })
             .FirstOrDefaultAsync(ct);
 
         if (latest == null)
@@ -1059,15 +1052,68 @@ public class IdentityAiService : IIdentityAiService
                 Message: "No active biometric enrollment found for this account.");
         }
 
-        int remainingSeconds =
-            string.Equals(latest.TrainingStatus, "LEARNING", StringComparison.OrdinalIgnoreCase) &&
-            latest.TrainingReadyTargetUtc.HasValue
-                ? Math.Max(0, (int)Math.Ceiling((latest.TrainingReadyTargetUtc.Value - DateTime.UtcNow).TotalSeconds))
+        DateTime now = DateTime.UtcNow;
+        bool isReadyStatus = string.Equals(latest.TrainingStatus, "READY", StringComparison.OrdinalIgnoreCase);
+        bool isLearningStatus = string.Equals(latest.TrainingStatus, "LEARNING", StringComparison.OrdinalIgnoreCase);
+        bool isFailedStatus = string.Equals(latest.TrainingStatus, "FAILED", StringComparison.OrdinalIgnoreCase);
+
+        int remainingSeconds = isLearningStatus && latest.TrainingReadyTargetUtc.HasValue
+            ? Math.Max(0, (int)Math.Ceiling((latest.TrainingReadyTargetUtc.Value - now).TotalSeconds))
+            : 0;
+
+        bool hasUsableTemplate =
+            latest.EncryptedTemplateData.Length >= sizeof(float) ||
+            ClaudeCachedPoseIdentityStrategy.HasUsablePoseFrames(latest.PoseFramesJson);
+
+        bool shouldPromoteLearningToReady =
+            isLearningStatus &&
+            remainingSeconds <= 0 &&
+            hasUsableTemplate;
+
+        if (shouldPromoteLearningToReady)
+        {
+            latest.TrainingStatus = "READY";
+            latest.TrainingCompletedAtUtc ??= now;
+            if (string.IsNullOrWhiteSpace(latest.TrainingNotes) ||
+                latest.TrainingNotes.Contains("Queued", StringComparison.OrdinalIgnoreCase))
+            {
+                latest.TrainingNotes = "Biometric template training readiness window elapsed and verified ready for facial login.";
+            }
+
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                // Concurrent background worker already persisted readiness for this enrollment.
+            }
+        }
+
+        bool isReady = isReadyStatus || shouldPromoteLearningToReady;
+        string effectiveStatus = isReady
+            ? "READY"
+            : isFailedStatus
+                ? "FAILED"
+                : isLearningStatus
+                    ? "LEARNING"
+                    : latest.TrainingStatus;
+
+        int remainingMinutes = isReady || isFailedStatus
+            ? 0
+            : remainingSeconds > 0
+                ? Math.Max(1, (int)Math.Ceiling(remainingSeconds / 60.0))
                 : 0;
 
-        bool isReady = !string.Equals(latest.TrainingStatus, "LEARNING", StringComparison.OrdinalIgnoreCase) || remainingSeconds <= 0;
-        string effectiveStatus = isReady ? "READY" : "LEARNING";
-        int remainingMinutes = isReady ? 0 : Math.Max(1, (int)Math.Ceiling(remainingSeconds / 60.0));
+        string statusMessage = isReady
+            ? "Biometric template training is complete and ready for facial login."
+            : isFailedStatus
+                ? (!string.IsNullOrWhiteSpace(latest.TrainingNotes)
+                    ? latest.TrainingNotes
+                    : "Biometric template training failed. Please re-enroll your facial biometrics.")
+                : remainingSeconds <= 0 && !hasUsableTemplate
+                    ? "Biometric enrollment has no usable facial template or pose frames for verification."
+                    : $"Biometric template training in progress ({remainingMinutes} min remaining).";
 
         return new BiometricTrainingStatusDto(
             Email: normalizedEmail,
@@ -1084,9 +1130,7 @@ public class IdentityAiService : IIdentityAiService
             RemainingSeconds: remainingSeconds,
             RemainingMinutes: remainingMinutes,
             TrainedFrameCount: latest.TrainedFrameCount,
-            Message: isReady
-                ? "Biometric template training is complete and ready for facial login."
-                : $"Biometric template training in progress ({remainingMinutes} min remaining).");
+            Message: statusMessage);
     }
 
     private static List<double> NormalizeOrGenerateDescriptor128D(

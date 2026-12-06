@@ -19,6 +19,7 @@ import {
 import {
   biometricLoginUser,
   getBiometricTrainingStatus,
+  BiometricLoginApiError,
   BiometricLoginPayload,
   BiometricValidationLayerTelemetry as BackendBiometricLayerTelemetry,
   LoginResponse
@@ -49,6 +50,7 @@ interface BiometricLoginModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialEmail?: string;
+  initialTrainingReadyTargetUtc?: string;
   portalOrigin?: string;
   onLoginSuccess: (response: LoginResponse) => void;
 }
@@ -68,12 +70,35 @@ const TERMINAL_AUTH_FAILURE_TOKENS: readonly string[] = [
   'invalid credentials',
   'access denied',
   'blocked',
-  'forbidden'
+  'forbidden',
+  'learning'
+];
+
+const LAYER3_FAILURE_TOKENS: readonly string[] = [
+  'pending',
+  'suspended',
+  'access denied',
+  'invalid credentials',
+  'not found',
+  'no active biometric',
+  'learning'
 ];
 
 const isTerminalAuthFailure = (msg: string): boolean => {
   const lower = msg.toLowerCase();
   return TERMINAL_AUTH_FAILURE_TOKENS.some((token) => lower.includes(token));
+};
+
+const isLayer3LookupFailureMessage = (msg: string): boolean => {
+  const lower = msg.toLowerCase();
+  return LAYER3_FAILURE_TOKENS.some((token) => lower.includes(token));
+};
+
+const formatRemainingCountdown = (totalSeconds: number): string => {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 };
 
 const computeFrameSharpnessAndContrast = (
@@ -206,6 +231,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
   isOpen,
   onClose,
   initialEmail = '',
+  initialTrainingReadyTargetUtc = '',
   portalOrigin = 'ResponderCivilian',
   onLoginSuccess
 }) => {
@@ -233,6 +259,10 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     state: 'idle' | 'ready' | 'learning';
     label: string;
   }>({ state: 'idle', label: '' });
+  const [trainingReadyTargetMs, setTrainingReadyTargetMs] = useState<number | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
+  const [isAutoScanPaused, setIsAutoScanPaused] = useState<boolean>(false);
+  const [isTrainingRefreshing, setIsTrainingRefreshing] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -255,11 +285,53 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
   }>({ sharpness: 0, contrast: 0, alignment: 0 });
   const roboflowAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef<boolean>(true);
+  const isStreamingRef = useRef<boolean>(false);
+  const emailRef = useRef<string>(initialEmail);
+  const prevTrainingStateRef = useRef<'idle' | 'ready' | 'learning'>('idle');
+  const trainingTargetMsRef = useRef<number | null>(null);
   const processFrameRef = useRef<() => void>(() => {});
   const stopCameraRef = useRef<() => void>(() => {});
   const scheduleTickRef = useRef<() => void>(() => {});
   const retryTimeoutRef = useRef<number | null>(null);
+  const redirectTimeoutRef = useRef<number | null>(null);
   const manualEmailEditRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    emailRef.current = email;
+  }, [email]);
+
+  useEffect(() => {
+    isStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+
+  const setAutoScanPaused = useCallback((paused: boolean): void => {
+    autoScanPausedRef.current = paused;
+    setIsAutoScanPaused(paused);
+  }, []);
+
+  const resetScanStateForResume = useCallback(
+    (message: string = 'Ready to scan.', tone: 'ok' | 'bad' | '' = ''): void => {
+      if (retryTimeoutRef.current !== null) {
+        window.clearTimeout(retryTimeoutRef.current);
+        retryTimeoutRef.current = null;
+      }
+      setAutoScanPaused(false);
+      autoRetryCountRef.current = 0;
+      hasDispatchedRef.current = false;
+      scanProgressRef.current = 0;
+      centeredFrameCountRef.current = 0;
+      setScanProgress(0);
+      setStage('CAMERA_SCAN');
+      setValidationVerdict('IDLE');
+      setPipelineLayers(createInitialFiveLayerPipeline());
+      setStatusMessage(message);
+      setStatusTone(tone);
+      if (isStreamingRef.current) {
+        scheduleTickRef.current();
+      }
+    },
+    [setAutoScanPaused]
+  );
 
   const triggerNonBlockingRoboflowFaceDetect = useCallback((imageDataUrl: string): void => {
     const trimmed = imageDataUrl.trim();
@@ -290,83 +362,241 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
       .catch(() => undefined);
   }, []);
 
-  const refreshTrainingStatus = useCallback(async (targetEmail: string): Promise<void> => {
-    const clean = targetEmail.trim().toLowerCase();
-    if (!clean.includes('@') || !clean.includes('.')) {
-      setTrainingStatusUi({ state: 'idle', label: '' });
-      return;
-    }
-    try {
-      const res = await getBiometricTrainingStatus(clean);
-      if (
-        res.exists === false ||
-        res.found === false ||
-        res.hasBiometricEnrollment === false
-      ) {
+  const refreshTrainingStatus = useCallback(
+    async (
+      targetEmail: string
+    ): Promise<'idle' | 'ready' | 'ready_transitioned' | 'learning'> => {
+      const clean = targetEmail.trim().toLowerCase();
+      if (!clean.includes('@') || !clean.includes('.')) {
+        prevTrainingStateRef.current = 'idle';
+        trainingTargetMsRef.current = null;
+        setTrainingReadyTargetMs(null);
+        setRemainingSeconds(0);
         setTrainingStatusUi({ state: 'idle', label: '' });
-        return;
+        return 'idle';
       }
-      const statusNorm = String(res.biometricTrainingStatus || res.trainingStatus || '')
-        .trim()
-        .toUpperCase();
-      if (!statusNorm || statusNorm === 'NONE') {
-        setTrainingStatusUi({ state: 'idle', label: '' });
-        return;
-      }
-      const isReady =
-        res.isReady === true ||
-        res.ready === true ||
-        statusNorm === 'READY' ||
-        statusNorm === 'COMPLETED' ||
-        (typeof res.remainingSeconds === 'number' && res.remainingSeconds <= 0);
+      setIsTrainingRefreshing(true);
+      try {
+        const res = await getBiometricTrainingStatus(clean);
+        if (!isMountedRef.current || emailRef.current.trim().toLowerCase() !== clean) {
+          return prevTrainingStateRef.current;
+        }
+        if (
+          res.exists === false ||
+          res.found === false ||
+          res.hasBiometricEnrollment === false
+        ) {
+          prevTrainingStateRef.current = 'idle';
+          trainingTargetMsRef.current = null;
+          setTrainingReadyTargetMs(null);
+          setRemainingSeconds(0);
+          setTrainingStatusUi({ state: 'idle', label: '' });
+          return 'idle';
+        }
+        const statusNorm = String(res.biometricTrainingStatus || res.trainingStatus || '')
+          .trim()
+          .toUpperCase();
+        if (!statusNorm || statusNorm === 'NONE') {
+          prevTrainingStateRef.current = 'idle';
+          trainingTargetMsRef.current = null;
+          setTrainingReadyTargetMs(null);
+          setRemainingSeconds(0);
+          setTrainingStatusUi({ state: 'idle', label: '' });
+          return 'idle';
+        }
+        const isReady =
+          res.isReady === true ||
+          res.ready === true ||
+          statusNorm === 'READY' ||
+          statusNorm === 'COMPLETED' ||
+          (typeof res.remainingSeconds === 'number' && res.remainingSeconds <= 0);
 
-      if (isReady) {
-        setTrainingStatusUi({
-          state: 'ready',
-          label: 'AI Learning: Ready'
-        });
-      } else {
-        const mins =
-          typeof res.remainingMinutes === 'number' && res.remainingMinutes > 0
-            ? Math.ceil(res.remainingMinutes)
-            : typeof res.remainingSeconds === 'number' && res.remainingSeconds > 0
-            ? Math.max(1, Math.ceil(res.remainingSeconds / 60))
-            : 5;
+        if (isReady) {
+          const wasLearning = prevTrainingStateRef.current === 'learning';
+          prevTrainingStateRef.current = 'ready';
+          trainingTargetMsRef.current = null;
+          setTrainingReadyTargetMs(null);
+          setRemainingSeconds(0);
+          setTrainingStatusUi({
+            state: 'ready',
+            label: 'AI Learning: Ready'
+          });
+          if (wasLearning) {
+            resetScanStateForResume('AI Learning: Ready — Scanning face...', 'ok');
+            return 'ready_transitioned';
+          }
+          return 'ready';
+        }
+
+        const rawTargetUtc = res.biometricTrainingReadyTargetUtc ?? res.readyTargetUtc ?? null;
+        const parsedTargetMs =
+          typeof rawTargetUtc === 'string' && rawTargetUtc.trim().length > 0
+            ? Date.parse(rawTargetUtc)
+            : Number.NaN;
+        const nowMs = Date.now();
+        let resolvedTargetMs: number;
+        if (Number.isFinite(parsedTargetMs) && parsedTargetMs > nowMs) {
+          resolvedTargetMs = parsedTargetMs;
+        } else if (
+          typeof res.remainingSeconds === 'number' &&
+          Number.isFinite(res.remainingSeconds) &&
+          res.remainingSeconds > 0
+        ) {
+          resolvedTargetMs = nowMs + res.remainingSeconds * 1000;
+        } else if (
+          typeof res.remainingMinutes === 'number' &&
+          Number.isFinite(res.remainingMinutes) &&
+          res.remainingMinutes > 0
+        ) {
+          resolvedTargetMs = nowMs + res.remainingMinutes * 60 * 1000;
+        } else if (Number.isFinite(parsedTargetMs)) {
+          resolvedTargetMs = nowMs + 5000;
+        } else {
+          resolvedTargetMs = nowMs + 5 * 60 * 1000;
+        }
+
+        const existingTarget = trainingTargetMsRef.current;
+        const stableTargetMs =
+          existingTarget !== null &&
+          existingTarget > nowMs &&
+          Math.abs(resolvedTargetMs - existingTarget) < 2000
+            ? existingTarget
+            : resolvedTargetMs;
+        trainingTargetMsRef.current = stableTargetMs;
+        setTrainingReadyTargetMs(stableTargetMs);
+
+        const secsLeft =
+          typeof res.remainingSeconds === 'number' &&
+          Number.isFinite(res.remainingSeconds) &&
+          res.remainingSeconds > 0
+            ? Math.ceil(res.remainingSeconds)
+            : Math.max(1, Math.ceil((stableTargetMs - nowMs) / 1000));
+        setRemainingSeconds(secsLeft);
+
+        const mins = Math.max(1, Math.ceil(secsLeft / 60));
+        prevTrainingStateRef.current = 'learning';
         setTrainingStatusUi({
           state: 'learning',
           label: `AI Learning in progress (~${mins} min remaining) — Please wait up to 5 minutes after registration`
         });
+        return 'learning';
+      } catch {
+        // Non-blocking: ignore unavailable or un-enrolled status lookups
+        return prevTrainingStateRef.current;
+      } finally {
+        if (isMountedRef.current) {
+          setIsTrainingRefreshing(false);
+        }
       }
-    } catch {
-      // Non-blocking: ignore unavailable or un-enrolled status lookups
-    }
-  }, []);
+    },
+    [resetScanStateForResume]
+  );
 
   useEffect(() => {
-    setEmail(initialEmail || '');
-    manualEmailEditRef.current = false;
     if (!isOpen) {
+      manualEmailEditRef.current = false;
+      const nextInitial = initialEmail || '';
+      emailRef.current = nextInitial;
+      setEmail(nextInitial);
+      prevTrainingStateRef.current = 'idle';
+      trainingTargetMsRef.current = null;
+      setTrainingReadyTargetMs(null);
+      setRemainingSeconds(0);
       setTrainingStatusUi({ state: 'idle', label: '' });
+      return;
     }
-  }, [initialEmail, isOpen]);
+
+    if (!manualEmailEditRef.current) {
+      const nextInitial = initialEmail || '';
+      emailRef.current = nextInitial;
+      setEmail(nextInitial);
+
+      if (initialTrainingReadyTargetUtc && nextInitial.trim().includes('@')) {
+        const parsedSeedMs = Date.parse(initialTrainingReadyTargetUtc);
+        const nowMs = Date.now();
+        if (Number.isFinite(parsedSeedMs) && parsedSeedMs > nowMs) {
+          const secsLeft = Math.max(1, Math.ceil((parsedSeedMs - nowMs) / 1000));
+          const mins = Math.max(1, Math.ceil(secsLeft / 60));
+          prevTrainingStateRef.current = 'learning';
+          trainingTargetMsRef.current = parsedSeedMs;
+          setTrainingReadyTargetMs(parsedSeedMs);
+          setRemainingSeconds(secsLeft);
+          setTrainingStatusUi({
+            state: 'learning',
+            label: `AI Learning in progress (~${mins} min remaining) — Please wait up to 5 minutes after registration`
+          });
+        }
+      }
+    }
+  }, [initialEmail, initialTrainingReadyTargetUtc, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
     const clean = email.trim();
     if (!clean.includes('@') || !clean.includes('.')) {
+      prevTrainingStateRef.current = 'idle';
+      trainingTargetMsRef.current = null;
+      setTrainingReadyTargetMs(null);
+      setRemainingSeconds(0);
       setTrainingStatusUi({ state: 'idle', label: '' });
       return;
     }
+    const delayMs = manualEmailEditRef.current ? 350 : 0;
     const timer = window.setTimeout(() => {
       void refreshTrainingStatus(clean);
-    }, 350);
+    }, delayMs);
     return () => window.clearTimeout(timer);
   }, [email, isOpen, refreshTrainingStatus]);
+
+  useEffect(() => {
+    const clean = email.trim().toLowerCase();
+    if (
+      !isOpen ||
+      !clean.includes('@') ||
+      !clean.includes('.') ||
+      trainingStatusUi.state !== 'learning'
+    ) {
+      return;
+    }
+
+    const updateCountdown = () => {
+      const target = trainingTargetMsRef.current;
+      if (target !== null) {
+        setRemainingSeconds(Math.max(0, Math.ceil((target - Date.now()) / 1000)));
+      }
+    };
+    updateCountdown();
+
+    const countdownIntervalId = window.setInterval(updateCountdown, 1000);
+    const pollIntervalId = window.setInterval(() => {
+      void refreshTrainingStatus(clean);
+    }, 5000);
+
+    let readyTimeoutId: number | null = null;
+    if (trainingReadyTargetMs !== null) {
+      const delayMs = Math.max(250, trainingReadyTargetMs - Date.now() + 250);
+      readyTimeoutId = window.setTimeout(() => {
+        void refreshTrainingStatus(clean);
+      }, delayMs);
+    }
+
+    return () => {
+      window.clearInterval(countdownIntervalId);
+      window.clearInterval(pollIntervalId);
+      if (readyTimeoutId !== null) {
+        window.clearTimeout(readyTimeoutId);
+      }
+    };
+  }, [isOpen, email, trainingStatusUi.state, trainingReadyTargetMs, refreshTrainingStatus]);
 
   const stopCamera = useCallback(() => {
     if (retryTimeoutRef.current !== null) {
       window.clearTimeout(retryTimeoutRef.current);
       retryTimeoutRef.current = null;
+    }
+    if (redirectTimeoutRef.current !== null) {
+      window.clearTimeout(redirectTimeoutRef.current);
+      redirectTimeoutRef.current = null;
     }
     if (roboflowAbortRef.current) {
       roboflowAbortRef.current.abort();
@@ -411,8 +641,14 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     setPipelineLayers(createInitialFiveLayerPipeline());
     setValidationVerdict('IDLE');
     hasDispatchedRef.current = false;
-    autoScanPausedRef.current = false;
+    setAutoScanPaused(false);
     autoRetryCountRef.current = 0;
+    manualEmailEditRef.current = false;
+    prevTrainingStateRef.current = 'idle';
+    trainingTargetMsRef.current = null;
+    setTrainingReadyTargetMs(null);
+    setRemainingSeconds(0);
+    setTrainingStatusUi({ state: 'idle', label: '' });
     onClose();
   };
 
@@ -479,48 +715,150 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     []
   );
 
-  const markPipelineFailure = useCallback((errorDetail: string) => {
-    setValidationVerdict('INVALID');
-    setPipelineLayers((prev) =>
-      prev.map((layer) => {
-        if (layer.layerNumber <= 2) {
-          return {
-            ...layer,
-            status: layer.passed ? 'PASSED' : 'FAILED',
-            score: layer.score
-          };
-        }
-        if (layer.layerNumber === 3) {
-          const isLookupFailure =
-            errorDetail.toLowerCase().includes('not found') ||
-            errorDetail.toLowerCase().includes('no active biometric');
-          return {
-            ...layer,
-            status: isLookupFailure ? 'FAILED' : 'PASSED',
-            passed: !isLookupFailure,
-            score: isLookupFailure ? 0 : layer.score,
-            detail: isLookupFailure ? errorDetail : 'PostgreSQL biometric template retrieved for comparison'
-          };
-        }
-        if (layer.layerNumber === 4) {
+  const markPipelineFailure = useCallback(
+    (
+      errorDetail: string,
+      backendLayers?: BackendBiometricLayerTelemetry[] | null,
+      liveLayers?: BiometricLoginLayerTelemetry[]
+    ) => {
+      setValidationVerdict('INVALID');
+
+      if (backendLayers && backendLayers.length > 0) {
+        const baseLayers =
+          liveLayers && liveLayers.length > 0 ? liveLayers : createInitialFiveLayerPipeline();
+
+        const findBackendLayer = (
+          layerNum: number,
+          layerCode: BiometricValidationLayerCode
+        ): BackendBiometricLayerTelemetry | undefined =>
+          backendLayers.find(
+            (b) =>
+              b.layerNumber === layerNum ||
+              b.layer === layerNum ||
+              b.layerCode === layerCode ||
+              b.name === layerCode
+          );
+
+        let seenFailed = false;
+        setPipelineLayers(
+          baseLayers.map((liveLayer) => {
+            const matched = findBackendLayer(liveLayer.layerNumber, liveLayer.layerCode);
+            if (matched) {
+              const rawStatus = String(matched.status || '').trim().toUpperCase();
+              const resolvedStatus: BiometricLoginLayerTelemetry['status'] =
+                rawStatus === 'PASSED' ||
+                rawStatus === 'FAILED' ||
+                rawStatus === 'RUNNING' ||
+                rawStatus === 'IDLE'
+                  ? rawStatus
+                  : typeof matched.passed === 'boolean'
+                  ? matched.passed
+                    ? 'PASSED'
+                    : 'FAILED'
+                  : liveLayer.status;
+              const resolvedPassed =
+                typeof matched.passed === 'boolean'
+                  ? matched.passed
+                  : resolvedStatus === 'PASSED';
+              if (!resolvedPassed || resolvedStatus === 'FAILED') {
+                seenFailed = true;
+              }
+              const resolvedScore =
+                typeof matched.score === 'number' && Number.isFinite(matched.score)
+                  ? matched.score
+                  : typeof matched.cosineSimilarity === 'number' &&
+                    Number.isFinite(matched.cosineSimilarity)
+                  ? matched.cosineSimilarity
+                  : resolvedStatus === 'FAILED'
+                  ? 0
+                  : liveLayer.score;
+              const resolvedDetail =
+                matched.detail ||
+                (liveLayer.layerNumber === 5
+                  ? `Verdict: ${matched.verdict || 'INVALID'} // ${errorDetail}`
+                  : liveLayer.detail);
+
+              return {
+                layerNumber: liveLayer.layerNumber,
+                layerCode: liveLayer.layerCode,
+                layerName: matched.layerName || liveLayer.layerName,
+                status: resolvedStatus,
+                passed: resolvedPassed,
+                score: resolvedScore,
+                detail: resolvedDetail
+              };
+            }
+
+            if (liveLayer.layerNumber === 5) {
+              return {
+                ...liveLayer,
+                status: 'FAILED',
+                passed: false,
+                score: 0,
+                detail: `Verdict: INVALID // ${errorDetail}`
+              };
+            }
+            if (seenFailed || liveLayer.layerNumber >= 4) {
+              return {
+                ...liveLayer,
+                status: 'FAILED',
+                passed: false,
+                score: 0,
+                detail: errorDetail
+              };
+            }
+            return {
+              ...liveLayer,
+              status: liveLayer.passed ? 'PASSED' : 'FAILED'
+            };
+          })
+        );
+        return;
+      }
+
+      const isLookupFailure = isLayer3LookupFailureMessage(errorDetail);
+      setPipelineLayers((prev) => {
+        const source = liveLayers && liveLayers.length > 0 ? liveLayers : prev;
+        return source.map((layer) => {
+          if (layer.layerNumber <= 2) {
+            return {
+              ...layer,
+              status: layer.passed ? 'PASSED' : 'FAILED',
+              score: layer.score
+            };
+          }
+          if (layer.layerNumber === 3) {
+            return {
+              ...layer,
+              status: isLookupFailure ? 'FAILED' : 'PASSED',
+              passed: !isLookupFailure,
+              score: isLookupFailure ? 0 : layer.score,
+              detail: isLookupFailure
+                ? errorDetail
+                : 'PostgreSQL biometric template retrieved for comparison'
+            };
+          }
+          if (layer.layerNumber === 4) {
+            return {
+              ...layer,
+              status: 'FAILED',
+              passed: false,
+              score: 0,
+              detail: errorDetail
+            };
+          }
           return {
             ...layer,
             status: 'FAILED',
             passed: false,
             score: 0,
-            detail: errorDetail
+            detail: `Verdict: INVALID // ${errorDetail}`
           };
-        }
-        return {
-          ...layer,
-          status: 'FAILED',
-          passed: false,
-          score: 0,
-          detail: `Verdict: INVALID // ${errorDetail}`
-        };
-      })
-    );
-  }, []);
+        });
+      });
+    },
+    []
+  );
 
   const executeBiometricLogin = useCallback(
     async (
@@ -593,6 +931,8 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
           }
         }
 
+        if (!isMountedRef.current) return;
+
         const recognizedName = response.session?.fullName || 'Verified User';
         const sessionWithLayers = response.session as
           | { validationLayers?: BackendBiometricLayerTelemetry[] }
@@ -610,15 +950,24 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
         stopCamera();
         setIsStreaming(false);
 
-        setTimeout(() => {
+        if (redirectTimeoutRef.current !== null) {
+          window.clearTimeout(redirectTimeoutRef.current);
+          redirectTimeoutRef.current = null;
+        }
+        redirectTimeoutRef.current = window.setTimeout(() => {
+          redirectTimeoutRef.current = null;
+          if (!isMountedRef.current) return;
           onLoginSuccess(response);
         }, 650);
       } catch (err: unknown) {
+        if (!isMountedRef.current) return;
+
+        const apiErr = err instanceof BiometricLoginApiError ? err : null;
         const msg =
           err instanceof Error
             ? err.message
             : 'Biometric 1:1 verification failed: Cosine similarity is below the 0.82 security threshold.';
-        markPipelineFailure(msg);
+        markPipelineFailure(msg, apiErr?.validationLayers, liveEvaluation.layers);
         setStatusMessage(msg);
         setStatusTone('bad');
         if (retryTimeoutRef.current !== null) {
@@ -636,11 +985,12 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
         }
 
         if (isTerminalAuthFailure(msg) || autoRetryCountRef.current >= 1) {
-          autoScanPausedRef.current = true;
+          setAutoScanPaused(true);
         } else {
           autoRetryCountRef.current += 1;
           retryTimeoutRef.current = window.setTimeout(() => {
             retryTimeoutRef.current = null;
+            if (!isMountedRef.current) return;
             if (!autoScanPausedRef.current && !hasDispatchedRef.current) {
               scheduleTickRef.current();
             }
@@ -656,6 +1006,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
       markPipelineSuccess,
       markPipelineFailure,
       refreshTrainingStatus,
+      setAutoScanPaused,
       roboflowTelemetry.confidence
     ]
   );
@@ -867,7 +1218,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     }
 
     hasDispatchedRef.current = false;
-    autoScanPausedRef.current = false;
+    setAutoScanPaused(false);
     autoRetryCountRef.current = 0;
     scanProgressRef.current = 0;
     centeredFrameCountRef.current = 0;
@@ -958,10 +1309,14 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     return () => {
       isCancelled = true;
       isMountedRef.current = false;
+      if (redirectTimeoutRef.current !== null) {
+        window.clearTimeout(redirectTimeoutRef.current);
+        redirectTimeoutRef.current = null;
+      }
       stopCameraRef.current();
       setIsStreaming(false);
     };
-  }, [isOpen]);
+  }, [isOpen, setAutoScanPaused]);
 
   const handleActivateLiveCameraSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -971,7 +1326,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
       retryTimeoutRef.current = null;
     }
     hasDispatchedRef.current = false;
-    autoScanPausedRef.current = false;
+    setAutoScanPaused(false);
     autoRetryCountRef.current = 0;
     scanProgressRef.current = 0;
     centeredFrameCountRef.current = 0;
@@ -1004,7 +1359,8 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
   };
 
   const handleDirect1ToNScan = async () => {
-    manualEmailEditRef.current = false;
+    manualEmailEditRef.current = true;
+    emailRef.current = '';
     setEmail('');
     setEmailError('');
     if (retryTimeoutRef.current !== null) {
@@ -1012,19 +1368,53 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
       retryTimeoutRef.current = null;
     }
     hasDispatchedRef.current = false;
-    autoScanPausedRef.current = false;
+    setAutoScanPaused(false);
     autoRetryCountRef.current = 0;
     scanProgressRef.current = 0;
     centeredFrameCountRef.current = 0;
     setScanProgress(0);
+    prevTrainingStateRef.current = 'idle';
+    trainingTargetMsRef.current = null;
+    setTrainingReadyTargetMs(null);
+    setRemainingSeconds(0);
     setTrainingStatusUi({ state: 'idle', label: '' });
     setStage('CAMERA_SCAN');
     setValidationVerdict('IDLE');
+    setPipelineLayers(createInitialFiveLayerPipeline());
     await startOrEnsureCamera();
     scheduleTickRef.current();
     setStatusMessage('Ready to scan.');
     setStatusTone('');
   };
+
+  const handleRefreshTrainingStatusClick = useCallback(async () => {
+    const clean = email.trim();
+    const outcome =
+      clean.includes('@') && clean.includes('.')
+        ? await refreshTrainingStatus(clean)
+        : 'idle';
+    if (outcome === 'ready_transitioned') {
+      return;
+    }
+    if (validationVerdict === 'INVALID' || autoScanPausedRef.current) {
+      resetScanStateForResume(
+        outcome === 'ready' ? 'AI Learning: Ready — Scanning face...' : 'Ready to scan.',
+        outcome === 'ready' ? 'ok' : ''
+      );
+      await startOrEnsureCamera();
+      scheduleTickRef.current();
+    }
+  }, [email, refreshTrainingStatus, resetScanStateForResume, startOrEnsureCamera, validationVerdict]);
+
+  const handleRetryScanClick = useCallback(async () => {
+    resetScanStateForResume('Ready to scan.', '');
+    await startOrEnsureCamera();
+    scheduleTickRef.current();
+    const clean = email.trim();
+    if (clean.includes('@') && clean.includes('.')) {
+      void refreshTrainingStatus(clean);
+    }
+  }, [email, refreshTrainingStatus, resetScanStateForResume, startOrEnsureCamera]);
 
   const handleManualScanNow = async () => {
     if (hasDispatchedRef.current || stage === 'VERIFYING') return;
@@ -1064,15 +1454,15 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
 
     if (!dataUrl) {
       hasDispatchedRef.current = false;
-      autoScanPausedRef.current = false;
+      setAutoScanPaused(false);
       setStage('CAMERA_SCAN');
       setStatusMessage('Live camera frame required. Please allow camera access and align your face inside the oval.');
       setStatusTone('bad');
       return;
     }
 
-    autoScanPausedRef.current = true;
-    autoRetryCountRef.current = 1;
+    setAutoScanPaused(false);
+    autoRetryCountRef.current = 0;
     hasDispatchedRef.current = true;
     scanProgressRef.current = 100;
     setScanProgress(100);
@@ -1154,9 +1544,36 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
                 type="email"
                 value={email}
                 onChange={(e) => {
-                  manualEmailEditRef.current = e.target.value.trim().length > 0;
-                  setEmail(e.target.value);
+                  const nextEmail = e.target.value;
+                  manualEmailEditRef.current = true;
+                  emailRef.current = nextEmail;
+                  setEmail(nextEmail);
                   setEmailError('');
+                  if (retryTimeoutRef.current !== null) {
+                    window.clearTimeout(retryTimeoutRef.current);
+                    retryTimeoutRef.current = null;
+                  }
+                  setAutoScanPaused(false);
+                  autoRetryCountRef.current = 0;
+                  hasDispatchedRef.current = false;
+                  scanProgressRef.current = 0;
+                  centeredFrameCountRef.current = 0;
+                  setScanProgress(0);
+                  setValidationVerdict('IDLE');
+                  setStage('CAMERA_SCAN');
+                  setPipelineLayers(createInitialFiveLayerPipeline());
+                  setStatusMessage('');
+                  setStatusTone('');
+                  if (!nextEmail.trim().includes('@') || !nextEmail.trim().includes('.')) {
+                    prevTrainingStateRef.current = 'idle';
+                    trainingTargetMsRef.current = null;
+                    setTrainingReadyTargetMs(null);
+                    setRemainingSeconds(0);
+                    setTrainingStatusUi({ state: 'idle', label: '' });
+                  }
+                  if (isStreamingRef.current) {
+                    scheduleTickRef.current();
+                  }
                 }}
                 placeholder="Email (optional for 1:N)"
                 className="w-full min-w-0 py-2.5 bg-transparent font-sans text-sm text-[#670626] focus:outline-none placeholder:text-[#A83B4D]/70"
@@ -1193,11 +1610,25 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
               )}
               <span>
                 {email.trim().includes('@') && trainingStatusUi.state !== 'idle'
-                  ? trainingStatusUi.label
+                  ? trainingStatusUi.state === 'learning' && remainingSeconds > 0
+                    ? `AI Learning in progress (${formatRemainingCountdown(remainingSeconds)} remaining) — Please wait up to 5 minutes after registration`
+                    : trainingStatusUi.label
                   : 'Roboflow face Workflow + Claude Cached Pose Gallery Ready'}
               </span>
             </div>
             <div className="flex items-center gap-1.5 text-[11px]">
+              {email.trim().includes('@') && (
+                <button
+                  type="button"
+                  id="btn-refresh-training-status"
+                  onClick={() => void handleRefreshTrainingStatusClick()}
+                  disabled={isTrainingRefreshing}
+                  className="px-2 py-0.5 rounded bg-[#F7F1EA] hover:bg-[#DFC9BE] border border-[#D5BEB3] text-[#670626] font-bold uppercase tracking-wider cursor-pointer inline-flex items-center gap-1 disabled:opacity-60 transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isTrainingRefreshing ? 'animate-spin' : ''}`} />
+                  <span>Refresh Status</span>
+                </button>
+              )}
               {roboflowTelemetry.confidence !== null && (
                 <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-600/40 text-emerald-800 font-bold">
                   face{' '}
@@ -1522,6 +1953,32 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
               <Camera className="w-4 h-4 text-[#F7F1EA]" />
               <span>Scan Face</span>
             </button>
+
+            {(validationVerdict === 'INVALID' || isAutoScanPaused) && stage !== 'VERIFYING' && (
+              <div className="flex gap-2 w-full">
+                <button
+                  type="button"
+                  id="btn-retry-biometric-scan"
+                  onClick={() => void handleRetryScanClick()}
+                  className="flex-1 !h-[38px] rounded-xl border border-[#670626]/40 bg-[#EFE4DD] hover:bg-[#DFC9BE] text-[#670626] font-mono text-xs sm:text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Scan</span>
+                </button>
+                {email.trim().includes('@') && (
+                  <button
+                    type="button"
+                    id="btn-refresh-biometric-status"
+                    onClick={() => void handleRefreshTrainingStatusClick()}
+                    disabled={isTrainingRefreshing}
+                    className="flex-1 !h-[38px] rounded-xl border border-[#D5BEB3] bg-[#F7F1EA] hover:bg-[#E9D9D0] text-[#670626] font-mono text-xs sm:text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isTrainingRefreshing ? 'animate-spin' : ''}`} />
+                    <span>Refresh Status</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Bottom Control Actions */}

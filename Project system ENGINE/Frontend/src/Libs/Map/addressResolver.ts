@@ -3,100 +3,38 @@
 // with OSM Nominatim reverse-geocoding cache and offline geometric corridor fallback.
 // Universal arrow lambdas (=>). ZERO 'any', ZERO emojis.
 
-import { calculateHaversineDistanceKm } from './mapAccuracy';
+import {
+  BarangayReference,
+  KATIPUNAN_BARANGAYS,
+  KATIPUNAN_CORRIDORS,
+  StreetCorridor,
+  calculateHaversineDistanceKm,
+  findBestKatipunanCorridor,
+  findMatchingKatipunanCorridors,
+  findNearestKatipunanBarangay,
+  isValidGeoCoords
+} from './mapAccuracy';
 
-export interface StreetCorridor {
-  name: string;
-  barangay: string;
-  minLat: number;
-  maxLat: number;
-  minLng: number;
-  maxLng: number;
-  centerLat: number;
-  centerLng: number;
-}
+export type { StreetCorridor };
+export { KATIPUNAN_CORRIDORS };
 
-export interface BarangayAnchor {
-  barangay: string;
-  streetHint: string;
-  lat: number;
-  lng: number;
+interface CachedAddressEntry {
+  address: string;
+  timestamp: number;
 }
 
 const MUNICIPAL_SUFFIX = 'Katipunan, Zamboanga del Norte';
-const GEOCODE_STORAGE_KEY = 'resqtrack_nominatim_address_cache_v1';
+const LEGACY_GEOCODE_STORAGE_KEY = 'resqtrack_nominatim_address_cache_v1';
+const GEOCODE_STORAGE_KEY = 'resqtrack_nominatim_address_cache_v2';
+const GEOCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_LOCAL_CACHE_ENTRIES = 200;
 const NOMINATIM_TIMEOUT_MS = 4500;
+const NEW_TAMBO_MAX_MISMATCH_KM = 0.75;
+const BARANGAY_MAX_MISMATCH_KM = 2.5;
 
-const inMemoryAddressCache = new Map<string, string>();
+const inMemoryAddressCache = new Map<string, CachedAddressEntry>();
 const inFlightRequests = new Map<string, Promise<string>>();
-
-const KATIPUNAN_CORRIDORS: StreetCorridor[] = [
-  {
-    name: 'Katipunan Municipal Boulevard',
-    barangay: 'Poblacion Uno',
-    minLat: 8.5142,
-    maxLat: 8.5192,
-    minLng: 123.2805,
-    maxLng: 123.2852,
-    centerLat: 8.5162,
-    centerLng: 123.2831
-  },
-  {
-    name: 'Dipolog-Sindangan National Highway',
-    barangay: 'Barangay Dos',
-    minLat: 8.5105,
-    maxLat: 8.5150,
-    minLng: 123.2810,
-    maxLng: 123.2885,
-    centerLat: 8.5132,
-    centerLng: 123.2845
-  },
-  {
-    name: 'Dicayas-Katipunan Highway Bridge',
-    barangay: 'Barangay Uno',
-    minLat: 8.5165,
-    maxLat: 8.5235,
-    minLng: 123.2920,
-    maxLng: 123.3040,
-    centerLat: 8.5195,
-    centerLng: 123.2975
-  },
-  {
-    name: 'Purok Mabini',
-    barangay: 'Barangay Daanglungsod',
-    minLat: 8.5065,
-    maxLat: 8.5160,
-    minLng: 123.3080,
-    maxLng: 123.3290,
-    centerLat: 8.5110,
-    centerLng: 123.3180
-  },
-  {
-    name: 'Sitio Riverside',
-    barangay: 'Barangay San Antonio',
-    minLat: 8.5030,
-    maxLat: 8.5110,
-    minLng: 123.2860,
-    maxLng: 123.2995,
-    centerLat: 8.5080,
-    centerLng: 123.2910
-  }
-];
-
-const KATIPUNAN_BARANGAY_ANCHORS: BarangayAnchor[] = [
-  { barangay: 'Barangay Uno', streetHint: 'Katipunan Municipal Boulevard', lat: 8.5172, lng: 123.2825 },
-  { barangay: 'Barangay Dos', streetHint: 'Dipolog-Sindangan National Highway', lat: 8.5132, lng: 123.2844 },
-  { barangay: 'Barangay Daanglungsod', streetHint: 'Purok Mabini', lat: 8.5110, lng: 123.3180 },
-  { barangay: 'Barangay San Antonio', streetHint: 'Sitio Riverside', lat: 8.5080, lng: 123.2910 },
-  { barangay: 'Barangay Mias', streetHint: 'Mias Provincial Road', lat: 8.4985, lng: 123.2795 },
-  { barangay: 'Barangay Basagan', streetHint: 'Basagan Interior Road', lat: 8.4865, lng: 123.2735 },
-  { barangay: 'Barangay Seres', streetHint: 'Seres Barangay Road', lat: 8.4745, lng: 123.2685 },
-  { barangay: 'Barangay Situbo', streetHint: 'Situbo Highland Trail', lat: 8.4585, lng: 123.2625 },
-  { barangay: 'Barangay Miatan', streetHint: 'Miatan Access Road', lat: 8.4955, lng: 123.2985 },
-  { barangay: 'Barangay Loyuran', streetHint: 'Loyuran Provincial Road', lat: 8.4825, lng: 123.2925 },
-  { barangay: 'Barangay Balok', streetHint: 'Balok Barangay Road', lat: 8.4685, lng: 123.2845 }
-];
+let legacyCacheCleaned = false;
 
 const RAW_COORDINATE_PATTERN =
   /^-?\d{1,3}(?:\.\d+)?(?:\s*°\s*[NS])?\s*,\s*-?\d{1,3}(?:\.\d+)?(?:\s*°\s*[EW])?(?:\s*\([^)]*\))?$/i;
@@ -120,58 +58,206 @@ export const isRawCoordinateLabel = (label?: string | null): boolean => {
   return RAW_COORDINATE_PATTERN.test(trimmed);
 };
 
-export const resolveStreetAddressSync = (lat: number, lng: number): string => {
+const escapeRegex = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const normalizeQuarterLabel = (quarter?: string | null): string | null => {
+  if (!quarter) return null;
+  const cleaned = quarter
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:brgy\.?|barangay)\s+/i, '')
+    .trim();
+
   if (
-    typeof lat !== 'number' ||
-    typeof lng !== 'number' ||
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lng) ||
-    (lat === 0 && lng === 0)
+    cleaned === 'uno' ||
+    cleaned === 'poblacion uno' ||
+    cleaned === 'uno (poblacion)' ||
+    cleaned === 'uno (poblacion coastal)' ||
+    cleaned === 'poblacion i'
   ) {
-    return MUNICIPAL_SUFFIX;
+    return 'Barangay Uno (Poblacion)';
   }
 
-  const key = buildCoordCacheKey(lat, lng);
-  const cached = readFromCaches(key);
-  if (cached) return cached;
+  if (
+    cleaned === 'dos' ||
+    cleaned === 'poblacion dos' ||
+    cleaned === 'dos (poblacion)' ||
+    cleaned === 'dos (poblacion central)' ||
+    cleaned === 'poblacion ii'
+  ) {
+    return 'Barangay Dos (Poblacion)';
+  }
 
-  // 1. Check explicit Katipunan street corridor bounding polygons
-  let bestCorridor: StreetCorridor | null = null;
-  let bestCorridorDist = Infinity;
+  if (cleaned === 'poblacion') {
+    return 'Poblacion';
+  }
 
-  for (const corridor of KATIPUNAN_CORRIDORS) {
-    if (
-      lat >= corridor.minLat &&
-      lat <= corridor.maxLat &&
-      lng >= corridor.minLng &&
-      lng <= corridor.maxLng
-    ) {
-      const dist = calculateHaversineDistanceKm(lat, lng, corridor.centerLat, corridor.centerLng);
-      if (dist < bestCorridorDist) {
-        bestCorridorDist = dist;
-        bestCorridor = corridor;
+  return null;
+};
+
+interface BarangayAliasMatcher {
+  alias: string;
+  regex: RegExp;
+  barangay: BarangayReference;
+}
+
+const BARANGAY_ALIAS_MATCHERS: BarangayAliasMatcher[] = KATIPUNAN_BARANGAYS
+  .flatMap((barangay) =>
+    barangay.aliases.map((alias) => ({
+      alias,
+      regex: new RegExp(`\\b${escapeRegex(alias)}\\b`, 'i'),
+      barangay
+    }))
+  )
+  .sort((a, b) => b.alias.length - a.alias.length);
+
+const matchSegmentExactBarangay = (segment: string): BarangayReference | null => {
+  const normalizedQuarter = normalizeQuarterLabel(segment);
+  if (normalizedQuarter === 'Barangay Uno (Poblacion)') {
+    return KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay Uno (Poblacion)') ?? null;
+  }
+  if (normalizedQuarter === 'Barangay Dos (Poblacion)') {
+    return KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay Dos (Poblacion)') ?? null;
+  }
+
+  const stripped = segment
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:brgy\.?|barangay)\s+/i, '')
+    .replace(/\s*\([^)]*\)\s*/g, '')
+    .trim();
+
+  if (!stripped) return null;
+
+  for (const matcher of BARANGAY_ALIAS_MATCHERS) {
+    const cleanAlias = matcher.alias.replace(/^(?:brgy\.?|barangay)\s+/i, '').trim();
+    if (stripped === matcher.alias || stripped === cleanAlias) {
+      return matcher.barangay;
+    }
+  }
+
+  return null;
+};
+
+const matchKatipunanBarangayInText = (text?: string | null): BarangayReference | null => {
+  if (!text) return null;
+  const segments = text
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  // 1. Prefer explicit Barangay / Brgy segment or exact barangay segment match
+  for (const seg of segments) {
+    if (/^(?:brgy\.?|barangay)\b/i.test(seg)) {
+      const exact = matchSegmentExactBarangay(seg);
+      if (exact) return exact;
+      for (const matcher of BARANGAY_ALIAS_MATCHERS) {
+        if (matcher.regex.test(seg)) return matcher.barangay;
       }
     }
   }
 
+  for (const seg of segments) {
+    const exact = matchSegmentExactBarangay(seg);
+    if (exact) return exact;
+  }
+
+  // 2. Fallback scan across non-municipal segments (longest aliases first)
+  const searchable = segments
+    .filter((seg) => {
+      const lower = seg.toLowerCase();
+      return lower !== 'katipunan' && !lower.includes('zamboanga');
+    })
+    .join(', ');
+
+  if (!searchable) return null;
+
+  for (const matcher of BARANGAY_ALIAS_MATCHERS) {
+    if (matcher.regex.test(searchable)) {
+      return matcher.barangay;
+    }
+  }
+
+  return null;
+};
+
+export const isStaleOrGenericAddressForCoords = (
+  label: string | null | undefined,
+  lat: number,
+  lng: number
+): boolean => {
+  if (isRawCoordinateLabel(label)) return true;
+  if (!isValidGeoCoords(lat, lng)) return false;
+
+  const trimmed = (label ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  const matchingCorridors = findMatchingKatipunanCorridors(lat, lng);
+  const isInsidePoblacionCorridor = matchingCorridors.some(
+    (entry) =>
+      entry.corridor.barangay === 'Barangay Uno (Poblacion)' ||
+      entry.corridor.barangay === 'Barangay Dos (Poblacion)'
+  );
+
+  // Guard against poisoned OSM Nominatim "New Tambo" labels in Poblacion or > 0.75km away
+  if (lower.includes('new tambo')) {
+    const newTambo = KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay New Tambo');
+    if (isInsidePoblacionCorridor) return true;
+    if (newTambo) {
+      const distToNewTambo = calculateHaversineDistanceKm(
+        lat,
+        lng,
+        newTambo.latitude,
+        newTambo.longitude
+      );
+      if (distToNewTambo > NEW_TAMBO_MAX_MISMATCH_KM) return true;
+    }
+  }
+
+  const mentionedBarangay = matchKatipunanBarangayInText(trimmed);
+  if (mentionedBarangay) {
+    if (matchingCorridors.length > 0) {
+      const matchesAnyContainingCorridor = matchingCorridors.some(
+        (entry) => entry.corridor.barangay === mentionedBarangay.name
+      );
+      if (!matchesAnyContainingCorridor) {
+        return true;
+      }
+    }
+
+    const distToMentioned = calculateHaversineDistanceKm(
+      lat,
+      lng,
+      mentionedBarangay.latitude,
+      mentionedBarangay.longitude
+    );
+    if (distToMentioned > BARANGAY_MAX_MISMATCH_KM) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+export const resolveStreetAddressSync = (lat: number, lng: number): string => {
+  if (!isValidGeoCoords(lat, lng)) {
+    return MUNICIPAL_SUFFIX;
+  }
+
+  const key = buildCoordCacheKey(lat, lng);
+  const cached = readFromCaches(key, lat, lng);
+  if (cached) return cached;
+
+  // 1. Check explicit Katipunan street corridor bounding polygons
+  const bestCorridor = findBestKatipunanCorridor(lat, lng);
   if (bestCorridor) {
     return `${bestCorridor.name}, ${bestCorridor.barangay}, ${MUNICIPAL_SUFFIX}`;
   }
 
-  // 2. Fallback to nearest Katipunan barangay anchor within municipal perimeter (<= 18 km)
-  let nearestAnchor: BarangayAnchor | null = null;
-  let minDistKm = Infinity;
-
-  for (const anchor of KATIPUNAN_BARANGAY_ANCHORS) {
-    const dist = calculateHaversineDistanceKm(lat, lng, anchor.lat, anchor.lng);
-    if (dist < minDistKm) {
-      minDistKm = dist;
-      nearestAnchor = anchor;
-    }
-  }
-
-  if (nearestAnchor && minDistKm <= 18) {
-    return `${nearestAnchor.streetHint}, ${nearestAnchor.barangay}, ${MUNICIPAL_SUFFIX}`;
+  // 2. Fallback to nearest canonical Katipunan barangay anchor within municipal perimeter (<= 18 km)
+  const nearest = findNearestKatipunanBarangay(lat, lng, 18);
+  if (nearest) {
+    return `${nearest.barangay.streetHint}, ${nearest.barangay.name}, ${MUNICIPAL_SUFFIX}`;
   }
 
   return MUNICIPAL_SUFFIX;
@@ -184,10 +270,12 @@ interface NominatimAddress {
   residential?: string;
   highway?: string;
   neighbourhood?: string;
+  hamlet?: string;
+  amenity?: string;
+  leisure?: string;
   quarter?: string;
   suburb?: string;
   village?: string;
-  hamlet?: string;
   town?: string;
   city?: string;
   municipality?: string;
@@ -196,6 +284,7 @@ interface NominatimAddress {
 }
 
 interface NominatimResponse {
+  name?: string;
   display_name?: string;
   address?: NominatimAddress;
 }
@@ -203,16 +292,40 @@ interface NominatimResponse {
 const buildCoordCacheKey = (lat: number, lng: number): string =>
   `${lat.toFixed(4)},${lng.toFixed(4)}`;
 
-const readStorageMap = (): Record<string, string> => {
+const clearLegacyGeocodeCache = (): void => {
+  if (legacyCacheCleaned || typeof window === 'undefined') return;
+  legacyCacheCleaned = true;
+  try {
+    window.localStorage.removeItem(LEGACY_GEOCODE_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+};
+
+const isFreshCacheEntry = (entry: unknown, now: number): entry is CachedAddressEntry => {
+  if (!entry || typeof entry !== 'object') return false;
+  const candidate = entry as Record<string, unknown>;
+  return (
+    typeof candidate.address === 'string' &&
+    candidate.address.trim().length > 0 &&
+    typeof candidate.timestamp === 'number' &&
+    Number.isFinite(candidate.timestamp) &&
+    now - candidate.timestamp < GEOCODE_CACHE_TTL_MS
+  );
+};
+
+const readStorageMap = (): Record<string, CachedAddressEntry> => {
   if (typeof window === 'undefined') return {};
+  clearLegacyGeocodeCache();
   try {
     const raw = window.localStorage.getItem(GEOCODE_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const clean: Record<string, string> = {};
+    const clean: Record<string, CachedAddressEntry> = {};
+    const now = Date.now();
     for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === 'string' && v.trim()) {
-        clean[k] = v;
+      if (isFreshCacheEntry(v, now)) {
+        clean[k] = { address: v.address.trim(), timestamp: v.timestamp };
       }
     }
     return clean;
@@ -221,26 +334,39 @@ const readStorageMap = (): Record<string, string> => {
   }
 };
 
-const readFromCaches = (key: string): string | null => {
+const readFromCaches = (key: string, lat: number, lng: number): string | null => {
+  const now = Date.now();
   const mem = inMemoryAddressCache.get(key);
-  if (mem) return mem;
+  if (mem) {
+    if (
+      now - mem.timestamp < GEOCODE_CACHE_TTL_MS &&
+      !isStaleOrGenericAddressForCoords(mem.address, lat, lng)
+    ) {
+      return mem.address;
+    }
+    inMemoryAddressCache.delete(key);
+  }
 
   const stored = readStorageMap();
-  if (stored[key]) {
-    inMemoryAddressCache.set(key, stored[key]);
-    return stored[key];
+  const storedEntry = stored[key];
+  if (storedEntry && !isStaleOrGenericAddressForCoords(storedEntry.address, lat, lng)) {
+    inMemoryAddressCache.set(key, storedEntry);
+    return storedEntry.address;
   }
   return null;
 };
 
 const writeToCaches = (key: string, address: string): void => {
-  inMemoryAddressCache.set(key, address);
+  const entry: CachedAddressEntry = { address, timestamp: Date.now() };
+  inMemoryAddressCache.set(key, entry);
   if (typeof window === 'undefined') return;
+  clearLegacyGeocodeCache();
   try {
     const stored = readStorageMap();
-    stored[key] = address;
+    stored[key] = entry;
     const keys = Object.keys(stored);
     if (keys.length > MAX_LOCAL_CACHE_ENTRIES) {
+      keys.sort((a, b) => stored[a].timestamp - stored[b].timestamp);
       const overflow = keys.length - MAX_LOCAL_CACHE_ENTRIES;
       for (let i = 0; i < overflow; i += 1) {
         delete stored[keys[i]];
@@ -249,6 +375,16 @@ const writeToCaches = (key: string, address: string): void => {
     window.localStorage.setItem(GEOCODE_STORAGE_KEY, JSON.stringify(stored));
   } catch {
     // Ignore storage quota errors
+  }
+};
+
+const pushUniquePart = (parts: string[], candidate?: string | null): void => {
+  if (!candidate) return;
+  const trimmed = candidate.trim();
+  if (!trimmed) return;
+  const lower = trimmed.toLowerCase();
+  if (!parts.some((existing) => existing.toLowerCase() === lower)) {
+    parts.push(trimmed);
   }
 };
 
@@ -262,7 +398,40 @@ const formatNominatimAddress = (
     return resolveStreetAddressSync(fallbackLat, fallbackLng);
   }
 
-  const road =
+  const bestCorridor = findBestKatipunanCorridor(fallbackLat, fallbackLng);
+  const nearestBarangay = findNearestKatipunanBarangay(fallbackLat, fallbackLng, 12);
+  const town = addr.town || addr.municipality || addr.city;
+  const isKatipunanTown = Boolean(town && town.toLowerCase().includes('katipunan'));
+  const province = addr.province || addr.state;
+
+  // Prefer urban quarter (Uno / Dos / Poblacion) over overlapping coarse Nominatim village (e.g. New Tambo)
+  const normalizedQuarter =
+    normalizeQuarterLabel(addr.quarter) ?? normalizeQuarterLabel(addr.suburb);
+  let barangayOrArea: string | undefined;
+  let discardedVillageLower = '';
+
+  if (normalizedQuarter) {
+    barangayOrArea = normalizedQuarter;
+    if (addr.village) {
+      discardedVillageLower = addr.village.trim().toLowerCase();
+    }
+  } else {
+    const candidateArea = (addr.suburb || addr.village || addr.quarter || '').trim();
+    if (candidateArea && !isStaleOrGenericAddressForCoords(candidateArea, fallbackLat, fallbackLng)) {
+      barangayOrArea = candidateArea;
+    } else {
+      if (addr.village) {
+        discardedVillageLower = addr.village.trim().toLowerCase();
+      }
+      if (bestCorridor) {
+        barangayOrArea = bestCorridor.barangay;
+      } else if (isKatipunanTown && nearestBarangay) {
+        barangayOrArea = nearestBarangay.barangay.name;
+      }
+    }
+  }
+
+  const rawRoad =
     addr.road ||
     addr.pedestrian ||
     addr.footway ||
@@ -271,30 +440,64 @@ const formatNominatimAddress = (
     addr.neighbourhood ||
     addr.hamlet;
 
-  const barangayOrArea = addr.suburb || addr.village || addr.quarter;
-  const town = addr.town || addr.municipality || addr.city;
-  const province = addr.province || addr.state;
-
-  const parts: string[] = [];
-  if (road) parts.push(road.trim());
-  if (barangayOrArea && !parts.includes(barangayOrArea.trim())) {
-    parts.push(barangayOrArea.trim());
+  let road = rawRoad?.trim();
+  if (
+    road &&
+    (isRawCoordinateLabel(road) ||
+      (discardedVillageLower && road.toLowerCase() === discardedVillageLower))
+  ) {
+    road = undefined;
   }
 
-  if (town && town.toLowerCase().includes('katipunan')) {
-    parts.push('Katipunan');
-    parts.push(province && province.toLowerCase().includes('zamboanga') ? province.trim() : 'Zamboanga del Norte');
-  } else if (town) {
-    parts.push(town.trim());
-    if (province) {
-      parts.push(province.trim());
+  // Fallback to specific facility/landmark hint or nearest Katipunan corridor when road is omitted
+  if (!road) {
+    const placeCandidates = [addr.amenity, addr.leisure, payload.name];
+    for (const candidate of placeCandidates) {
+      const trimmed = candidate?.trim();
+      if (!trimmed || isRawCoordinateLabel(trimmed)) continue;
+      const lower = trimmed.toLowerCase();
+      if (
+        (discardedVillageLower && lower === discardedVillageLower) ||
+        (town && lower === town.trim().toLowerCase()) ||
+        (barangayOrArea && lower === barangayOrArea.toLowerCase()) ||
+        normalizeQuarterLabel(trimmed) !== null
+      ) {
+        continue;
+      }
+      road = trimmed;
+      break;
     }
+  }
+
+  if (!road) {
+    if (bestCorridor) {
+      road = bestCorridor.name;
+    } else if (isKatipunanTown && nearestBarangay) {
+      road = nearestBarangay.barangay.streetHint;
+    }
+  }
+
+  const parts: string[] = [];
+  pushUniquePart(parts, road);
+  pushUniquePart(parts, barangayOrArea);
+
+  if (isKatipunanTown) {
+    pushUniquePart(parts, 'Katipunan');
+    const resolvedProvince =
+      addr.province && addr.province.toLowerCase().includes('zamboanga')
+        ? addr.province.trim()
+        : 'Zamboanga del Norte';
+    pushUniquePart(parts, resolvedProvince);
+  } else if (town) {
+    pushUniquePart(parts, town);
+    pushUniquePart(parts, province);
   } else {
-    parts.push(MUNICIPAL_SUFFIX);
+    pushUniquePart(parts, 'Katipunan');
+    pushUniquePart(parts, 'Zamboanga del Norte');
   }
 
   const formatted = parts.filter(Boolean).join(', ');
-  if (!formatted || isRawCoordinateLabel(formatted)) {
+  if (!formatted || isStaleOrGenericAddressForCoords(formatted, fallbackLat, fallbackLng)) {
     return resolveStreetAddressSync(fallbackLat, fallbackLng);
   }
 
@@ -303,18 +506,12 @@ const formatNominatimAddress = (
 
 export const resolveStreetAddressAsync = async (lat: number, lng: number): Promise<string> => {
   const syncFallback = resolveStreetAddressSync(lat, lng);
-  if (
-    typeof lat !== 'number' ||
-    typeof lng !== 'number' ||
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lng) ||
-    (lat === 0 && lng === 0)
-  ) {
+  if (!isValidGeoCoords(lat, lng)) {
     return syncFallback;
   }
 
   const key = buildCoordCacheKey(lat, lng);
-  const cached = readFromCaches(key);
+  const cached = readFromCaches(key, lat, lng);
   if (cached) return cached;
 
   const existingRequest = inFlightRequests.get(key);

@@ -87,6 +87,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             entity.HasIndex(r => r.Status);
             entity.HasIndex(r => r.Category);
             entity.HasIndex(r => r.CreatedAt);
+            entity.HasIndex(r => r.InvestigationStatus);
 
             entity.HasOne(r => r.Reporter)
                   .WithMany(u => u.Reports)
@@ -220,6 +221,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             entity.HasIndex(d => d.OriginUnit);
             entity.HasIndex(d => d.CreatedAtUtc);
             entity.HasIndex(d => d.IncidentId);
+            entity.HasIndex(d => d.AllocatedUnitId);
+            entity.HasIndex(d => new { d.IncidentId, d.AllocatedUnitId });
         });
 
         // ReportEvidenceRecord configuration

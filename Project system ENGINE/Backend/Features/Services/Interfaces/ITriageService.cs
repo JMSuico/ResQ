@@ -12,5 +12,7 @@ public interface ITriageService
     Task<List<IncidentFixtureResponse>> GetActiveFixturesAsync(CancellationToken ct = default);
     Task<(bool Success, string? Error)> VerifyReportAsync(Guid reportId, Guid adminId, VerifyReportRequest request, CancellationToken ct = default);
     Task<(bool Success, string? Error)> AllocateUnitAsync(Guid reportId, Guid adminId, Guid unitId, CancellationToken ct = default);
+    Task<(bool Success, string? Error)> AllocateUnitsAsync(Guid reportId, Guid adminId, IReadOnlyList<Guid> unitIds, bool append = true, CancellationToken ct = default);
+    Task<(bool Success, bool NotFound, string? Error, ModifyDeployResponse? Result)> ModifyDeployAsync(Guid reportId, Guid adminId, ModifyDeployRequest request, CancellationToken ct = default);
     Task<(bool Success, string? Error)> UpdateReportSeverityAsync(Guid reportId, Guid adminId, IncidentSeverity severity, CancellationToken ct = default);
 }

@@ -129,6 +129,8 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID('dbo.Reports') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'TaggedColleaguesJson') IS NULL ALTER TABLE [dbo].[Reports] ADD [TaggedColleaguesJson] NVARCHAR(MAX) NULL;",
             "IF OBJECT_ID('Reports') IS NOT NULL AND COL_LENGTH('Reports', 'CaptureSource') IS NULL ALTER TABLE [Reports] ADD [CaptureSource] NVARCHAR(32) NULL;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'VisibilityScope') IS NULL ALTER TABLE [dbo].[Reports] ADD [VisibilityScope] INT NOT NULL CONSTRAINT [DF_Reports_VisibilityScope] DEFAULT 0;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'InvestigationStatus') IS NULL ALTER TABLE [dbo].[Reports] ADD [InvestigationStatus] INT NOT NULL CONSTRAINT [DF_Reports_InvestigationStatus] DEFAULT 0;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'InvestigationStatusUpdatedAt') IS NULL ALTER TABLE [dbo].[Reports] ADD [InvestigationStatusUpdatedAt] DATETIME2 NULL;",
             """
             IF OBJECT_ID('BiometricEnrollments') IS NOT NULL
             BEGIN
@@ -207,6 +209,28 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'Category') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [Category] NVARCHAR(64) NULL;",
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'EvidenceUrl') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [EvidenceUrl] NVARCHAR(500) NULL;",
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'AllocatedUnitId') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [AllocatedUnitId] UNIQUEIDENTIFIER NULL;",
+            """
+            IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys.indexes
+                   WHERE name = N'IX_DispatchRequests_AllocatedUnitId'
+                     AND object_id = OBJECT_ID(N'dbo.DispatchRequests')
+               )
+            BEGIN
+                CREATE INDEX [IX_DispatchRequests_AllocatedUnitId] ON [dbo].[DispatchRequests]([AllocatedUnitId]);
+            END
+            """,
+            """
+            IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys.indexes
+                   WHERE name = N'IX_DispatchRequests_IncidentId_AllocatedUnitId'
+                     AND object_id = OBJECT_ID(N'dbo.DispatchRequests')
+               )
+            BEGIN
+                CREATE INDEX [IX_DispatchRequests_IncidentId_AllocatedUnitId] ON [dbo].[DispatchRequests]([IncidentId], [AllocatedUnitId]);
+            END
+            """,
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'GpsAccuracyMeters') IS NULL ALTER TABLE [dbo].[Reports] ADD [GpsAccuracyMeters] FLOAT NULL;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'IsHardwareGeolocated') IS NULL ALTER TABLE [dbo].[Reports] ADD [IsHardwareGeolocated] BIT NOT NULL CONSTRAINT [DF_Reports_IsHardwareGeolocated] DEFAULT 0;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'IsBlurry') IS NULL ALTER TABLE [dbo].[Reports] ADD [IsBlurry] BIT NOT NULL CONSTRAINT [DF_Reports_IsBlurry] DEFAULT 0;",
@@ -467,6 +491,8 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"TaggedColleaguesJson\" text;",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"CaptureSource\" character varying(32);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"VisibilityScope\" integer NOT NULL DEFAULT 0;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"InvestigationStatus\" integer NOT NULL DEFAULT 0;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"InvestigationStatusUpdatedAt\" timestamp with time zone NULL;",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"VerificationTokenId\" character varying(64);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"AuthenticityVerdict\" character varying(40);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"FaceToIdMatchScore\" numeric(5,4);",
@@ -527,6 +553,15 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"Category\" character varying(64);",
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"EvidenceUrl\" character varying(500);",
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"AllocatedUnitId\" uuid;",
+            """
+            DO $$
+            BEGIN
+                IF COALESCE(to_regclass('"DispatchRequests"'), to_regclass('public."DispatchRequests"')) IS NOT NULL THEN
+                    CREATE INDEX IF NOT EXISTS "IX_DispatchRequests_AllocatedUnitId" ON "DispatchRequests"("AllocatedUnitId");
+                    CREATE INDEX IF NOT EXISTS "IX_DispatchRequests_IncidentId_AllocatedUnitId" ON "DispatchRequests"("IncidentId", "AllocatedUnitId");
+                END IF;
+            END $$;
+            """,
             """
             CREATE TABLE IF NOT EXISTS "ReportEvidences" (
                 "Id" uuid PRIMARY KEY,

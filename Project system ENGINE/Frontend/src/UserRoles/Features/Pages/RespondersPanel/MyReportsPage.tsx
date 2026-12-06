@@ -22,7 +22,11 @@ import {
   PatientCareRecord,
   ColleagueResponderItem
 } from '@/Endpoints/responderOpsApi';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  isRawCoordinateLabel,
+  isStaleOrGenericAddressForCoords,
+  resolveStreetAddressSync
+} from '@/Libs/Map/addressResolver';
 import {
   useSession,
   useGpsLocation,
@@ -332,6 +336,17 @@ export const MyReportsPage: React.FC = () => {
   const { coords, isHardwareGeolocated, resolvedAddress } = useGpsLocation();
   const { viewMode, setViewMode } = useTableCardView('card');
 
+  const autoResolvedStreet = useMemo(() => {
+    if (
+      resolvedAddress &&
+      !isRawCoordinateLabel(resolvedAddress) &&
+      !isStaleOrGenericAddressForCoords(resolvedAddress, coords.latitude, coords.longitude)
+    ) {
+      return resolvedAddress;
+    }
+    return resolveStreetAddressSync(coords.latitude, coords.longitude);
+  }, [resolvedAddress, coords.latitude, coords.longitude]);
+
   const activeAgencyUnit = (
     session?.unit && session.unit !== 'None'
       ? session.unit
@@ -363,7 +378,13 @@ export const MyReportsPage: React.FC = () => {
 
   const [newTitle, setNewTitle] = useState<string>('');
   const [newNote, setNewNote] = useState<string>('');
-  const [newLocationLabel, setNewLocationLabel] = useState<string>('');
+  const [newLocationLabel, setNewLocationLabel] = useState<string>(() => autoResolvedStreet);
+  const [hasEditedLocation, setHasEditedLocation] = useState<boolean>(false);
+  const prevCoordsRef = useRef<{ latitude: number; longitude: number; isFallback: boolean }>({
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    isFallback: coords.isFallback
+  });
   const [newSeverity, setNewSeverity] = useState<string>('Critical');
   const [newCategory, setNewCategory] = useState<string>(defaultCategoryForUnit);
   const [taggedColleagues, setTaggedColleagues] = useState<ColleagueResponderItem[]>([]);
@@ -373,11 +394,41 @@ export const MyReportsPage: React.FC = () => {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    const autoAddr = resolvedAddress || resolveStreetAddressSync(coords.latitude, coords.longitude);
-    if (!newLocationLabel.trim() && autoAddr) {
-      setNewLocationLabel(autoAddr);
+    const prev = prevCoordsRef.current;
+    const isFallbackTransition = prev.isFallback && !coords.isFallback;
+    const hasMovedSignificantly =
+      Math.abs(coords.latitude - prev.latitude) > 0.0005 ||
+      Math.abs(coords.longitude - prev.longitude) > 0.0005;
+
+    prevCoordsRef.current = {
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      isFallback: coords.isFallback
+    };
+
+    const shouldResetManualEdit = isFallbackTransition || hasMovedSignificantly;
+    if (shouldResetManualEdit && hasEditedLocation) {
+      setHasEditedLocation(false);
     }
-  }, [resolvedAddress, coords.latitude, coords.longitude, newLocationLabel]);
+
+    if (
+      (!hasEditedLocation ||
+        shouldResetManualEdit ||
+        (newLocationLabel.trim().length > 0 &&
+          isStaleOrGenericAddressForCoords(newLocationLabel, coords.latitude, coords.longitude))) &&
+      autoResolvedStreet &&
+      newLocationLabel !== autoResolvedStreet
+    ) {
+      setNewLocationLabel(autoResolvedStreet);
+    }
+  }, [
+    autoResolvedStreet,
+    coords.latitude,
+    coords.longitude,
+    coords.isFallback,
+    hasEditedLocation,
+    newLocationLabel
+  ]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -519,7 +570,11 @@ export const MyReportsPage: React.FC = () => {
 
         const casualties = pcrByReportId[r.id] || [];
         const resolvedStreet =
-          r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
+          r.locationLabel &&
+          !isRawCoordinateLabel(r.locationLabel) &&
+          !isStaleOrGenericAddressForCoords(r.locationLabel, r.latitude, r.longitude)
+            ? r.locationLabel
+            : resolveStreetAddressSync(r.latitude, r.longitude);
 
         mergedById.set(r.id, {
           id: r.id,
@@ -815,9 +870,16 @@ export const MyReportsPage: React.FC = () => {
     setIsSubmitting(true);
     try {
       const resolvedLabel =
-        newLocationLabel.trim() ||
-        resolvedAddress ||
-        resolveStreetAddressSync(coords.latitude, coords.longitude);
+        (newLocationLabel.trim() &&
+        (hasEditedLocation ||
+          (!isRawCoordinateLabel(newLocationLabel) &&
+            !isStaleOrGenericAddressForCoords(
+              newLocationLabel,
+              coords.latitude,
+              coords.longitude
+            )))
+          ? newLocationLabel.trim()
+          : '') || autoResolvedStreet;
 
       const res = await createReport({
         title: newTitle.trim(),
@@ -872,7 +934,8 @@ export const MyReportsPage: React.FC = () => {
       setIsCreateModalOpen(false);
       setNewTitle('');
       setNewNote('');
-      setNewLocationLabel('');
+      setHasEditedLocation(false);
+      setNewLocationLabel(autoResolvedStreet);
       setTaggedColleagues([]);
       setCapturedPhotos([]);
       setNewCasualties([]);
@@ -2003,11 +2066,28 @@ export const MyReportsPage: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-[#670626] font-bold">Extracted Street / Highway Location</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[#670626] font-bold">Extracted Street / Highway Location</label>
+                {hasEditedLocation && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHasEditedLocation(false);
+                      setNewLocationLabel(autoResolvedStreet);
+                    }}
+                    className="text-xs font-mono font-bold text-[#A83B4D] hover:text-[#670626] underline cursor-pointer"
+                  >
+                    Use GPS Street Address
+                  </button>
+                )}
+              </div>
               <input
                 type="text"
                 value={newLocationLabel}
-                onChange={(e) => setNewLocationLabel(e.target.value)}
+                onChange={(e) => {
+                  setHasEditedLocation(true);
+                  setNewLocationLabel(e.target.value);
+                }}
                 placeholder="Dipolog-Sindangan National Highway, Katipunan, Zamboanga del Norte"
                 className="px-3.5 py-2.5 rounded-xl bg-[#FFFBF7] border border-[#D8C1B5] text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626]"
               />

@@ -4,7 +4,15 @@
 // with deterministic Haversine nearest-unit ranking fallback.
 // Strictly 100% arrow functions (=>), ZERO 'any', ZERO emojis.
 
-import { requestJson } from '@/Endpoints/apiClient';
+import {
+  postStandbyAutoDispatch,
+  postStandbyAutoApproveGovId,
+  StandbyAutoDispatchRequestPayload,
+  StandbyCandidateScoreDto,
+  StandbyAutoDispatchApiResponseDto,
+  StandbyAutoApproveGovIdApiResponseDto
+} from '@/Endpoints/adminGovernanceApi';
+import { InvestigationStatus } from '@/Endpoints/reportsApi';
 import { DutyUnit } from '@/Endpoints/responderOpsApi';
 import {
   calculateHaversineDistanceKm,
@@ -127,6 +135,137 @@ export const formatIncidentStatusBadge = (
   };
 };
 
+export type InvestigationStatusGroup =
+  | 'Not Finished'
+  | 'Under Investigation'
+  | 'Done'
+  | 'Unassigned';
+
+export interface InvestigationStatusOption {
+  value: Exclude<InvestigationStatus, 'Unspecified'>;
+  label: string;
+  shortLabel: string;
+  group: Exclude<InvestigationStatusGroup, 'Unassigned'>;
+  pillClass: string;
+}
+
+export const INVESTIGATION_STATUS_OPTIONS: readonly InvestigationStatusOption[] = [
+  {
+    value: 'OngoingInvestigation',
+    label: 'Ongoing Investigation',
+    shortLabel: 'Ongoing',
+    group: 'Not Finished',
+    pillClass: 'bg-amber-100 text-amber-900 border border-amber-700/30'
+  },
+  {
+    value: 'OpenInvestigation',
+    label: 'Open Investigation',
+    shortLabel: 'Open',
+    group: 'Not Finished',
+    pillClass: 'bg-amber-100 text-amber-900 border border-amber-700/30'
+  },
+  {
+    value: 'PreliminaryInvestigation',
+    label: 'Preliminary Investigation',
+    shortLabel: 'Preliminary',
+    group: 'Not Finished',
+    pillClass: 'bg-amber-50 text-amber-900 border border-amber-600/35'
+  },
+  {
+    value: 'InactiveColdCase',
+    label: 'Inactive / Cold Case',
+    shortLabel: 'Cold Case',
+    group: 'Not Finished',
+    pillClass: 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/30'
+  },
+  {
+    value: 'ActiveCase',
+    label: 'Active Case (Under Investigation)',
+    shortLabel: 'Active Case',
+    group: 'Under Investigation',
+    pillClass: 'bg-sky-100 text-sky-900 border border-sky-700/30'
+  },
+  {
+    value: 'PendingCase',
+    label: 'Pending Case',
+    shortLabel: 'Pending Case',
+    group: 'Under Investigation',
+    pillClass: 'bg-sky-50 text-sky-900 border border-sky-600/35'
+  },
+  {
+    value: 'ClosedCase',
+    label: 'Closed Case',
+    shortLabel: 'Closed',
+    group: 'Done',
+    pillClass: 'bg-emerald-100 text-emerald-900 border border-emerald-700/30'
+  },
+  {
+    value: 'ResolvedCase',
+    label: 'Resolved Case',
+    shortLabel: 'Resolved',
+    group: 'Done',
+    pillClass: 'bg-emerald-100 text-emerald-900 border border-emerald-700/30'
+  },
+  {
+    value: 'SolvedCleared',
+    label: 'Solved / Cleared',
+    shortLabel: 'Solved',
+    group: 'Done',
+    pillClass: 'bg-emerald-100 text-emerald-900 border border-emerald-700/30'
+  },
+  {
+    value: 'DismissedArchived',
+    label: 'Dismissed / Archived',
+    shortLabel: 'Dismissed',
+    group: 'Done',
+    pillClass: 'bg-[#670626] text-[#F7F1EA] border border-[#670626]'
+  }
+];
+
+export interface InvestigationStatusDisplay {
+  label: string;
+  shortLabel: string;
+  group: InvestigationStatusGroup;
+  pillClass: string;
+}
+
+const INVESTIGATION_STATUS_MAP: Record<string, InvestigationStatusOption> =
+  INVESTIGATION_STATUS_OPTIONS.reduce<Record<string, InvestigationStatusOption>>((acc, option) => {
+    acc[option.value.toLowerCase()] = option;
+    return acc;
+  }, {});
+
+export const formatInvestigationStatusBadge = (
+  status?: InvestigationStatus | string | null
+): InvestigationStatusDisplay => {
+  const normalized = (status || '').trim().replace(/[\s_/-]+/g, '').toLowerCase();
+  if (!normalized || normalized === 'unspecified') {
+    return {
+      label: 'Unspecified',
+      shortLabel: 'Unspecified',
+      group: 'Unassigned',
+      pillClass: 'bg-[#F7F1EA] text-[#670626]/75 border border-[#670626]/25'
+    };
+  }
+
+  const matched = INVESTIGATION_STATUS_MAP[normalized];
+  if (matched) {
+    return {
+      label: matched.label,
+      shortLabel: matched.shortLabel,
+      group: matched.group,
+      pillClass: matched.pillClass
+    };
+  }
+
+  return {
+    label: 'Unspecified',
+    shortLabel: 'Unspecified',
+    group: 'Unassigned',
+    pillClass: 'bg-[#F7F1EA] text-[#670626]/75 border border-[#670626]/25'
+  };
+};
+
 export interface TriageEligibilitySubject {
   status?: string | null;
   verifiedAt?: string | null;
@@ -164,43 +303,11 @@ export const canVerifyOrReject = (report: TriageEligibilitySubject): boolean => 
   return true;
 };
 
-export interface StandbyAutoDispatchRequest {
-  incidentId?: number;
-  targetReportId?: string;
-  incidentLat: number;
-  incidentLng: number;
-  incidentType?: string;
-  severity?: string;
-  requiredAgencyType?: string;
-  applyDispatch?: boolean;
-}
+export type StandbyAutoDispatchRequest = StandbyAutoDispatchRequestPayload;
 
-export interface StandbyCandidateScore {
-  responderUnitId: number;
-  unitId?: string;
-  unitCode: string;
-  unitName: string;
-  agencyType: string;
-  distanceKm: number;
-  historicalDispatchCount: number;
-  neverChosenBefore: boolean;
-  proximityScore: number;
-  fairnessRotationScore: number;
-  workloadScore: number;
-  compositeScore: number;
-  selectionReason: string;
-}
+export type StandbyCandidateScore = StandbyCandidateScoreDto;
 
-export interface StandbyAutoDispatchApiResponse {
-  success: boolean;
-  strategyName: string;
-  providerUsed: string;
-  incidentId: number;
-  selectedUnit: StandbyCandidateScore | null;
-  rankedCandidates: StandbyCandidateScore[];
-  tacticalAiReasoning: string;
-  evaluatedAtUtc: string;
-}
+export type StandbyAutoDispatchApiResponse = StandbyAutoDispatchApiResponseDto;
 
 export interface RankedAvailableUnit {
   unit: DutyUnit;
@@ -321,22 +428,16 @@ export const runStandbyAutoDispatch = async (
   );
 
   try {
-    const apiRes = await requestJson<StandbyAutoDispatchApiResponse>(
-      '/api/standby-ai/auto-dispatch-responder',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          incidentId: req.incidentId ?? 0,
-          targetReportId: req.targetReportId || undefined,
-          incidentLat: req.incidentLat,
-          incidentLng: req.incidentLng,
-          incidentType: req.incidentType,
-          severity: req.severity,
-          requiredAgencyType: req.requiredAgencyType,
-          applyDispatch: isApplyDispatch
-        })
-      }
-    );
+    const apiRes = await postStandbyAutoDispatch({
+      incidentId: req.incidentId ?? 0,
+      targetReportId: req.targetReportId || undefined,
+      incidentLat: req.incidentLat,
+      incidentLng: req.incidentLng,
+      incidentType: req.incidentType,
+      severity: req.severity,
+      requiredAgencyType: req.requiredAgencyType,
+      applyDispatch: isApplyDispatch
+    });
 
     if (apiRes && Array.isArray(apiRes.rankedCandidates) && apiRes.rankedCandidates.length > 0) {
       const merged = apiRes.rankedCandidates
@@ -436,18 +537,7 @@ export const runStandbyAutoDispatch = async (
   };
 };
 
-export interface StandbyAutoApproveGovIdApiResponse {
-  approved: boolean;
-  decisionStatus: string;
-  strategyName?: string;
-  providerUsed: string;
-  confidenceScore?: number;
-  confidence?: number;
-  reasoning?: string;
-  reason?: string;
-  userId?: string;
-  evaluatedAtUtc?: string;
-}
+export type StandbyAutoApproveGovIdApiResponse = StandbyAutoApproveGovIdApiResponseDto;
 
 export interface StandbyAutoApproveGovIdResult {
   approved: boolean;
@@ -460,16 +550,7 @@ export interface StandbyAutoApproveGovIdResult {
 export const runStandbyAutoApproveGovId = async (
   userId: string
 ): Promise<StandbyAutoApproveGovIdResult> => {
-  const apiRes = await requestJson<StandbyAutoApproveGovIdApiResponse>(
-    '/api/standby-ai/auto-approve-gov-id',
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        userId,
-        applyToDatabase: true
-      })
-    }
-  );
+  const apiRes = await postStandbyAutoApproveGovId(userId, true);
 
   return {
     approved: Boolean(apiRes?.approved),

@@ -6,6 +6,19 @@ import { requestJson } from './apiClient';
 
 export type IncidentPointerIconType = 'car-crash' | 'fire' | 'medical' | 'crime' | 'non-incident';
 
+export type InvestigationStatus =
+  | 'Unspecified'
+  | 'OngoingInvestigation'
+  | 'OpenInvestigation'
+  | 'PreliminaryInvestigation'
+  | 'InactiveColdCase'
+  | 'ActiveCase'
+  | 'PendingCase'
+  | 'ClosedCase'
+  | 'ResolvedCase'
+  | 'SolvedCleared'
+  | 'DismissedArchived';
+
 export type ResponderVisibilityScope =
   | 'UnassignedOrAdminOnly'
   | 'MedicOnly'
@@ -124,6 +137,19 @@ export interface ReportFeedbackRecordDto {
   createdAt?: string;
 }
 
+export interface DispatchedUnitSummary {
+  unitId: string;
+  unitCode: string;
+  unitName: string;
+  agency: string;
+  unitStatus: string;
+  dispatchRequestId?: string | null;
+  dispatchRequestCode?: string | null;
+  dispatchStatus: string;
+  isPrimary: boolean;
+  dispatchedAtUtc?: string | null;
+}
+
 export interface ReportItem {
   id: string;
   referenceCode: string;
@@ -146,6 +172,7 @@ export interface ReportItem {
   imageUrl?: string | null;
   allocatedUnitId?: string | null;
   allocatedUnitCode?: string | null;
+  dispatchedUnits?: DispatchedUnitSummary[];
   createdAt: string;
   verifiedAt?: string | null;
   resolvedAt?: string | null;
@@ -180,6 +207,8 @@ export interface ReportItem {
   closedAt?: string | null;
   closureSummary?: string | null;
   closureApprovalMode?: string | null;
+  investigationStatus?: InvestigationStatus;
+  investigationStatusUpdatedAt?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
 }
 
@@ -216,6 +245,23 @@ export interface AiAutoApproveReportResponse {
   aiVerificationStatus: string;
   message: string;
   report?: ReportItem;
+}
+
+export interface ModifyDeployPayload {
+  keepUnitIds?: string[];
+  addUnitIds?: string[];
+  cancelUnitIds?: string[];
+  reason?: string;
+}
+
+export interface ModifyDeployResponse {
+  success: boolean;
+  message: string;
+  report: ReportItem;
+  activeDispatchedUnits: DispatchedUnitSummary[];
+  addedUnitIds: string[];
+  cancelledUnitIds: string[];
+  releasedToOnDutyUnitIds: string[];
 }
 
 export interface AlertItem {
@@ -380,18 +426,68 @@ export const updateReportSeverity = async (
   }
 };
 
+export const updateReportInvestigationStatus = (
+  reportId: string,
+  investigationStatus: InvestigationStatus,
+  adminNote?: string
+): Promise<{ message: string; report: ReportItem }> =>
+  requestJson<{ message: string; report: ReportItem }>(
+    `/api/reports/${encodeURIComponent(reportId)}/investigation-status`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        investigationStatus,
+        adminNote
+      })
+    }
+  );
+
+export const getReportDispatchedUnits = (reportId: string): Promise<DispatchedUnitSummary[]> =>
+  requestJson<DispatchedUnitSummary[]>(`/api/reports/${encodeURIComponent(reportId)}/dispatched-units`, {
+    method: 'GET'
+  });
+
+export const modifyReportDeploy = (
+  reportId: string,
+  payload: ModifyDeployPayload
+): Promise<ModifyDeployResponse> =>
+  requestJson<ModifyDeployResponse>(`/api/reports/${encodeURIComponent(reportId)}/modify-deploy`, {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  });
+
+export const allocateReportUnits = async (
+  reportId: string,
+  unitIds: string[],
+  append = true
+): Promise<{ message: string; reportId: string; unitIds: string[] }> => {
+  const res = await requestJson<{ message: string; reportId?: string; unitIds?: string[] }>(
+    `/api/reports/${encodeURIComponent(reportId)}/allocate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ unitId: unitIds[0], unitIds, append })
+    }
+  );
+  return {
+    message: res.message,
+    reportId: res.reportId ?? reportId,
+    unitIds: res.unitIds ?? unitIds
+  };
+};
+
 export const assignUnitToReport = async (
   reportId: string,
   unitId: string
 ): Promise<{ message: string; reportId: string; unitId: string }> => {
+  const encodedReportId = encodeURIComponent(reportId);
   try {
-    const res = await requestJson<{ message: string }>(`/api/reports/${reportId}/allocate`, {
+    const res = await requestJson<{ message: string }>(`/api/reports/${encodedReportId}/allocate`, {
       method: 'POST',
       body: JSON.stringify({ unitId })
     });
     return { ...res, reportId, unitId };
   } catch {
-    const fallbackRes = await requestJson<{ message: string }>(`/api/reports/${reportId}/assign`, {
+    const fallbackRes = await requestJson<{ message: string }>(`/api/reports/${encodedReportId}/assign`, {
       method: 'POST',
       body: JSON.stringify({ unitId, responderId: unitId })
     });
@@ -408,6 +504,21 @@ export const assignResponderToReport = (
     reportId: res.reportId,
     responderId: res.unitId
   }));
+
+export const sendDistressBeacon = (
+  reportId: string,
+  payload: {
+    latitude: number;
+    longitude: number;
+    gpsAccuracyMeters?: number;
+    timestamp?: number;
+    locationLabel?: string;
+  }
+): Promise<{ message: string }> =>
+  requestJson<{ message: string }>(`/api/reports/${encodeURIComponent(reportId)}/beacon`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
 
 export const sendEmergencyBroadcast = (
   payload: EmergencyBroadcastPayload

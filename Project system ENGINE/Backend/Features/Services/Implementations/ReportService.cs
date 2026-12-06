@@ -28,10 +28,13 @@ public class ReportService(
     IAlertRepository? alertRepo = null,
     IStandbyResponderAutoDispatchStrategy? standbyDispatchStrategy = null,
     ISettingsRepository? settingsRepo = null,
-    IConfiguration? configuration = null) : IReportService
+    IConfiguration? configuration = null,
+    IInvestigationStatusTransitionStrategy? investigationStatusStrategy = null) : IReportService
 {
     private readonly IIncidentSceneAiAnalysisStrategy _incidentVisionStrategy =
         incidentVisionStrategy ?? new DualStageIncidentSceneAiStrategy();
+    private readonly IInvestigationStatusTransitionStrategy _investigationStatusStrategy =
+        investigationStatusStrategy ?? new InvestigationStatusTransitionStrategy();
 
     public Task<IncidentImageAiAnalysisResponseDto> AnalyzeIncidentImageAsync(
         AnalyzeIncidentImageRequest request,
@@ -366,7 +369,7 @@ public class ReportService(
                 ct);
         }
 
-        return MapToResponse(report);
+        return await MapSingleReportAsync(report, ct);
     }
 
     public async Task<AiAutoApproveReportResult> AutoApprovePendingReportWithAiAsync(
@@ -393,7 +396,7 @@ public class ReportService(
                 Status: report.Status,
                 AiVerificationStatus: "ADMIN_MANUAL_APPROVAL_REQUIRED",
                 Message: "Responder-submitted reports require manual LDRRMO Admin approval.",
-                Report: MapToResponse(report));
+                Report: await MapSingleReportAsync(report, ct));
         }
 
         if (report.Status != ReportStatus.Reported)
@@ -404,7 +407,7 @@ public class ReportService(
                 Status: report.Status,
                 AiVerificationStatus: existingStatus,
                 Message: $"Report {report.ReferenceCode} is already in {report.Status} status.",
-                Report: MapToResponse(report));
+                Report: await MapSingleReportAsync(report, ct));
         }
 
         if (string.IsNullOrWhiteSpace(report.ImageCapturePath) ||
@@ -416,7 +419,7 @@ public class ReportService(
                 Status: report.Status,
                 AiVerificationStatus: ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview,
                 Message: "Stored incident image capture is unavailable; manual verification required.",
-                Report: MapToResponse(report));
+                Report: await MapSingleReportAsync(report, ct));
         }
 
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(report.ImageCapturePath, ct);
@@ -434,7 +437,7 @@ public class ReportService(
                 Status: report.Status,
                 AiVerificationStatus: "CAPTURE_DECRYPTION_UNAVAILABLE",
                 Message: "Stored incident image capture could not be decrypted or decoded; manual verification required.",
-                Report: MapToResponse(report));
+                Report: await MapSingleReportAsync(report, ct));
         }
 
         string dataUrl = $"data:{contentType};base64,{Convert.ToBase64String(bytes)}";
@@ -572,7 +575,15 @@ public class ReportService(
             Status: report.Status,
             AiVerificationStatus: decision.AiVerificationStatus,
             Message: decision.Reason,
-            Report: MapToResponse(report));
+            Report: await MapSingleReportAsync(report, ct));
+    }
+
+    public async Task<List<DispatchedUnitSummaryDto>> GetDispatchedUnitsAsync(Guid reportId, CancellationToken ct = default)
+    {
+        Report? report = await reportRepo.GetByIdAsync(reportId, ct);
+        return report is null
+            ? []
+            : await GetDispatchedUnitsForReportAsync(report, ct);
     }
 
     public async Task<List<ReportResponse>> GetAllReportsAsync(CancellationToken ct = default) =>
@@ -882,7 +893,7 @@ public class ReportService(
             ReportStatus: report.Status,
             AiReasoning: eval.Reasoning ?? string.Empty,
             ModelUsed: eval.ModelUsed ?? "unknown",
-            Report: MapToResponse(report),
+            Report: await MapSingleReportAsync(report, ct),
             Evidence: MapToEvidenceResponse(evidence)));
     }
 
@@ -982,7 +993,7 @@ public class ReportService(
             ReportStatus: report.Status,
             AiReasoning: report.ClosureSummary ?? "Manually approved by LDRRMO Administrator.",
             ModelUsed: "manual-admin-approval",
-            Report: MapToResponse(report),
+            Report: await MapSingleReportAsync(report, ct),
             Evidence: evidenceResponse));
     }
 
@@ -1001,9 +1012,48 @@ public class ReportService(
         {
             report.GpsAccuracyMeters = beacon.GpsAccuracyMeters.Value;
         }
+        if (SanitizeOptionalSingleLine(beacon.LocationLabel, 255) is { } sanitizedLocationLabel)
+        {
+            report.LocationLabel = sanitizedLocationLabel;
+        }
 
         await reportRepo.UpdateAsync(report, ct);
         return true;
+    }
+
+    public async Task<(bool Success, bool NotFound, string? Error, ReportResponse? Report)> UpdateInvestigationStatusAsync(
+        Guid reportId,
+        Guid adminId,
+        UpdateInvestigationStatusRequest request,
+        CancellationToken ct = default)
+    {
+        if (!Enum.IsDefined(request.InvestigationStatus) ||
+            !_investigationStatusStrategy.IsSupported(request.InvestigationStatus))
+        {
+            return (false, false, "Invalid investigation status value.", null);
+        }
+
+        Report? report = await reportRepo.GetByIdAsync(reportId, ct);
+        if (report is null)
+        {
+            return (false, true, "Report not found.", null);
+        }
+
+        InvestigationStatusTransitionResult transition = _investigationStatusStrategy.Apply(
+            report,
+            request.InvestigationStatus,
+            DateTime.UtcNow);
+
+        await reportRepo.UpdateAsync(report, ct);
+
+        string? sanitizedAdminNote = SanitizeOptionalField(request.AdminNote, 200);
+        await AppendAuditLogAsync(
+            adminId,
+            "REPORT_INVESTIGATION_STATUS_UPDATED",
+            $"Report: {report.ReferenceCode}, PreviousStatus: {transition.PreviousStatus}, NewStatus: {transition.NewStatus}, Group: {transition.CategoryGroup}, Label: {transition.DisplayLabel}, AdminId: {adminId}, Note: {sanitizedAdminNote ?? "None"}",
+            ct);
+
+        return (true, false, null, await MapSingleReportAsync(report, ct));
     }
 
     public async Task<Guid> ResolveReporterIdAsync(Guid? currentUserId, CancellationToken ct = default) =>
@@ -1052,6 +1102,11 @@ public class ReportService(
     private static string? SanitizeOptionalField(string? value, int maxLength) =>
         InputSanitizer.Sanitize(value) is var sanitized && !string.IsNullOrWhiteSpace(sanitized)
             ? (sanitized.Length > maxLength ? sanitized[..maxLength] : sanitized)
+            : null;
+
+    private static string? SanitizeOptionalSingleLine(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value)
+            ? SanitizeOptionalField(Regex.Replace(value, @"[\r\n\t]+", " "), maxLength)
             : null;
 
     private async Task AppendAuditLogAsync(Guid actorUserId, string action, string payload, CancellationToken ct)
@@ -1219,14 +1274,59 @@ public class ReportService(
 
     private async Task ReleaseAllocatedUnitAsync(Report report, CancellationToken ct)
     {
-        if (db is null || !report.AllocatedUnitId.HasValue)
+        if (db is null)
             return;
 
-        DutyUnit? unit = report.AllocatedUnit ?? await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == report.AllocatedUnitId.Value, ct);
-        if (unit is not null && unit.Status != DutyStatus.OnDuty)
+        DateTime now = DateTime.UtcNow;
+        List<DispatchRequestRecord> reportDispatches = await db.DispatchRequests
+            .Where(d => d.IncidentId == report.Id)
+            .ToListAsync(ct);
+
+        HashSet<Guid> unitIdsToCheck = [];
+        if (report.AllocatedUnitId.HasValue && report.AllocatedUnitId.Value != Guid.Empty)
         {
-            unit.Status = DutyStatus.OnDuty;
-            unit.UpdatedAt = DateTime.UtcNow;
+            unitIdsToCheck.Add(report.AllocatedUnitId.Value);
+        }
+
+        foreach (DispatchRequestRecord dispatch in reportDispatches)
+        {
+            if (!DispatchAllocationHelper.IsTerminalDispatchStatus(dispatch.Status))
+            {
+                dispatch.Status = "CLOSED";
+                dispatch.UpdatedAtUtc = now;
+
+                if (dispatch.AllocatedUnitId.HasValue && dispatch.AllocatedUnitId.Value != Guid.Empty)
+                {
+                    unitIdsToCheck.Add(dispatch.AllocatedUnitId.Value);
+                }
+            }
+        }
+
+        if (unitIdsToCheck.Count == 0)
+            return;
+
+        List<DutyUnit> units = await db.DutyUnits
+            .Where(u => unitIdsToCheck.Contains(u.Id))
+            .ToListAsync(ct);
+
+        if (report.AllocatedUnit is not null &&
+            unitIdsToCheck.Contains(report.AllocatedUnit.Id) &&
+            units.All(u => u.Id != report.AllocatedUnit.Id))
+        {
+            units.Add(report.AllocatedUnit);
+        }
+
+        foreach (DutyUnit unit in units)
+        {
+            if (unit.Status == DutyStatus.OnDuty || unit.Status == DutyStatus.OffDuty)
+                continue;
+
+            bool activeElsewhere = await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, unit.Id, report.Id, ct);
+            if (!activeElsewhere)
+            {
+                unit.Status = DutyStatus.OnDuty;
+                unit.UpdatedAt = now;
+            }
         }
     }
 
@@ -1274,10 +1374,31 @@ public class ReportService(
         }
     }
 
+    private Task<List<DispatchedUnitSummaryDto>> GetDispatchedUnitsForReportAsync(Report report, CancellationToken ct) =>
+        db is not null
+            ? DispatchAllocationHelper.LoadActiveDispatchedUnitsForReportAsync(db, report, ct)
+            : Task.FromResult(DispatchAllocationHelper.BuildActiveDispatchedUnitList(
+                report,
+                [],
+                new Dictionary<Guid, DutyUnit>()));
+
+    private async Task<ReportResponse> MapSingleReportAsync(Report report, CancellationToken ct) =>
+        MapToResponse(report, dispatchedUnits: await GetDispatchedUnitsForReportAsync(report, ct));
+
     private async Task<List<ReportResponse>> MapReportsWithFeedbackAsync(List<Report> reports, CancellationToken ct)
     {
         if (reports.Count == 0) return [];
-        if (db is null) return reports.Select(r => MapToResponse(r)).ToList();
+        if (db is null)
+        {
+            return reports
+                .Select(r => MapToResponse(
+                    r,
+                    dispatchedUnits: DispatchAllocationHelper.BuildActiveDispatchedUnitList(
+                        r,
+                        [],
+                        new Dictionary<Guid, DutyUnit>())))
+                .ToList();
+        }
 
         List<Guid> reportIds = reports.Select(r => r.Id).ToList();
         Dictionary<Guid, (int Rating, string Comment)> latestFeedbackByReport = (await db.ReportFeedbacks
@@ -1288,10 +1409,55 @@ public class ReportService(
             .GroupBy(f => f.ReportId)
             .ToDictionary(g => g.Key, g => (g.First().Rating, g.First().Comment));
 
+        List<DispatchRequestRecord> rawDispatches = await db.DispatchRequests
+            .AsNoTracking()
+            .Where(d => d.IncidentId != null && reportIds.Contains(d.IncidentId.Value) && d.AllocatedUnitId != null)
+            .OrderBy(d => d.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        List<DispatchRequestRecord> activeDispatches = rawDispatches
+            .Where(d => !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status))
+            .ToList();
+
+        HashSet<Guid> unitIds = activeDispatches
+            .Where(d => d.AllocatedUnitId.HasValue && d.AllocatedUnitId.Value != Guid.Empty)
+            .Select(d => d.AllocatedUnitId!.Value)
+            .ToHashSet();
+
+        foreach (Report report in reports)
+        {
+            if (report.AllocatedUnitId.HasValue && report.AllocatedUnitId.Value != Guid.Empty)
+            {
+                unitIds.Add(report.AllocatedUnitId.Value);
+            }
+        }
+
+        Dictionary<Guid, DutyUnit> unitsById = unitIds.Count > 0
+            ? await db.DutyUnits
+                .AsNoTracking()
+                .Where(u => unitIds.Contains(u.Id))
+                .ToDictionaryAsync(u => u.Id, ct)
+            : new Dictionary<Guid, DutyUnit>();
+
+        Dictionary<Guid, List<DispatchRequestRecord>> dispatchesByReportId = activeDispatches
+            .GroupBy(d => d.IncidentId!.Value)
+            .ToDictionary(g => g.Key, g => g.ToList());
+
         return reports
-            .Select(r => latestFeedbackByReport.TryGetValue(r.Id, out var fb)
-                ? MapToResponse(r, fb.Rating, fb.Comment)
-                : MapToResponse(r))
+            .Select(r =>
+            {
+                IReadOnlyList<DispatchRequestRecord> reportDispatches = dispatchesByReportId.TryGetValue(r.Id, out List<DispatchRequestRecord>? list)
+                    ? list
+                    : Array.Empty<DispatchRequestRecord>();
+                List<DispatchedUnitSummaryDto> dispatchedUnits = DispatchAllocationHelper.BuildActiveDispatchedUnitList(
+                    r,
+                    reportDispatches,
+                    unitsById);
+
+                return latestFeedbackByReport.TryGetValue(r.Id, out var fb)
+                    ? MapToResponse(r, fb.Rating, fb.Comment, dispatchedUnits)
+                    : MapToResponse(r, dispatchedUnits: dispatchedUnits);
+            })
             .ToList();
     }
 
@@ -1320,7 +1486,11 @@ public class ReportService(
             f.Comment,
             f.CreatedAtUtc);
 
-    private static ReportResponse MapToResponse(Report r, int? feedbackRating = null, string? feedbackComment = null)
+    private static ReportResponse MapToResponse(
+        Report r,
+        int? feedbackRating = null,
+        string? feedbackComment = null,
+        List<DispatchedUnitSummaryDto>? dispatchedUnits = null)
     {
         var (aiAutoApproved, aiVerificationStatus) = ExtractAiApprovalMetadata(r);
         bool isNonIncidentReport =
@@ -1395,7 +1565,13 @@ public class ReportService(
             DeserializeTaggedColleagues(r.TaggedColleaguesJson),
             r.CaptureSource,
             visibilityScope,
-            involvedAgencies
+            involvedAgencies,
+            Enum.IsDefined(r.InvestigationStatus) ? r.InvestigationStatus : InvestigationStatus.Unspecified,
+            r.InvestigationStatusUpdatedAt,
+            dispatchedUnits ?? DispatchAllocationHelper.BuildActiveDispatchedUnitList(
+                r,
+                [],
+                new Dictionary<Guid, DutyUnit>())
         );
     }
 

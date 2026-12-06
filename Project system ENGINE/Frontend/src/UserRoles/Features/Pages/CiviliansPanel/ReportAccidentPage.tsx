@@ -51,7 +51,11 @@ import { useGpsLocation } from '@/Hooks/useGpsLocation';
 import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  isRawCoordinateLabel,
+  isStaleOrGenericAddressForCoords,
+  resolveStreetAddressSync
+} from '@/Libs/Map/addressResolver';
 import {
   computeLaplacianVariance,
   calculateDynamicClarityThreshold,
@@ -262,10 +266,16 @@ export const ReportAccidentPage: React.FC = () => {
   const { dispatchReportEvent } = useReportEventBus();
   const navigate = useNavigate();
 
-  const autoResolvedStreet = useMemo(
-    () => resolvedAddress || resolveStreetAddressSync(coords.latitude, coords.longitude),
-    [resolvedAddress, coords.latitude, coords.longitude]
-  );
+  const autoResolvedStreet = useMemo(() => {
+    if (
+      resolvedAddress &&
+      !isRawCoordinateLabel(resolvedAddress) &&
+      !isStaleOrGenericAddressForCoords(resolvedAddress, coords.latitude, coords.longitude)
+    ) {
+      return resolvedAddress;
+    }
+    return resolveStreetAddressSync(coords.latitude, coords.longitude);
+  }, [resolvedAddress, coords.latitude, coords.longitude]);
 
   const [title, setTitle] = useState<string>('');
   const [note, setNote] = useState<string>('');
@@ -276,6 +286,23 @@ export const ReportAccidentPage: React.FC = () => {
     resolveStreetAddressSync(coords.latitude, coords.longitude)
   );
   const [hasEditedLocation, setHasEditedLocation] = useState<boolean>(false);
+
+  const effectiveStreetAddress = useMemo(() => {
+    const trimmed = locationLabel.trim();
+    if (
+      trimmed &&
+      (hasEditedLocation ||
+        (!isRawCoordinateLabel(trimmed) &&
+          !isStaleOrGenericAddressForCoords(trimmed, coords.latitude, coords.longitude)))
+    ) {
+      return trimmed;
+    }
+    return (
+      autoResolvedStreet ||
+      resolveStreetAddressSync(coords.latitude, coords.longitude) ||
+      'Katipunan, ZN'
+    );
+  }, [locationLabel, hasEditedLocation, coords.latitude, coords.longitude, autoResolvedStreet]);
   const [reporterContactNumber, setReporterContactNumber] = useState<string>(() =>
     getInitialStoredContact()
   );
@@ -314,12 +341,56 @@ export const ReportAccidentPage: React.FC = () => {
   const stepCameraRef = useRef<HTMLDivElement>(null);
   const stepTriageRef = useRef<HTMLDivElement>(null);
   const fileUploadInputRef = useRef<HTMLInputElement>(null);
+  const prevCoordsRef = useRef<{ latitude: number; longitude: number; isFallback: boolean }>({
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    isFallback: coords.isFallback
+  });
+  const lastAutoLiveTitleRef = useRef<string>('');
+
+  const isLiveCameraMode =
+    evidenceMode === 'LIVE_CAMERA' || captureMetadata?.captureSource === 'LIVE_CAMERA';
 
   useEffect(() => {
-    if (!hasEditedLocation && autoResolvedStreet) {
+    const prev = prevCoordsRef.current;
+    const isFallbackTransition = prev.isFallback && !coords.isFallback;
+    const hasMovedSignificantly =
+      Math.abs(coords.latitude - prev.latitude) > 0.0005 ||
+      Math.abs(coords.longitude - prev.longitude) > 0.0005;
+
+    prevCoordsRef.current = {
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      isFallback: coords.isFallback
+    };
+
+    const shouldResetManualEdit = isFallbackTransition || hasMovedSignificantly;
+    if (shouldResetManualEdit && hasEditedLocation) {
+      setHasEditedLocation(false);
+    }
+
+    if ((!hasEditedLocation || shouldResetManualEdit) && autoResolvedStreet) {
       setLocationLabel(autoResolvedStreet);
     }
-  }, [hasEditedLocation, autoResolvedStreet]);
+  }, [
+    coords.latitude,
+    coords.longitude,
+    coords.isFallback,
+    hasEditedLocation,
+    autoResolvedStreet
+  ]);
+
+  useEffect(() => {
+    if (!isLiveCameraMode || !effectiveStreetAddress) return;
+    if (!title.trim() || title === lastAutoLiveTitleRef.current) {
+      const prefix = title.includes(' — ') ? title.split(' — ')[0] : 'Live Camera Incident';
+      const nextTitle = `${prefix} — ${effectiveStreetAddress}`.slice(0, 140);
+      if (nextTitle !== title) {
+        lastAutoLiveTitleRef.current = nextTitle;
+        setTitle(nextTitle);
+      }
+    }
+  }, [isLiveCameraMode, effectiveStreetAddress, title]);
 
   useEffect(() => {
     let isMounted = true;
@@ -341,9 +412,6 @@ export const ReportAccidentPage: React.FC = () => {
       isMounted = false;
     };
   }, []);
-
-  const isLiveCameraMode =
-    evidenceMode === 'LIVE_CAMERA' || captureMetadata?.captureSource === 'LIVE_CAMERA';
 
   const scrollToStep = (ref: React.RefObject<HTMLDivElement | null>): void => {
     ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -397,14 +465,17 @@ export const ReportAccidentPage: React.FC = () => {
       typeof isLiveCameraOverride === 'boolean' ? isLiveCameraOverride : isLiveCameraMode;
 
     if (useLiveAutoFill) {
-      const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
+      const street = effectiveStreetAddress;
       const catLabel = ACTIVE_CATEGORY_LABELS[resolvedCat] || 'Live Camera Incident';
-      const generatedTitle = nonIncident
-        ? isFaceSceneText(res.situationDescription)
-          ? `Normal Human Face (Non-Incident) — ${street}`
-          : `Non-Incident Scene — ${street}`
-        : `${catLabel} — ${street}`;
-      setTitle(generatedTitle.slice(0, 140));
+      const generatedTitle = (
+        nonIncident
+          ? isFaceSceneText(res.situationDescription)
+            ? `Normal Human Face (Non-Incident) — ${street}`
+            : `Non-Incident Scene — ${street}`
+          : `${catLabel} — ${street}`
+      ).slice(0, 140);
+      lastAutoLiveTitleRef.current = generatedTitle;
+      setTitle(generatedTitle);
 
       const noteParts = [
         res.situationDescription?.trim(),
@@ -444,8 +515,13 @@ export const ReportAccidentPage: React.FC = () => {
         setAiAnalysis(null);
       }
       if (captureSource === 'LIVE_CAMERA') {
-        const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
-        setTitle((prev) => prev.trim() || `Live Camera Incident — ${street}`.slice(0, 140));
+        const street = effectiveStreetAddress;
+        const fallbackTitle = `Live Camera Incident — ${street}`.slice(0, 140);
+        setTitle((prev) => {
+          if (prev.trim()) return prev;
+          lastAutoLiveTitleRef.current = fallbackTitle;
+          return fallbackTitle;
+        });
       }
       setAiAnalysisUnavailable('AI unavailable — Command Review.');
     } finally {
@@ -469,8 +545,9 @@ export const ReportAccidentPage: React.FC = () => {
     });
 
     if (isLive) {
-      const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
-      setTitle(`Live Camera Incident — ${street}`.slice(0, 140));
+      const nextLiveTitle = `Live Camera Incident — ${effectiveStreetAddress}`.slice(0, 140);
+      lastAutoLiveTitleRef.current = nextLiveTitle;
+      setTitle(nextLiveTitle);
     }
 
     if (meta.aiPreview) {
@@ -563,6 +640,14 @@ export const ReportAccidentPage: React.FC = () => {
 
   const handleForceResync = (): void => {
     setIsResyncing(true);
+    setHasEditedLocation(false);
+    const immediateStreet =
+      resolvedAddress &&
+      !isRawCoordinateLabel(resolvedAddress) &&
+      !isStaleOrGenericAddressForCoords(resolvedAddress, coords.latitude, coords.longitude)
+        ? resolvedAddress
+        : resolveStreetAddressSync(coords.latitude, coords.longitude);
+    setLocationLabel(immediateStreet);
     refreshLocation();
     refreshGps();
     setTimeout(() => setIsResyncing(false), RESYNC_ANIMATION_MS);
@@ -584,8 +669,9 @@ export const ReportAccidentPage: React.FC = () => {
     }
     if (!title.trim()) {
       if (isLiveCameraMode) {
-        const street = (locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim();
-        setTitle(`Live Camera Incident — ${street}`.slice(0, 140));
+        const nextLiveTitle = `Live Camera Incident — ${effectiveStreetAddress}`.slice(0, 140);
+        lastAutoLiveTitleRef.current = nextLiveTitle;
+        setTitle(nextLiveTitle);
       } else {
         setError('Incident title is required.');
         scrollToStep(stepTriageRef);
@@ -623,10 +709,7 @@ export const ReportAccidentPage: React.FC = () => {
       const effectiveTitle =
         title.trim() ||
         (isLiveCameraMode
-          ? `Live Camera Incident — ${(locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim()}`.slice(
-              0,
-              140
-            )
+          ? `Live Camera Incident — ${effectiveStreetAddress}`.slice(0, 140)
           : '');
 
       const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
@@ -660,7 +743,7 @@ export const ReportAccidentPage: React.FC = () => {
         isHardwareGeolocated: !isFallbackGps,
         isBlurry: captureMetadata?.isBlurry ?? false,
         requiresManualVerification,
-        locationLabel: locationLabel.trim() || autoResolvedStreet,
+        locationLabel: effectiveStreetAddress,
         imageDataUrl: captureMetadata?.analysisImageDataUrl || imageDataUrl || undefined,
         captureSource: captureMetadata?.captureSource || 'MANUAL_UPLOAD',
         reporterContactNumber: trimmedContact || undefined,
@@ -773,6 +856,7 @@ export const ReportAccidentPage: React.FC = () => {
     setSeverity('Critical');
     setHasEditedLocation(false);
     setLocationLabel(autoResolvedStreet);
+    lastAutoLiveTitleRef.current = '';
     setImageDataUrl(null);
     setCaptureMetadata(null);
     setEvidenceMode('NONE');
@@ -1624,7 +1708,7 @@ export const ReportAccidentPage: React.FC = () => {
                 <span className="text-[#A83B4D] font-bold uppercase">Scene Title</span>
                 <p className="text-sm font-black text-[#670626]">
                   {title.trim() ||
-                    `Live Camera — ${(locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim()}`}
+                    `Live Camera — ${effectiveStreetAddress}`}
                 </p>
               </div>
 
@@ -1914,7 +1998,7 @@ export const ReportAccidentPage: React.FC = () => {
                   <span className="text-[#A83B4D]">Title</span>
                   <span className="text-[#670626] font-bold truncate max-w-[240px]">
                     {title.trim() ||
-                      `Live Camera Incident — ${(locationLabel.trim() || autoResolvedStreet || 'Katipunan, ZN').trim()}`}
+                      `Live Camera Incident — ${effectiveStreetAddress}`}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
@@ -1958,7 +2042,7 @@ export const ReportAccidentPage: React.FC = () => {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Address</span>
                   <span className="text-[#670626] font-bold text-right truncate max-w-[240px]">
-                    {locationLabel.trim() || autoResolvedStreet}
+                    {effectiveStreetAddress}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">

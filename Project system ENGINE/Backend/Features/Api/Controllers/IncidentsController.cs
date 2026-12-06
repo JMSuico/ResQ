@@ -97,11 +97,24 @@ public class IncidentsController(ITriageService triageService, IReportService re
         if (!IsAuthorizedAdmin)
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may verify, reject, or allocate reports." });
 
-        if ((request.UnitId ?? request.ResponderId) is not { } targetId)
-            return BadRequest(new { message = "Target unitId or responderId is required." });
-
         try
         {
+            if (request.UnitIds is { Count: > 0 })
+            {
+                var (multiSuccess, multiError) = await triageService.AllocateUnitsAsync(
+                    id,
+                    CurrentUserId,
+                    request.UnitIds,
+                    request.Append,
+                    ct);
+                return multiSuccess
+                    ? Ok(new { message = "Units successfully allocated.", reportId = id, unitIds = request.UnitIds, @event = "resqtrack:report" })
+                    : BadRequest(new { message = multiError });
+            }
+
+            if ((request.UnitId ?? request.ResponderId) is not { } targetId)
+                return BadRequest(new { message = "Target unitId or responderId is required." });
+
             var (success, error) = await triageService.AllocateUnitAsync(id, CurrentUserId, targetId, ct);
             return success
                 ? Ok(new { message = "Unit successfully allocated.", reportId = id.ToString(), responderId = targetId.ToString() })
@@ -115,6 +128,33 @@ public class IncidentsController(ITriageService triageService, IReportService re
         {
             return BadRequest(new { message = ex.Message });
         }
+    }
+
+    [HttpPut("reports/{id:guid}/modify-deploy")]
+    [HttpPost("reports/{id:guid}/modify-deploy")]
+    public async Task<IActionResult> ModifyDeployAsync(Guid id, [FromBody] ModifyDeployRequest request, CancellationToken ct)
+    {
+        if (!IsAuthorizedAdmin)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may modify unit deployments." });
+
+        var (success, notFound, error, result) = await triageService.ModifyDeployAsync(id, CurrentUserId, request, ct);
+        if (notFound)
+            return NotFound(new { message = error ?? "Incident report not found." });
+
+        if (!success || result is null)
+            return BadRequest(new { message = error ?? "Deployment modification failed." });
+
+        return Ok(new
+        {
+            message = result.Message,
+            result.Success,
+            result.Report,
+            result.ActiveDispatchedUnits,
+            result.AddedUnitIds,
+            result.CancelledUnitIds,
+            result.ReleasedToOnDutyUnitIds,
+            @event = "resqtrack:report"
+        });
     }
 
     [HttpPost("incidents/{id:guid}/telemetry-beacon")]

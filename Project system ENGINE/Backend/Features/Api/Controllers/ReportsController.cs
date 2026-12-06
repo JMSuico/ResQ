@@ -121,6 +121,18 @@ public class ReportsController(
         return Ok(await reportService.GetReportEvidencesAsync(id, ct));
     }
 
+    [HttpGet("{id:guid}/dispatched-units")]
+    public async Task<IActionResult> GetDispatchedUnitsAsync(Guid id, CancellationToken ct)
+    {
+        if (HttpContext?.Items["UserRole"] is not UserRole)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only view dispatched units of reports you have access to." });
+
+        return Ok(await reportService.GetDispatchedUnitsAsync(id, ct));
+    }
+
     [HttpPost("{id:guid}/evidences")]
     public async Task<IActionResult> AddReportEvidenceAsync(Guid id, [FromBody] CreateReportEvidenceRequest request, CancellationToken ct) =>
         !IsAuthorizedResponderOrAdmin()
@@ -267,6 +279,22 @@ public class ReportsController(
             { Result: var result } => Ok(result)
         };
     }
+
+    [HttpPut("{id:guid}/investigation-status")]
+    public async Task<IActionResult> UpdateInvestigationStatusAsync(
+        Guid id,
+        [FromBody] UpdateInvestigationStatusRequest request,
+        CancellationToken ct) =>
+        !IsAuthorizedAdmin()
+            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may update investigation status." })
+            : !Enum.IsDefined(request.InvestigationStatus)
+                ? BadRequest(new { message = "Invalid investigation status value." })
+                : await reportService.UpdateInvestigationStatusAsync(id, CurrentUserId, request, ct) switch
+                {
+                    { NotFound: true, Error: var err } => NotFound(new { message = err }),
+                    { Success: false, Error: var err } => BadRequest(new { message = err }),
+                    { Report: var report } => Ok(new { message = "Investigation status updated successfully.", report, @event = "resqtrack:report" })
+                };
 
     private async Task<(ResponderUnitType Unit, string? Name)> ResolveCallerIdentityAsync(CancellationToken ct)
     {

@@ -95,3 +95,18 @@ public enum ResponderVisibilityScope
     FireAndPnp = 6,
     AllResponders = 7
 }
+
+public enum InvestigationStatus
+{
+    Unspecified = 0,
+    OngoingInvestigation = 10,
+    OpenInvestigation = 11,
+    PreliminaryInvestigation = 12,
+    InactiveColdCase = 13,
+    ActiveCase = 20,
+    PendingCase = 21,
+    ClosedCase = 30,
+    ResolvedCase = 31,
+    SolvedCleared = 32,
+    DismissedArchived = 33
+}

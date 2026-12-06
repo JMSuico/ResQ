@@ -28,7 +28,8 @@ import {
   Plus,
   Minus,
   Crosshair,
-  Map as MapIcon
+  Map as MapIcon,
+  SlidersHorizontal
 } from 'lucide-react';
 import {
   RADAR_POINTER_CATEGORIES,
@@ -55,14 +56,24 @@ import { ImageLightboxModal, LightboxMediaItem } from './ImageLightboxModal';
 import { AuthenticatedImage } from './AuthenticatedImage';
 import { DeployRespondersModal } from './DeployRespondersModal';
 import { ResponderClosureEvidenceModal } from './ResponderClosureEvidenceModal';
-import { ReportItem, TaggedColleagueItem } from '@/Endpoints/reportsApi';
-import { DutyUnit } from '@/Endpoints/responderOpsApi';
+import {
+  ReportItem,
+  TaggedColleagueItem,
+  DispatchedUnitSummary,
+  getReportDispatchedUnits
+} from '@/Endpoints/reportsApi';
+import {
+  DutyUnit,
+  DispatchRequestRecord,
+  getDispatchRequests
+} from '@/Endpoints/responderOpsApi';
 import {
   calculateHaversineDistanceKm,
   calculateDynamicEtaMinutes
 } from '@/Libs/Map/mapAccuracy';
 import {
   isRawCoordinateLabel,
+  isStaleOrGenericAddressForCoords,
   resolveStreetAddressSync,
   resolveStreetAddressAsync
 } from '@/Libs/Map/addressResolver';
@@ -100,6 +111,7 @@ export interface IncidentPinData {
   description?: string;
   allocatedUnitId?: string | null;
   allocatedUnitCode?: string | null;
+  dispatchedUnits?: DispatchedUnitSummary[];
   displayPrefix?: string;
   isFixture?: boolean;
   rawReportedAt?: string | number | null;
@@ -138,6 +150,7 @@ export interface MapMarker {
   gpsAccuracyMeters?: number;
   allocatedUnitId?: string | null;
   allocatedUnitCode?: string | null;
+  dispatchedUnits?: DispatchedUnitSummary[];
   visibilityScope?: string | null;
   involvedAgencies?: string[];
   isOwnReport?: boolean;
@@ -160,7 +173,9 @@ export interface SatelliteCommandMapProps {
   selectedIncidentId?: string | null;
   onSelectIncident?: (incident: IncidentPinData) => void;
   onRequestDeploy?: (incident: IncidentPinData) => void;
+  onModifyDeploy?: (incident: IncidentPinData) => void;
   onOpenClosureEvidence?: (incident: IncidentPinData) => void;
+  dispatchRequests?: DispatchRequestRecord[];
   onExpandMap?: () => void;
   isExpanded?: boolean;
   onToggleExpand?: () => void;
@@ -205,8 +220,176 @@ const computePinLifecycle = (
 const toCoordKey = (lat: number, lng: number): string =>
   `${lat.toFixed(4)},${lng.toFixed(4)}`;
 
+const resolveCoordinateStreetAddress = (
+  inc: Pick<IncidentPinData, 'lat' | 'lng' | 'locationLabel' | 'place' | 'isFixture'>,
+  resolvedByCoord: Record<string, string>
+): string => {
+  const lat = Number(inc.lat);
+  const lng = Number(inc.lng);
+  const key = toCoordKey(lat, lng);
+  const cachedAsync = resolvedByCoord[key];
+  const validCachedAsync =
+    cachedAsync &&
+    !isRawCoordinateLabel(cachedAsync) &&
+    !isStaleOrGenericAddressForCoords(cachedAsync, lat, lng)
+      ? cachedAsync
+      : null;
+
+  const isLabelStaleOrRaw =
+    !inc.locationLabel ||
+    isRawCoordinateLabel(inc.locationLabel) ||
+    isStaleOrGenericAddressForCoords(inc.locationLabel, lat, lng);
+
+  if ((isLabelStaleOrRaw || inc.isFixture) && validCachedAsync) {
+    return validCachedAsync;
+  }
+
+  if (!isLabelStaleOrRaw && inc.locationLabel) {
+    return inc.locationLabel;
+  }
+
+  if (
+    inc.place &&
+    !isRawCoordinateLabel(inc.place) &&
+    !isStaleOrGenericAddressForCoords(inc.place, lat, lng)
+  ) {
+    return inc.place;
+  }
+
+  return resolveStreetAddressSync(lat, lng);
+};
+
 const normalizeIncidentId = (id: string): string =>
   id.replace(/^(my-report-|community-report-)/i, '');
+
+const TERMINAL_DISPATCH_STATUSES = new Set([
+  'CANCELLED',
+  'CANCELED',
+  'DECLINED',
+  'CLOSED'
+]);
+
+const ACTIVE_DISPATCH_RECORD_STATUSES = new Set([
+  'TO BE DEPLOYED',
+  'DEPLOY',
+  'RESPONDED'
+]);
+
+const ACTIVE_INCIDENT_DISPATCH_STATUSES = new Set([
+  'allocated',
+  'dispatched',
+  'enroute',
+  'en_route',
+  'onscene',
+  'on_scene',
+  'responded'
+]);
+
+const isTerminalDispatchStatus = (status?: string | null): boolean =>
+  TERMINAL_DISPATCH_STATUSES.has((status || '').trim().toUpperCase());
+
+const normalizeDispatchedAgency = (agency?: string | null, fallbackCode?: string | null): string => {
+  const upper = (agency || '').trim().toUpperCase();
+  if (upper === 'BFP') return 'FIRE';
+  if (upper) return upper;
+  const codeUpper = (fallbackCode || '').trim().toUpperCase();
+  if (codeUpper.startsWith('RHU') || codeUpper.startsWith('MED')) return 'RHU';
+  if (codeUpper.startsWith('PNP') || codeUpper.startsWith('POL')) return 'PNP';
+  if (codeUpper.startsWith('FIRE') || codeUpper.startsWith('BFP')) return 'FIRE';
+  if (codeUpper.startsWith('LDRRMO') || codeUpper.startsWith('RES')) return 'LDRRMO';
+  return 'UNIT';
+};
+
+const computeActiveDispatchedUnitsForPointer = (
+  pointer: IncidentPinData,
+  effectiveDispatchRequests: DispatchRequestRecord[]
+): DispatchedUnitSummary[] => {
+  const cleanPointerId = normalizeIncidentId(pointer.id);
+  const byKey = new Map<string, DispatchedUnitSummary>();
+
+  (pointer.dispatchedUnits || []).forEach((unit) => {
+    if (isTerminalDispatchStatus(unit.dispatchStatus)) return;
+    const key = (unit.unitId || unit.unitCode || '').trim().toUpperCase();
+    if (!key) return;
+    byKey.set(key, {
+      ...unit,
+      agency: normalizeDispatchedAgency(unit.agency, unit.unitCode)
+    });
+  });
+
+  effectiveDispatchRequests.forEach((req) => {
+    const reqIncId = normalizeIncidentId(req.incidentId || '');
+    const reqCodeId = normalizeIncidentId(req.incidentCode || '');
+    if (reqIncId !== cleanPointerId && reqCodeId !== cleanPointerId) return;
+
+    const statusUpper = (req.status || '').trim().toUpperCase();
+    if (isTerminalDispatchStatus(statusUpper)) return;
+    const isActiveRecord =
+      ACTIVE_DISPATCH_RECORD_STATUSES.has(statusUpper) ||
+      statusUpper !== 'PENDING' ||
+      req.direction === 'ADMIN_ORDER';
+    if (!isActiveRecord) return;
+
+    const unitId = (req.allocatedUnitId || req.responderId || req.targetUnit || req.id || '').trim();
+    const unitCode = (req.targetUnit || req.responderName || unitId || 'UNIT').trim();
+    const keyById = unitId.toUpperCase();
+    const keyByCode = unitCode.toUpperCase();
+    if (!keyById || byKey.has(keyById) || byKey.has(keyByCode)) return;
+
+    byKey.set(keyById, {
+      unitId,
+      unitCode,
+      unitName: req.responderName || unitCode,
+      agency: normalizeDispatchedAgency(undefined, unitCode),
+      unitStatus: 'Dispatched',
+      dispatchRequestId: req.id,
+      dispatchRequestCode: req.incidentCode,
+      dispatchStatus: req.status,
+      isPrimary: byKey.size === 0,
+      dispatchedAtUtc: req.requestedAt
+    });
+  });
+
+  if (byKey.size === 0 && (pointer.allocatedUnitId || pointer.allocatedUnitCode)) {
+    const fallbackId = (pointer.allocatedUnitId || pointer.allocatedUnitCode || 'UNIT').trim();
+    const fallbackCode = (pointer.allocatedUnitCode || fallbackId).trim();
+    byKey.set(fallbackId.toUpperCase(), {
+      unitId: fallbackId,
+      unitCode: fallbackCode,
+      unitName: fallbackCode,
+      agency: normalizeDispatchedAgency(pointer.recommendedAgency, fallbackCode),
+      unitStatus: 'Dispatched',
+      dispatchStatus: 'DEPLOY',
+      isPrimary: true
+    });
+  }
+
+  return Array.from(byKey.values());
+};
+
+const isIncidentDispatched = (
+  pointer: IncidentPinData,
+  effectiveDispatchRequests: DispatchRequestRecord[],
+  precomputedUnits?: DispatchedUnitSummary[]
+): boolean => {
+  const activeUnits =
+    precomputedUnits ?? computeActiveDispatchedUnitsForPointer(pointer, effectiveDispatchRequests);
+  if (activeUnits.length > 0) return true;
+  if (pointer.allocatedUnitId || pointer.allocatedUnitCode) return true;
+  const statusLower = (pointer.status || '').trim().toLowerCase();
+  return ACTIVE_INCIDENT_DISPATCH_STATUSES.has(statusLower);
+};
+
+const summarizeDispatchedAgencies = (
+  units: DispatchedUnitSummary[]
+): Array<{ agency: string; count: number }> => {
+  const counts = new Map<string, number>();
+  units.forEach((u) => {
+    const ag = normalizeDispatchedAgency(u.agency, u.unitCode);
+    counts.set(ag, (counts.get(ag) || 0) + 1);
+  });
+  return Array.from(counts.entries()).map(([agency, count]) => ({ agency, count }));
+};
 
 const normalizeIncidentForAction = (inc: IncidentPinData): IncidentPinData => {
   const cleanId = normalizeIncidentId(inc.id);
@@ -298,7 +481,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   selectedIncidentId,
   onSelectIncident,
   onRequestDeploy,
+  onModifyDeploy,
   onOpenClosureEvidence,
+  dispatchRequests: dispatchRequestsProp,
   onExpandMap,
   isExpanded,
   onToggleExpand,
@@ -346,9 +531,18 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const [lightboxOpen, setLightboxOpen] = useState<boolean>(false);
   const [calloutPoint, setCalloutPoint] = useState<{ x: number; y: number } | null>(null);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState<boolean>(false);
+  const [deployModalMode, setDeployModalMode] = useState<'deploy' | 'modify'>('deploy');
   const [deployTargetIncident, setDeployTargetIncident] = useState<IncidentPinData | null>(null);
   const [closureTargetIncident, setClosureTargetIncident] = useState<IncidentPinData | null>(null);
   const [resolvedAddressesByCoord, setResolvedAddressesByCoord] = useState<Record<string, string>>({});
+  const [internalDispatchRequests, setInternalDispatchRequests] = useState<DispatchRequestRecord[]>([]);
+  const [hydratedDispatchedByReportId, setHydratedDispatchedByReportId] = useState<
+    Record<string, DispatchedUnitSummary[]>
+  >({});
+  const [localPinOverrideById, setLocalPinOverrideById] = useState<
+    Record<string, Partial<IncidentPinData>>
+  >({});
+  const requestedDispatchedIdsRef = useRef<Set<string>>(new Set());
 
   const isCivilianViewer = useMemo(
     () => (roleFilter || '').trim().toLowerCase() === 'civilian',
@@ -369,6 +563,72 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
   const { isMobile, isTablet } = useFluidResposiveness();
   const effectiveExpanded = isExpanded !== undefined ? isExpanded : isExpandedFullscreen;
+  const effectiveDispatchRequests =
+    dispatchRequestsProp !== undefined ? dispatchRequestsProp : internalDispatchRequests;
+
+  // Fetch active dispatch requests internally if parent didn't pass dispatchRequests prop
+  useEffect(() => {
+    if (isCivilianViewer) return;
+    let isMounted = true;
+
+    const refreshDispatchTelemetry = () => {
+      if (dispatchRequestsProp === undefined) {
+        getDispatchRequests()
+          .then((records) => {
+            if (isMounted) {
+              setInternalDispatchRequests(Array.isArray(records) ? records : []);
+            }
+          })
+          .catch(() => {
+            // Non-blocking fallback
+          });
+      }
+
+      const currentActive = activePointerRef.current;
+      if (currentActive && !currentActive.isFixture) {
+        const cleanId = normalizeIncidentId(currentActive.id);
+        requestedDispatchedIdsRef.current.add(cleanId);
+        getReportDispatchedUnits(cleanId)
+          .then((units) => {
+            if (isMounted && Array.isArray(units)) {
+              setHydratedDispatchedByReportId((prev) => ({
+                ...prev,
+                [cleanId]: units
+              }));
+            }
+          })
+          .catch(() => {
+            // Non-blocking fallback
+          });
+      }
+    };
+
+    if (dispatchRequestsProp === undefined) {
+      getDispatchRequests()
+        .then((records) => {
+          if (isMounted) {
+            setInternalDispatchRequests(Array.isArray(records) ? records : []);
+          }
+        })
+        .catch(() => {
+          // Non-blocking fallback
+        });
+    }
+
+    const handleRealtimeEvent = () => {
+      requestedDispatchedIdsRef.current.clear();
+      refreshDispatchTelemetry();
+    };
+
+    window.addEventListener('resqtrack:report', handleRealtimeEvent);
+    window.addEventListener('resqtrack:notification', handleRealtimeEvent);
+
+    return () => {
+      isMounted = false;
+      window.removeEventListener('resqtrack:report', handleRealtimeEvent);
+      window.removeEventListener('resqtrack:notification', handleRealtimeEvent);
+    };
+  }, [dispatchRequestsProp, isCivilianViewer]);
 
   // Real-time calculation of callout pixel position anchored to active pointer with requestAnimationFrame throttling
   const updateCalloutPosition = useCallback(() => {
@@ -554,20 +814,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   }, [responders, markers]);
 
   const getExtractedStreetAddress = useCallback(
-    (inc: Pick<IncidentPinData, 'lat' | 'lng' | 'locationLabel' | 'place'>): string => {
-      if (inc.locationLabel && !isRawCoordinateLabel(inc.locationLabel)) {
-        return inc.locationLabel;
-      }
-      const key = toCoordKey(inc.lat, inc.lng);
-      const cachedAsync = resolvedAddressesByCoord[key];
-      if (cachedAsync && !isRawCoordinateLabel(cachedAsync)) {
-        return cachedAsync;
-      }
-      if (inc.place && !isRawCoordinateLabel(inc.place)) {
-        return inc.place;
-      }
-      return resolveStreetAddressSync(inc.lat, inc.lng);
-    },
+    (inc: Pick<IncidentPinData, 'lat' | 'lng' | 'locationLabel' | 'place' | 'isFixture'>): string =>
+      resolveCoordinateStreetAddress(inc, resolvedAddressesByCoord),
     [resolvedAddressesByCoord]
   );
 
@@ -584,12 +832,16 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           ...inc,
           lat,
           lng,
-          place:
-            inc.locationLabel && !isRawCoordinateLabel(inc.locationLabel)
-              ? inc.locationLabel
-              : inc.place && !isRawCoordinateLabel(inc.place)
-              ? inc.place
-              : resolveStreetAddressSync(lat, lng)
+          place: resolveCoordinateStreetAddress(
+            {
+              lat,
+              lng,
+              locationLabel: inc.locationLabel,
+              place: inc.place,
+              isFixture: inc.isFixture
+            },
+            resolvedAddressesByCoord
+          )
         });
       });
 
@@ -600,10 +852,17 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           const lng = Number(m.lng);
           if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return;
 
-          const extractedPlace =
-            m.locationLabel && !isRawCoordinateLabel(m.locationLabel)
-              ? m.locationLabel
-              : resolveStreetAddressSync(lat, lng);
+          const isFixture = m.type === 'fixture';
+          const extractedPlace = resolveCoordinateStreetAddress(
+            {
+              lat,
+              lng,
+              locationLabel: m.locationLabel,
+              place: '',
+              isFixture
+            },
+            resolvedAddressesByCoord
+          );
 
           combined.push({
             id: m.id,
@@ -636,8 +895,9 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             description: m.description,
             allocatedUnitId: m.allocatedUnitId,
             allocatedUnitCode: m.allocatedUnitCode,
+            dispatchedUnits: m.dispatchedUnits,
             displayPrefix: m.displayPrefix,
-            isFixture: m.type === 'fixture',
+            isFixture,
             visibilityScope: m.visibilityScope,
             involvedAgencies: m.involvedAgencies,
             isOwnReport: m.isOwnReport
@@ -667,8 +927,20 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
               })
             : RADAR_POINTER_CATEGORIES[index % RADAR_POINTER_CATEGORIES.length];
 
+        const cleanId = normalizeIncidentId(inc.id);
+        const hydratedUnits = hydratedDispatchedByReportId[cleanId];
+        const pinOverride = localPinOverrideById[cleanId];
+        const mergedDispatchedUnits =
+          pinOverride?.dispatchedUnits !== undefined
+            ? pinOverride.dispatchedUnits
+            : hydratedUnits !== undefined
+            ? hydratedUnits
+            : inc.dispatchedUnits;
+
         return {
           ...inc,
+          ...pinOverride,
+          dispatchedUnits: mergedDispatchedUnits,
           ipAddress: inc.ipAddress,
           evidenceUrl: inc.evidenceUrl,
           rawReportedAt: inc.rawReportedAt ?? inc.reportedAt ?? null,
@@ -676,7 +948,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           categoryMeta: explicitMatch
         };
       });
-    }, [incidents, markers]);
+    }, [incidents, markers, resolvedAddressesByCoord, hydratedDispatchedByReportId, localPinOverrideById]);
 
   // Immediately remove solved/closed incidents and enforce strict visibility scope per viewer role
   const visibleIncidents = useMemo(() => {
@@ -713,18 +985,41 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   useEffect(() => {
     let isCancelled = false;
     visibleIncidents.forEach((inc) => {
-      if (inc.locationLabel && !isRawCoordinateLabel(inc.locationLabel)) return;
+      const needsAsyncResolution =
+        !inc.locationLabel ||
+        isRawCoordinateLabel(inc.locationLabel) ||
+        isStaleOrGenericAddressForCoords(inc.locationLabel, inc.lat, inc.lng) ||
+        Boolean(inc.isFixture);
+      if (!needsAsyncResolution) return;
+
       const key = toCoordKey(inc.lat, inc.lng);
-      if (resolvedAddressesByCoord[key] || requestedGeocodeKeysRef.current.has(key)) return;
+      const cached = resolvedAddressesByCoord[key];
+      if (
+        (cached &&
+          !isRawCoordinateLabel(cached) &&
+          !isStaleOrGenericAddressForCoords(cached, inc.lat, inc.lng)) ||
+        requestedGeocodeKeysRef.current.has(key)
+      ) {
+        return;
+      }
       requestedGeocodeKeysRef.current.add(key);
 
-      void resolveStreetAddressAsync(inc.lat, inc.lng).then((resolved) => {
-        if (!isCancelled && resolved && !isRawCoordinateLabel(resolved)) {
-          setResolvedAddressesByCoord((prev) =>
-            prev[key] === resolved ? prev : { ...prev, [key]: resolved }
-          );
-        }
-      });
+      void resolveStreetAddressAsync(inc.lat, inc.lng)
+        .then((resolved) => {
+          if (
+            !isCancelled &&
+            resolved &&
+            !isRawCoordinateLabel(resolved) &&
+            !isStaleOrGenericAddressForCoords(resolved, inc.lat, inc.lng)
+          ) {
+            setResolvedAddressesByCoord((prev) =>
+              prev[key] === resolved ? prev : { ...prev, [key]: resolved }
+            );
+          }
+        })
+        .catch(() => {
+          // Ignore transient reverse-geocoding errors; sync corridor address remains active
+        });
     });
 
     return () => {
@@ -1233,7 +1528,10 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         closedIncidentIdRef.current = null;
         setActivePointer(latestInc);
         smoothlyFocusIncidentRef.current(latestInc, true);
-        onSelectIncidentRef.current?.(latestInc);
+        onSelectIncidentRef.current?.({
+          ...latestInc,
+          locationLabel: latestInc.place
+        });
       });
 
       markersLayer.addLayer(marker);
@@ -1529,8 +1827,24 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     }
   };
 
+  const buildSyncedIncidentForAction = useCallback(
+    (inc: IncidentPinData): IncidentPinData => {
+      const latest =
+        latestIncidentByIdRef.current.get(inc.id) ||
+        visibleIncidents.find((i) => normalizeIncidentId(i.id) === normalizeIncidentId(inc.id)) ||
+        inc;
+      const resolvedPlace = getExtractedStreetAddress(latest);
+      return normalizeIncidentForAction({
+        ...latest,
+        place: resolvedPlace,
+        locationLabel: resolvedPlace
+      });
+    },
+    [visibleIncidents, getExtractedStreetAddress]
+  );
+
   const handleOpenClosureEvidenceClick = (inc: IncidentPinData) => {
-    const cleanInc = normalizeIncidentForAction(inc);
+    const cleanInc = buildSyncedIncidentForAction(inc);
     if (onOpenClosureEvidence) {
       onOpenClosureEvidence(cleanInc);
     } else {
@@ -1539,15 +1853,38 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   };
 
   const handleRequestDeployClick = (inc: IncidentPinData) => {
-    const cleanInc = normalizeIncidentForAction(inc);
+    const cleanInc = buildSyncedIncidentForAction(inc);
     if (onRequestDeploy) {
       onRequestDeploy(cleanInc);
     } else {
       // In-place modal deployment without navigation or session drop
       setDeployTargetIncident(cleanInc);
+      setDeployModalMode('deploy');
       setIsDeployModalOpen(true);
     }
   };
+
+  const handleModifyDeployClick = (inc: IncidentPinData) => {
+    const cleanInc = buildSyncedIncidentForAction(inc);
+    if (onModifyDeploy) {
+      onModifyDeploy(cleanInc);
+    } else {
+      setDeployTargetIncident(cleanInc);
+      setDeployModalMode('modify');
+      setIsDeployModalOpen(true);
+    }
+  };
+
+  const reactiveDeployIncident = useMemo(() => {
+    if (!deployTargetIncident) return null;
+    return buildSyncedIncidentForAction(deployTargetIncident);
+  }, [deployTargetIncident, buildSyncedIncidentForAction]);
+
+  const reactiveClosureReportItem = useMemo(() => {
+    if (!closureTargetIncident) return null;
+    const synced = buildSyncedIncidentForAction(closureTargetIncident);
+    return buildFallbackReportItem(synced, synced.place);
+  }, [closureTargetIncident, buildSyncedIncidentForAction]);
 
   const resolvedActivePointer = activePointer
     ? visibleIncidents.find((i) => i.id === activePointer.id) || null
@@ -1585,9 +1922,63 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     : null;
 
   const activeIsWorkingProgress = Boolean(activeLifecycle?.isWorkingProgress);
-  const activeDisplayPlace = resolvedActivePointer
+  const activePointerAddress = resolvedActivePointer
     ? getExtractedStreetAddress(resolvedActivePointer)
     : 'Katipunan, Zamboanga del Norte';
+
+  // Non-blocking hydration of exact multi-unit dispatched list when pointer opens
+  useEffect(() => {
+    if (
+      !resolvedActivePointer ||
+      isCivilianViewer ||
+      resolvedActivePointer.isFixture ||
+      (resolvedActivePointer.dispatchedUnits && resolvedActivePointer.dispatchedUnits.length > 0)
+    ) {
+      return;
+    }
+    const cleanId = normalizeIncidentId(resolvedActivePointer.id);
+    if (!cleanId || requestedDispatchedIdsRef.current.has(cleanId)) return;
+    requestedDispatchedIdsRef.current.add(cleanId);
+
+    let cancelled = false;
+    getReportDispatchedUnits(cleanId)
+      .then((units) => {
+        if (!cancelled && Array.isArray(units)) {
+          setHydratedDispatchedByReportId((prev) => ({
+            ...prev,
+            [cleanId]: units
+          }));
+        }
+      })
+      .catch(() => {
+        // Non-blocking fallback
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedActivePointer, isCivilianViewer]);
+
+  const activeDispatchedUnits = useMemo(
+    () =>
+      resolvedActivePointer
+        ? computeActiveDispatchedUnitsForPointer(resolvedActivePointer, effectiveDispatchRequests)
+        : [],
+    [resolvedActivePointer, effectiveDispatchRequests]
+  );
+
+  const activeDispatchedAgencies = useMemo(
+    () => summarizeDispatchedAgencies(activeDispatchedUnits),
+    [activeDispatchedUnits]
+  );
+
+  const activePointerIsDispatched = useMemo(
+    () =>
+      resolvedActivePointer
+        ? isIncidentDispatched(resolvedActivePointer, effectiveDispatchRequests, activeDispatchedUnits)
+        : false,
+    [resolvedActivePointer, effectiveDispatchRequests, activeDispatchedUnits]
+  );
 
   const containerW = mapContainerRef.current?.clientWidth || 700;
   const containerH = mapContainerRef.current?.clientHeight || 500;
@@ -2213,7 +2604,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                     <span>STREET ADDRESS</span>
                   </div>
                   <div className="font-semibold text-[#3B1722] mt-0.5 leading-snug text-xs">
-                    {activeDisplayPlace}
+                    {activePointerAddress}
                   </div>
                 </div>
                 {!isCivilianViewer && (
@@ -2270,14 +2661,79 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                     </button>
 
                     {(!isViewerMedic || activeCategoryMeta.isMedicAllowed) ? (
-                      <button
-                        type="button"
-                        onClick={() => handleRequestDeployClick(resolvedActivePointer)}
-                        className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
-                      >
-                        <Send className="w-3.5 h-3.5" />
-                        <span>DISPATCH UNIT</span>
-                      </button>
+                      activePointerIsDispatched ? (
+                        <div className="flex flex-col gap-1.5">
+                          {activeDispatchedUnits.length > 0 && (
+                            <div className="p-2 rounded-xl bg-emerald-50/90 border border-emerald-300 space-y-1">
+                              <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                <span className="text-[11px] font-mono font-extrabold uppercase text-emerald-900">
+                                  Deployed Units ({activeDispatchedUnits.length})
+                                </span>
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {activeDispatchedAgencies.map((item) => (
+                                    <span
+                                      key={item.agency}
+                                      className="px-1.5 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900 font-mono font-extrabold text-[11px]"
+                                    >
+                                      {item.count} {item.agency}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {activeDispatchedUnits.slice(0, 4).map((unit) => (
+                                  <span
+                                    key={unit.unitId || unit.unitCode}
+                                    className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-mono font-bold text-[11px]"
+                                  >
+                                    {unit.unitCode}
+                                  </span>
+                                ))}
+                                {activeDispatchedUnits.length > 4 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 font-mono font-extrabold text-[11px]">
+                                    +{activeDispatchedUnits.length - 4}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled
+                            aria-disabled="true"
+                            className="w-full py-2 px-3 rounded-xl bg-emerald-100 text-emerald-900 font-extrabold text-xs uppercase tracking-wider border border-emerald-400/80 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-90"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                            <Lock className="w-3.5 h-3.5 text-emerald-700" />
+                            <span>ALREADY DISPATCHED</span>
+                          </button>
+
+                          {!isViewerMedic && (
+                            <button
+                              type="button"
+                              onClick={() => handleModifyDeployClick(resolvedActivePointer)}
+                              className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                              <span>
+                                {activeDispatchedUnits.length > 0
+                                  ? `MODIFY DEPLOY (${activeDispatchedUnits.length})`
+                                  : 'MODIFY DEPLOY'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleRequestDeployClick(resolvedActivePointer)}
+                          className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>DISPATCH UNIT</span>
+                        </button>
+                      )
                     ) : (
                       <div className="w-full py-1.5 px-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-xs font-mono font-bold flex items-center justify-center gap-1.5 text-center">
                         <Lock className="w-3.5 h-3.5 flex-shrink-0 text-amber-800" />
@@ -2492,16 +2948,104 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           setIsDeployModalOpen(false);
           setDeployTargetIncident(null);
         }}
-        incident={deployTargetIncident}
+        incident={reactiveDeployIncident}
         rosterProp={responders as unknown as DutyUnit[]}
+        mode={deployModalMode}
         onDeploySuccess={(unit, inc) => {
+          const cleanId = normalizeIncidentId(inc.id);
+          const nextUnits = inc.dispatchedUnits || [
+            {
+              unitId: unit.id,
+              unitCode: unit.unitCode,
+              unitName: unit.unitName || unit.unitCode,
+              agency: normalizeDispatchedAgency(unit.agency, unit.unitCode),
+              unitStatus: 'Dispatched',
+              dispatchStatus: 'TO BE DEPLOYED',
+              isPrimary: true
+            }
+          ];
+          setHydratedDispatchedByReportId((prev) => ({
+            ...prev,
+            [cleanId]: nextUnits
+          }));
+          setLocalPinOverrideById((prev) => ({
+            ...prev,
+            [cleanId]: {
+              status: inc.status || 'Allocated',
+              allocatedUnitCode: inc.allocatedUnitCode ?? unit.unitCode,
+              allocatedUnitId: inc.allocatedUnitId ?? unit.id,
+              dispatchedUnits: nextUnits
+            }
+          }));
           setActivePointer((prev) =>
-            prev && normalizeIncidentId(prev.id) === normalizeIncidentId(inc.id)
+            prev && normalizeIncidentId(prev.id) === cleanId
               ? {
                   ...prev,
-                  status: 'Allocated',
-                  allocatedUnitCode: unit.unitCode,
-                  allocatedUnitId: unit.id
+                  status: inc.status || 'Allocated',
+                  allocatedUnitCode: inc.allocatedUnitCode ?? unit.unitCode,
+                  allocatedUnitId: inc.allocatedUnitId ?? unit.id,
+                  dispatchedUnits: nextUnits
+                }
+              : prev
+          );
+        }}
+        onModifySuccess={(inc, remainingCount) => {
+          const cleanId = normalizeIncidentId(inc.id);
+          const nextUnits = inc.dispatchedUnits || [];
+          const nextStatus =
+            remainingCount > 0 ? inc.status || 'Allocated' : inc.status || 'Verified';
+          const nextAllocId = remainingCount > 0 ? inc.allocatedUnitId ?? null : null;
+          const nextAllocCode = remainingCount > 0 ? inc.allocatedUnitCode ?? null : null;
+
+          setHydratedDispatchedByReportId((prev) => ({
+            ...prev,
+            [cleanId]: nextUnits
+          }));
+          setLocalPinOverrideById((prev) => ({
+            ...prev,
+            [cleanId]: {
+              status: nextStatus,
+              allocatedUnitId: nextAllocId,
+              allocatedUnitCode: nextAllocCode,
+              dispatchedUnits: nextUnits
+            }
+          }));
+
+          if (dispatchRequestsProp === undefined) {
+            const activeUnitIds = new Set(nextUnits.map((u) => u.unitId.trim().toUpperCase()));
+            const activeUnitCodes = new Set(
+              nextUnits.map((u) => (u.unitCode || '').trim().toUpperCase()).filter(Boolean)
+            );
+            setInternalDispatchRequests((prev) =>
+              prev.map((rec) => {
+                const sameInc =
+                  normalizeIncidentId(rec.incidentId) === cleanId ||
+                  normalizeIncidentId(rec.incidentCode) === cleanId;
+                if (!sameInc) return rec;
+                const recId = (rec.allocatedUnitId || rec.responderId || '').trim().toUpperCase();
+                const recCode = (rec.targetUnit || '').trim().toUpperCase();
+                const stillActive =
+                  (recId && activeUnitIds.has(recId)) || (recCode && activeUnitCodes.has(recCode));
+                return stillActive ? rec : { ...rec, status: 'DECLINED' };
+              })
+            );
+            getDispatchRequests()
+              .then((records) => {
+                setInternalDispatchRequests(Array.isArray(records) ? records : []);
+              })
+              .catch(() => {
+                // Non-blocking fallback
+              });
+          }
+
+          setActivePointer((prev) =>
+            prev && normalizeIncidentId(prev.id) === cleanId
+              ? {
+                  ...prev,
+                  status: nextStatus,
+                  allocatedUnitId: nextAllocId,
+                  allocatedUnitCode: nextAllocCode,
+                  dispatchedUnits: nextUnits
                 }
               : prev
           );
@@ -2512,14 +3056,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       <ResponderClosureEvidenceModal
         isOpen={Boolean(closureTargetIncident)}
         onClose={() => setClosureTargetIncident(null)}
-        incident={
-          closureTargetIncident
-            ? buildFallbackReportItem(
-                closureTargetIncident,
-                getExtractedStreetAddress(closureTargetIncident)
-              )
-            : null
-        }
+        incident={reactiveClosureReportItem}
         responderUnit={roleFilter}
         onSubmitted={(result) => {
           if (!result.report) return;

@@ -33,7 +33,9 @@ public class ClaudeAutoDispatchResponderStrategy(
 
     public string StrategyKey => "ClaudeStandbyAutoDispatchResponders";
 
-    private sealed record ReportDispatchAllocationRow(Guid? AllocatedUnitId, string? AllocatedUnitCode);
+    private sealed record ReportDispatchAllocationRow(Guid ReportId, Guid? AllocatedUnitId, string? AllocatedUnitCode);
+
+    private sealed record ActiveDispatchAllocationRow(Guid IncidentId, Guid AllocatedUnitId);
 
     public async Task<StandbyAutoDispatchResult> SelectAndDispatchOptimalUnitAsync(
         StandbyAutoDispatchRequest request,
@@ -43,8 +45,18 @@ public class ClaudeAutoDispatchResponderStrategy(
         var reportAllocations = await db.Reports
             .AsNoTracking()
             .Where(r => r.AllocatedUnitId != null || r.AllocatedUnitCode != null)
-            .Select(r => new ReportDispatchAllocationRow(r.AllocatedUnitId, r.AllocatedUnitCode))
+            .Select(r => new ReportDispatchAllocationRow(r.Id, r.AllocatedUnitId, r.AllocatedUnitCode))
             .ToListAsync(ct);
+
+        var activeDispatchAllocations = (await db.DispatchRequests
+            .AsNoTracking()
+            .Where(d => d.IncidentId != null && d.AllocatedUnitId != null)
+            .Select(d => new { d.IncidentId, d.AllocatedUnitId, d.Status })
+            .ToListAsync(ct))
+            .Where(d => !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status))
+            .Select(d => new ActiveDispatchAllocationRow(d.IncidentId!.Value, d.AllocatedUnitId!.Value))
+            .Distinct()
+            .ToList();
 
         HashSet<Guid> requestedUnitIdSet = (request.RequestedUnitIds ?? [])
             .Where(id => id != Guid.Empty)
@@ -61,7 +73,7 @@ public class ClaudeAutoDispatchResponderStrategy(
         var candidatePool = filteredUnits.Count > 0 ? filteredUnits : units;
 
         var scoredCandidates = candidatePool
-            .Select((unit, idx) => ScoreCandidateUnit(unit, idx + 1, request.IncidentLat, request.IncidentLng, reportAllocations))
+            .Select((unit, idx) => ScoreCandidateUnit(unit, idx + 1, request.IncidentLat, request.IncidentLng, reportAllocations, activeDispatchAllocations))
             .OrderByDescending(c => c.CompositeScore)
             .ThenByDescending(c => c.NeverChosenBefore)
             .ThenBy(c => c.DistanceKm)
@@ -90,51 +102,89 @@ public class ClaudeAutoDispatchResponderStrategy(
                 DateTime now = DateTime.UtcNow;
                 var primaryPair = activePairs[0];
 
+                List<DispatchRequestRecord> existingActiveDispatches = (await db.DispatchRequests
+                    .Where(d => d.IncidentId == targetReport.Id && d.AllocatedUnitId != null)
+                    .ToListAsync(ct))
+                    .Where(d => !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status))
+                    .ToList();
+
+                Dictionary<Guid, DispatchRequestRecord> existingDispatchByUnitId = existingActiveDispatches
+                    .Where(d => d.AllocatedUnitId.HasValue && d.AllocatedUnitId.Value != Guid.Empty)
+                    .GroupBy(d => d.AllocatedUnitId!.Value)
+                    .ToDictionary(g => g.Key, g => g.First());
+
+                HashSet<Guid> existingAllocatedUnitIds = existingDispatchByUnitId.Keys.ToHashSet();
+
                 Guid? prevUnitId = targetReport.AllocatedUnitId;
-                if (prevUnitId.HasValue && activePairs.All(p => p.Unit.Id != prevUnitId.Value))
+                bool prevHasActiveDispatch = prevUnitId.HasValue && existingAllocatedUnitIds.Contains(prevUnitId.Value);
+
+                if (prevUnitId.HasValue &&
+                    !prevHasActiveDispatch &&
+                    activePairs.All(p => p.Unit.Id != prevUnitId.Value))
                 {
                     var prevUnit = await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == prevUnitId.Value, ct);
-                    if (prevUnit != null && prevUnit.Status == DutyStatus.Dispatched)
+                    if (prevUnit != null &&
+                        prevUnit.Status == DutyStatus.Dispatched &&
+                        !await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, prevUnit.Id, targetReport.Id, ct))
                     {
                         prevUnit.Status = DutyStatus.OnDuty;
                         prevUnit.UpdatedAt = now;
                     }
                 }
 
-                targetReport.AllocatedUnitId = primaryPair.Unit.Id;
-                targetReport.AllocatedUnitCode = primaryPair.Unit.UnitCode;
-                targetReport.Status = ReportStatus.Allocated;
+                if (!targetReport.AllocatedUnitId.HasValue || !prevHasActiveDispatch)
+                {
+                    targetReport.AllocatedUnitId = primaryPair.Unit.Id;
+                    targetReport.AllocatedUnitCode = primaryPair.Unit.UnitCode;
+                }
+
+                if (targetReport.Status is ReportStatus.Reported or ReportStatus.Verified)
+                {
+                    targetReport.Status = ReportStatus.Allocated;
+                }
+
                 targetReport.VerifiedAt ??= now;
                 targetReport.RequiresManualVerification = false;
-
-                HashSet<string> existingTargetUnits = (await db.DispatchRequests
-                    .Where(d => d.IncidentId == targetReport.Id && d.Status != "DECLINED" && d.Status != "CLOSED")
-                    .Select(d => d.TargetUnit)
-                    .ToListAsync(ct))
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
                 dispatchedUnits = [];
                 ResponderAgencyMask dispatchedAgencyMask = targetReport.VisibilityScope != ResponderVisibilityScope.UnassignedOrAdminOnly
                     ? (ResponderAgencyMask)(int)targetReport.VisibilityScope
                     : ResponderAgencyMask.None;
+
+                foreach (Guid existingUnitId in existingAllocatedUnitIds)
+                {
+                    DutyUnit? existingUnit = units.FirstOrDefault(u => u.Id == existingUnitId)
+                        ?? await db.DutyUnits.AsNoTracking().FirstOrDefaultAsync(u => u.Id == existingUnitId, ct);
+                    if (existingUnit != null)
+                    {
+                        ResponderUnitType effectiveExistingAgency = existingUnit.Agency == ResponderUnitType.Security
+                            ? ResponderUnitType.PNP
+                            : existingUnit.Agency;
+                        dispatchedAgencyMask |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveExistingAgency);
+                    }
+                }
+
                 for (int i = 0; i < activePairs.Count; i++)
                 {
                     var (unitEntity, scoreDto) = activePairs[i];
                     unitEntity.Status = DutyStatus.Dispatched;
                     unitEntity.UpdatedAt = now;
-                    dispatchedAgencyMask |= unitEntity.Agency switch
-                    {
-                        ResponderUnitType.RHU => ResponderAgencyMask.Medic,
-                        ResponderUnitType.FIRE => ResponderAgencyMask.Fire,
-                        ResponderUnitType.PNP => ResponderAgencyMask.Pnp,
-                        _ => ResponderAgencyMask.None
-                    };
 
-                    string targetAgency = NormalizeCanonicalAgency(unitEntity.Agency);
+                    ResponderUnitType effectiveAgency = unitEntity.Agency == ResponderUnitType.Security
+                        ? ResponderUnitType.PNP
+                        : unitEntity.Agency;
+                    dispatchedAgencyMask |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+
+                    string targetAgency = DispatchAllocationHelper.NormalizeCanonicalAgency(effectiveAgency);
                     Guid? dispatchRequestId = null;
                     string? dispatchRequestCode = null;
 
-                    if (!existingTargetUnits.Contains(targetAgency))
+                    if (existingDispatchByUnitId.TryGetValue(unitEntity.Id, out DispatchRequestRecord? existingDispatch))
+                    {
+                        dispatchRequestId = existingDispatch.Id;
+                        dispatchRequestCode = existingDispatch.RequestCode;
+                    }
+                    else if (!existingAllocatedUnitIds.Contains(unitEntity.Id))
                     {
                         string requestCode = $"DSP-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}";
                         var dispatchRecord = new DispatchRequestRecord
@@ -172,7 +222,8 @@ public class ClaudeAutoDispatchResponderStrategy(
                         };
 
                         await db.DispatchRequests.AddAsync(dispatchRecord, ct);
-                        existingTargetUnits.Add(targetAgency);
+                        existingAllocatedUnitIds.Add(unitEntity.Id);
+                        existingDispatchByUnitId[unitEntity.Id] = dispatchRecord;
                         dispatchRequestId = dispatchRecord.Id;
                         dispatchRequestCode = dispatchRecord.RequestCode;
                     }
@@ -184,7 +235,7 @@ public class ClaudeAutoDispatchResponderStrategy(
                         AgencyType: unitEntity.Agency.ToString(),
                         DistanceKm: scoreDto.DistanceKm,
                         CompositeScore: scoreDto.CompositeScore,
-                        IsPrimary: i == 0,
+                        IsPrimary: targetReport.AllocatedUnitId == unitEntity.Id,
                         DispatchRequestId: dispatchRequestId,
                         DispatchRequestCode: dispatchRequestCode));
                 }
@@ -226,10 +277,11 @@ public class ClaudeAutoDispatchResponderStrategy(
         int responderUnitId,
         double incidentLat,
         double incidentLng,
-        IReadOnlyList<ReportDispatchAllocationRow> allReports)
+        IReadOnlyList<ReportDispatchAllocationRow> allReports,
+        IReadOnlyList<ActiveDispatchAllocationRow> activeDispatchAllocations)
     {
         double distanceKm = ComputeHaversineKm(incidentLat, incidentLng, unit.BaseLatitude, unit.BaseLongitude);
-        int historicalCount = CountHistoricalDispatches(unit, allReports);
+        int historicalCount = CountHistoricalDispatches(unit, allReports, activeDispatchAllocations);
         bool neverChosen = historicalCount == 0;
 
         double proximityScore = Math.Max(0.0, 100.0 * Math.Exp(-distanceKm / 8.0));
@@ -269,11 +321,21 @@ public class ClaudeAutoDispatchResponderStrategy(
             UnitId: unit.Id);
     }
 
-    private static int CountHistoricalDispatches(DutyUnit unit, IReadOnlyList<ReportDispatchAllocationRow> allReports) =>
-        allReports.Count(r =>
-            (r.AllocatedUnitId.HasValue && r.AllocatedUnitId.Value == unit.Id) ||
-            (!string.IsNullOrWhiteSpace(r.AllocatedUnitCode) &&
-             string.Equals(r.AllocatedUnitCode, unit.UnitCode, StringComparison.OrdinalIgnoreCase)));
+    private static int CountHistoricalDispatches(
+        DutyUnit unit,
+        IReadOnlyList<ReportDispatchAllocationRow> allReports,
+        IReadOnlyList<ActiveDispatchAllocationRow> activeDispatchAllocations) =>
+        allReports
+            .Where(r =>
+                (r.AllocatedUnitId.HasValue && r.AllocatedUnitId.Value == unit.Id) ||
+                (!string.IsNullOrWhiteSpace(r.AllocatedUnitCode) &&
+                 string.Equals(r.AllocatedUnitCode, unit.UnitCode, StringComparison.OrdinalIgnoreCase)))
+            .Select(r => r.ReportId)
+            .Concat(activeDispatchAllocations
+                .Where(d => d.AllocatedUnitId == unit.Id)
+                .Select(d => d.IncidentId))
+            .Distinct()
+            .Count();
 
     private static double ResolveWorkloadScore(DutyStatus status) =>
         status switch
@@ -425,16 +487,6 @@ public class ClaudeAutoDispatchResponderStrategy(
         requestedAgency == ResponderUnitType.PNP
             ? unitAgency is ResponderUnitType.PNP or ResponderUnitType.Security
             : unitAgency == requestedAgency;
-
-    private static string NormalizeCanonicalAgency(ResponderUnitType agency) =>
-        agency switch
-        {
-            ResponderUnitType.RHU => "RHU",
-            ResponderUnitType.FIRE => "FIRE",
-            ResponderUnitType.PNP or ResponderUnitType.Security => "PNP",
-            ResponderUnitType.LDRRMO => "LDRRMO",
-            _ => agency.ToString().ToUpperInvariant()
-        };
 
     private static string TruncateField(string value, int maxLength) =>
         value.Length <= maxLength ? value : value[..maxLength];

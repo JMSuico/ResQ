@@ -4,6 +4,7 @@
 
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Backend.Features.Helpers.Infrastructure;
 
 namespace Backend.Features.Data.Models;
 
@@ -29,9 +30,24 @@ public class BiometricEnrollment
     [NotMapped]
     public string? DescriptorVectorJson
     {
-        get => EncryptedTemplateData.Length >= sizeof(float)
-            ? System.Text.Json.JsonSerializer.Serialize(ToFloatArray(EncryptedTemplateData))
-            : null;
+        get
+        {
+            if (EncryptedTemplateData is not { Length: >= sizeof(float) })
+                return null;
+
+            byte[] plainBytes = CaptureStorageHelper.TryDecryptBiometricTemplateBytes(EncryptedTemplateData);
+            if (plainBytes.Length >= sizeof(float) && plainBytes.Length % sizeof(float) == 0)
+                return System.Text.Json.JsonSerializer.Serialize(ToFloatArray(plainBytes));
+
+            if (!IsEncryptedBiometricTemplate(EncryptedTemplateData) &&
+                EncryptedTemplateData.Length >= sizeof(float) &&
+                EncryptedTemplateData.Length % sizeof(float) == 0)
+            {
+                return System.Text.Json.JsonSerializer.Serialize(ToFloatArray(EncryptedTemplateData));
+            }
+
+            return null;
+        }
         set
         {
             if (!string.IsNullOrWhiteSpace(value))
@@ -93,6 +109,13 @@ public class BiometricEnrollment
 
     [MaxLength(180)]
     public string? RevokedBy { get; set; }
+
+    private static bool IsEncryptedBiometricTemplate(byte[]? storedBytes) =>
+        storedBytes is { Length: >= 32 } &&
+        storedBytes[0] == 0x52 &&
+        storedBytes[1] == 0x51 &&
+        storedBytes[2] == 0x54 &&
+        storedBytes[3] == 0x45;
 
     private static float[] ToFloatArray(byte[] bytes)
     {

@@ -26,28 +26,19 @@ import {
 import { RadioButton } from '@/Shared';
 import { usePagination } from '@/Hooks';
 import { useSession } from '@/Hooks/useSession';
-import { requestJson } from '@/Endpoints/apiClient';
 import {
   getSystemSettings,
   updateSystemSetting,
   getAuditLogs,
-  SystemSetting
+  getMyProfile,
+  updateMyProfile,
+  SystemSetting,
+  UserProfileDto
 } from '@/Endpoints/adminGovernanceApi';
 import { AdminButton } from './Shared/AdminButton';
 import { CLAY_SURFACE, CLAY_WELL, CLAY_INPUT, CLAY_SELECT } from './Shared/adminCommandHelpers';
 
-interface AdminProfileDto {
-  userId?: string;
-  id?: string;
-  fullName?: string;
-  email?: string;
-  phoneNumber?: string;
-  rankOrTitle?: string;
-  employeeOrResidentId?: string;
-  avatarDataUrl?: string | null;
-  avatarUrl?: string | null;
-  isCliProtectedSuperAdmin?: boolean;
-}
+type AdminProfileDto = UserProfileDto;
 
 export interface CryptographicAuditItem {
   id: string;
@@ -164,7 +155,7 @@ export const SettingsPage: FC = () => {
     }
 
     try {
-      const profile = await requestJson<AdminProfileDto>('/api/profile', { method: 'GET' });
+      const profile: AdminProfileDto = await getMyProfile();
       if (profile) {
         if (profile.fullName !== undefined) setFullName(profile.fullName || '');
         if (profile.email !== undefined) setEmail(profile.email || '');
@@ -206,10 +197,7 @@ export const SettingsPage: FC = () => {
       void (async () => {
         setIsSaving(true);
         try {
-          await requestJson<{ message?: string }>('/api/profile', {
-            method: 'PUT',
-            body: JSON.stringify({ avatarDataUrl: result })
-          });
+          await updateMyProfile({ avatarDataUrl: result });
           setAvatarUrl(result);
           window.dispatchEvent(new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: result } }));
           await refreshSession();
@@ -232,10 +220,7 @@ export const SettingsPage: FC = () => {
     }
     setIsSaving(true);
     try {
-      await requestJson<{ message?: string }>('/api/profile', {
-        method: 'PUT',
-        body: JSON.stringify({ avatarDataUrl: null, clearAvatar: true })
-      });
+      await updateMyProfile({ avatarDataUrl: null, clearAvatar: true });
       setAvatarUrl('');
       window.dispatchEvent(new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: null } }));
       await refreshSession();
@@ -271,10 +256,7 @@ export const SettingsPage: FC = () => {
     };
 
     try {
-      await requestJson<{ message?: string }>('/api/profile', {
-        method: 'PUT',
-        body: JSON.stringify(payload)
-      });
+      await updateMyProfile(payload);
       await loadProfile();
       await refreshSession();
       window.dispatchEvent(

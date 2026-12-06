@@ -4,8 +4,8 @@
 // Mission-critical tactical HUD aesthetic with zero unit selector tabs/buttons.
 // Katipuneros architecture with Universal Lambdas (=>), Shared primitives, and useFluidResposiveness.
 
-import React, { useState, FC } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef, FC } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { Shield, Lock, Eye, EyeOff, Check, ArrowRight, Camera } from 'lucide-react';
 import { loginUser, LoginResponse } from '@/Endpoints/authApi';
 import { Button, Checkbox } from '@/Shared';
@@ -15,6 +15,7 @@ import { BiometricLoginModal } from './BiometricLoginModal';
 export const AdminLoginPage: FC = () => {
   const { isMobile } = useFluidResposiveness();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
@@ -28,6 +29,26 @@ export const AdminLoginPage: FC = () => {
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSuccess, setIsSuccess] = useState<boolean>(false);
   const [isBiometricModalOpen, setIsBiometricModalOpen] = useState<boolean>(false);
+  const [registeredTrainingTargetUtc, setRegisteredTrainingTargetUtc] = useState<string>('');
+  const appliedNavKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const navState = location.state as {
+      registeredEmail?: string;
+      biometricTrainingReadyTargetUtc?: string;
+    } | null;
+    const regEmail =
+      typeof navState?.registeredEmail === 'string' ? navState.registeredEmail.trim() : '';
+    const navKey = `${location.key}:${regEmail}`;
+    if (regEmail && appliedNavKeyRef.current !== navKey) {
+      appliedNavKeyRef.current = navKey;
+      setEmail(regEmail);
+      setEmailError('');
+    }
+    if (typeof navState?.biometricTrainingReadyTargetUtc === 'string') {
+      setRegisteredTrainingTargetUtc(navState.biometricTrainingReadyTargetUtc.trim());
+    }
+  }, [location.key, location.state]);
 
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -330,6 +351,7 @@ export const AdminLoginPage: FC = () => {
         isOpen={isBiometricModalOpen}
         onClose={() => setIsBiometricModalOpen(false)}
         initialEmail={email}
+        initialTrainingReadyTargetUtc={registeredTrainingTargetUtc}
         portalOrigin="Admin"
         onLoginSuccess={(res) => {
           setIsBiometricModalOpen(false);

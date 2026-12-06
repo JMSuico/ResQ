@@ -214,6 +214,7 @@ export interface DispatchRequestRecord {
   ipAddress: string;
   evidenceUrl?: string;
   responderId: string;
+  allocatedUnitId?: string | null;
   responderName: string;
   targetUnit?: string;
   originUnit?: string;
@@ -237,6 +238,7 @@ export interface CreateMedicDispatchRequestPayload {
   ipAddress?: string;
   evidenceUrl?: string;
   responderId?: string;
+  allocatedUnitId?: string | null;
   responderName?: string;
   targetUnit?: string;
   originUnit?: string;
@@ -279,6 +281,7 @@ export interface RawBackendDispatchRequest {
   ipAddress?: string | null;
   evidenceUrl?: string;
   responderId?: string;
+  allocatedUnitId?: string | null;
   targetUnit?: string;
   originUnit?: string;
   responderName?: string;
@@ -299,7 +302,7 @@ export type RawDispatchRecord = RawBackendDispatchRequest;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const isValidUuid = (value?: string): boolean =>
+const isValidUuid = (value?: string | null): boolean =>
   Boolean(value && UUID_REGEX.test(value.trim()));
 
 const resolveSessionUnit = (): string => {
@@ -392,6 +395,7 @@ const mapDispatchRecord = (raw: RawBackendDispatchRequest): DispatchRequestRecor
     ipAddress: raw.ipAddress || '',
     evidenceUrl: raw.evidenceUrl,
     responderId: raw.responderId || raw.targetUnit || '',
+    allocatedUnitId: raw.allocatedUnitId ?? (typeof raw.responderId === 'string' && raw.responderId.trim() ? raw.responderId : null),
     responderName: raw.responderName || raw.requestedByName || raw.respondedByName || raw.targetUnit || 'Responder Unit',
     targetUnit: raw.targetUnit,
     originUnit: raw.originUnit,
@@ -465,6 +469,14 @@ export const createMedicDispatchRequest = async (
       ? payload.responderId?.trim() || sessionUnit || 'RHU'
       : 'LDRRMO');
   const validIncidentId = isValidUuid(payload.incidentId) ? payload.incidentId?.trim() : undefined;
+  const resolvedAllocatedUnitId =
+    payload.allocatedUnitId !== undefined
+      ? payload.allocatedUnitId
+        ? payload.allocatedUnitId.trim()
+        : payload.allocatedUnitId
+      : isValidUuid(payload.responderId)
+        ? payload.responderId?.trim()
+        : undefined;
 
   const res = await requestJson<
     RawBackendDispatchRequest | { data?: RawBackendDispatchRequest; request?: RawBackendDispatchRequest }
@@ -486,6 +498,7 @@ export const createMedicDispatchRequest = async (
       ipAddress: payload.ipAddress,
       evidenceUrl: payload.evidenceUrl,
       responderId: payload.responderId,
+      allocatedUnitId: resolvedAllocatedUnitId,
       targetUnit: resolvedTargetUnit,
       originUnit: resolvedOriginUnit,
       responderName: payload.responderName,

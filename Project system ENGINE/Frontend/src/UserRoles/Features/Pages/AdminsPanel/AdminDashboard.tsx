@@ -24,11 +24,12 @@ import {
   MapPin,
   XCircle,
   X,
-  User
+  User,
+  Sliders
 } from 'lucide-react';
-import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
+import { getAllReports, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
 import { getIncidentFixtures, allocateReportUnit, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
-import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
+import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
 import {
   ASIA_MANILA_OFFSET_MS,
   getAnalyticsSummary,
@@ -342,11 +343,104 @@ const getAgencyVisibilityTokens = (rep: ReportItem): string[] => {
   return agencies.length === 3 ? ['ALL'] : agencies;
 };
 
+const DISPATCHED_STATUSES = new Set([
+  'allocated',
+  'dispatched',
+  'enroute',
+  'en_route',
+  'onscene',
+  'on_scene',
+  'responded'
+]);
+
+const ACTIVE_DISPATCH_REQ_STATUSES = new Set([
+  'DEPLOY',
+  'TO BE DEPLOYED',
+  'RESPONDED'
+]);
+
+const isIncidentAlreadyDispatched = (
+  rep: ReportItem,
+  dispatchRequests: DispatchRequestRecord[]
+): boolean => {
+  const statusNorm = (rep.status || '').trim().toLowerCase();
+  if (
+    statusNorm === 'resolved' ||
+    statusNorm === 'closed' ||
+    statusNorm === 'completed' ||
+    statusNorm === 'done' ||
+    statusNorm === 'rejected' ||
+    statusNorm === 'declined' ||
+    Boolean(rep.resolvedAt) ||
+    Boolean(rep.closedAt)
+  ) {
+    return false;
+  }
+  if (
+    Boolean(rep.allocatedUnitId) ||
+    Boolean(rep.allocatedUnitCode) ||
+    (rep.dispatchedUnits?.length ?? 0) > 0 ||
+    DISPATCHED_STATUSES.has(statusNorm)
+  ) {
+    return true;
+  }
+  return dispatchRequests.some((req) => {
+    const reqStatus = (req.status || '').trim().toUpperCase();
+    if (!ACTIVE_DISPATCH_REQ_STATUSES.has(reqStatus)) return false;
+    return (
+      req.incidentId === rep.id ||
+      (Boolean(rep.referenceCode) && req.incidentCode === rep.referenceCode) ||
+      req.incidentCode === rep.id
+    );
+  });
+};
+
+const toIncidentPinData = (rep: ReportItem): IncidentPinData => {
+  const lat = Number(rep.currentLatitude ?? rep.latitude ?? KATIPUNAN_BASE_COORDS.latitude);
+  const lng = Number(rep.currentLongitude ?? rep.longitude ?? KATIPUNAN_BASE_COORDS.longitude);
+  const resolvedPlace =
+    rep.locationLabel ||
+    getKatipunanBarangay(lat, lng) ||
+    resolveStreetAddressSync(lat, lng);
+  const dispatchedUnits: DispatchedUnitSummary[] | undefined = rep.dispatchedUnits;
+
+  return {
+    id: rep.id,
+    title: rep.title,
+    type: 'incident',
+    status: rep.status || 'Reported',
+    place: resolvedPlace,
+    locationLabel: resolvedPlace,
+    lat,
+    lng,
+    category: rep.category,
+    pointerIconType: rep.pointerIconType ?? undefined,
+    severity: rep.severity,
+    ipAddress: rep.submittedIpAddress || undefined,
+    evidenceUrl: rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : undefined,
+    verifiedAt: rep.verifiedAt,
+    resolvedAt: rep.resolvedAt,
+    closedAt: rep.closedAt,
+    reportedAt: rep.createdAt,
+    isBlurry: Boolean(rep.isBlurry),
+    requiresManualVerification: rep.requiresManualVerification,
+    recommendedAgency: rep.recommendedAgencyUnit ?? undefined,
+    gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
+    description: rep.note || undefined,
+    allocatedUnitId: rep.allocatedUnitId,
+    allocatedUnitCode: rep.allocatedUnitCode,
+    dispatchedUnits,
+    visibilityScope: rep.visibilityScope,
+    involvedAgencies: rep.involvedAgencies
+  };
+};
+
 export const AdminDashboard: FC = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
   const [roster, setRoster] = useState<DutyUnit[]>([]);
+  const [dispatchRequests, setDispatchRequests] = useState<DispatchRequestRecord[]>([]);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummaryDto | null>(null);
   const [isViewAllModalOpen, setIsViewAllModalOpen] = useState<boolean>(false);
 
@@ -357,6 +451,7 @@ export const AdminDashboard: FC = () => {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [deployModalIncident, setDeployModalIncident] = useState<IncidentPinData | null>(null);
+  const [deployModalMode, setDeployModalMode] = useState<'deploy' | 'modify'>('deploy');
 
   // Time horizon dropdown filters for charts
   const [curveTimeHorizon, setCurveTimeHorizon] = useState<string>('24h');
@@ -397,16 +492,18 @@ export const AdminDashboard: FC = () => {
 
   const loadData = useCallback(async () => {
     try {
-      const [r, f, u, s] = await Promise.all([
+      const [r, f, u, s, dr] = await Promise.all([
         getAllReports().catch(() => [] as ReportItem[]),
         getIncidentFixtures().catch(() => [] as IncidentFixture[]),
         getDutyRoster().catch(() => [] as DutyUnit[]),
-        getAnalyticsSummary().catch(() => null as AnalyticsSummaryDto | null)
+        getAnalyticsSummary().catch(() => null as AnalyticsSummaryDto | null),
+        getDispatchRequests().catch(() => [] as DispatchRequestRecord[])
       ]);
       setReports(Array.isArray(r) ? r : []);
       setFixtures(Array.isArray(f) ? f : []);
       setRoster(Array.isArray(u) ? u : []);
       setAnalyticsSummary(s || null);
+      setDispatchRequests(Array.isArray(dr) ? dr : []);
     } catch (err) {
       console.error('[AdminDashboard] Failed to load telemetry:', err);
     }
@@ -602,7 +699,8 @@ export const AdminDashboard: FC = () => {
       locationLabel: rep.locationLabel || resolveStreetAddressSync(Number(rep.currentLatitude ?? rep.latitude), Number(rep.currentLongitude ?? rep.longitude)),
       description: rep.note || undefined,
       allocatedUnitId: rep.allocatedUnitId,
-      allocatedUnitCode: rep.allocatedUnitCode
+      allocatedUnitCode: rep.allocatedUnitCode,
+      dispatchedUnits: rep.dispatchedUnits
     })),
     ...roster
       .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
@@ -848,11 +946,19 @@ export const AdminDashboard: FC = () => {
             <SatelliteCommandMap
               markers={markers}
               responders={mapResponders}
+              dispatchRequests={dispatchRequests}
               centerLat={KATIPUNAN_BASE_COORDS.latitude}
               centerLng={KATIPUNAN_BASE_COORDS.longitude}
               roleFilter="LDRRMO"
               isMinimap={true}
-              onRequestDeploy={(inc) => setDeployModalIncident(inc)}
+              onRequestDeploy={(inc) => {
+                setDeployModalMode('deploy');
+                setDeployModalIncident(inc);
+              }}
+              onModifyDeploy={(inc) => {
+                setDeployModalMode('modify');
+                setDeployModalIncident(inc);
+              }}
               onExpandMap={() => navigate('/admin/strategic-map')}
               className="w-full h-full min-h-[320px]"
             />
@@ -879,16 +985,36 @@ export const AdminDashboard: FC = () => {
                 {autoDispatchOutput?.providerUsed || 'AI Dispatch'} · Distance (km)
               </p>
             </div>
-            {focusedIncident && !focusedIncident.allocatedUnitCode && (
-              <AdminButton
-                variant="primary"
-                size="xs"
-                isLoading={isAutoDispatchingId === focusedIncident.id}
-                onClick={() => void handleOneClickAutoDispatch(focusedIncident)}
-                icon={<Zap className="w-3.5 h-3.5" />}
-              >
-                Auto-Dispatch
-              </AdminButton>
+            {focusedIncident && (
+              isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+                <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Already Dispatched
+                  </span>
+                  <AdminButton
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setDeployModalMode('modify');
+                      setDeployModalIncident(toIncidentPinData(focusedIncident));
+                    }}
+                    icon={<Sliders className="w-3.5 h-3.5" />}
+                  >
+                    Modify Deploy
+                  </AdminButton>
+                </div>
+              ) : (
+                <AdminButton
+                  variant="primary"
+                  size="xs"
+                  isLoading={isAutoDispatchingId === focusedIncident.id}
+                  onClick={() => void handleOneClickAutoDispatch(focusedIncident)}
+                  icon={<Zap className="w-3.5 h-3.5" />}
+                >
+                  Auto-Dispatch
+                </AdminButton>
+              )
             )}
           </div>
 
@@ -952,15 +1078,35 @@ export const AdminDashboard: FC = () => {
                     <div className="text-xs text-[#A83B4D]">~{item.etaMinutes}m ETA</div>
                   </div>
                   {focusedIncident && (
-                    <AdminButton
-                      variant={idx === 0 ? 'primary' : 'outline'}
-                      size="xs"
-                      isLoading={isAutoDispatchingId === focusedIncident.id}
-                      onClick={() => void handleOneClickAutoDispatch(focusedIncident, item.unit.unitCode)}
-                      title={`Auto-Dispatch ${item.unit.unitCode}`}
-                    >
-                      Dispatch
-                    </AdminButton>
+                    isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+                      <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                        <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-[#A83B4D] text-[#F7F1EA]">
+                          Already Dispatched
+                        </span>
+                        <AdminButton
+                          variant="outline"
+                          size="xs"
+                          onClick={() => {
+                            setDeployModalMode('modify');
+                            setDeployModalIncident(toIncidentPinData(focusedIncident));
+                          }}
+                          icon={<Sliders className="w-3 h-3" />}
+                          title={`Modify deployment for ${focusedIncident.referenceCode || focusedIncident.title}`}
+                        >
+                          Modify Deploy
+                        </AdminButton>
+                      </div>
+                    ) : (
+                      <AdminButton
+                        variant={idx === 0 ? 'primary' : 'outline'}
+                        size="xs"
+                        isLoading={isAutoDispatchingId === focusedIncident.id}
+                        onClick={() => void handleOneClickAutoDispatch(focusedIncident, item.unit.unitCode)}
+                        title={`Auto-Dispatch ${item.unit.unitCode}`}
+                      >
+                        Dispatch
+                      </AdminButton>
+                    )
                   )}
                 </div>
               </div>
@@ -1148,12 +1294,26 @@ export const AdminDashboard: FC = () => {
                       {inc.locationLabel || getKatipunanBarangay(inc.latitude, inc.longitude)}
                     </td>
                     <td className="py-3 px-3.5 text-right">
-                      {inc.allocatedUnitCode ? (
-                        <span className="text-xs font-mono font-bold text-[#670626]">
-                          {inc.allocatedUnitCode}
-                        </span>
-                      ) : statusBadge.label === 'Done' || statusBadge.label === 'Rejected' ? (
+                      {statusBadge.label === 'Done' || statusBadge.label === 'Rejected' ? (
                         <span className="text-xs font-mono text-[#A83B4D]">{statusBadge.label}</span>
+                      ) : isIncidentAlreadyDispatched(inc, dispatchRequests) ? (
+                        <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                            <CheckCircle2 className="w-3 h-3" />
+                            Already Dispatched
+                          </span>
+                          <AdminButton
+                            variant="outline"
+                            size="xs"
+                            onClick={() => {
+                              setDeployModalMode('modify');
+                              setDeployModalIncident(toIncidentPinData(inc));
+                            }}
+                            icon={<Sliders className="w-3 h-3" />}
+                          >
+                            Modify Deploy
+                          </AdminButton>
+                        </div>
                       ) : (
                         <AdminButton
                           variant="primary"
@@ -1268,9 +1428,13 @@ export const AdminDashboard: FC = () => {
         onClose={() => setDeployModalIncident(null)}
         incident={deployModalIncident}
         rosterProp={roster}
+        mode={deployModalMode}
         onDeploySuccess={(unit, inc) => {
           setDeployModalIncident(null);
           showToast(`Dispatched ${unit.unitCode} to ${inc.id}.`);
+          void loadData();
+        }}
+        onModifySuccess={() => {
           void loadData();
         }}
       />

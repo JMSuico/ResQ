@@ -28,10 +28,13 @@ import {
   Zap,
   XCircle,
   User,
-  ShieldCheck
+  ShieldCheck,
+  Sliders
 } from 'lucide-react';
-import { getAllReports, updateReportSeverity, ReportItem } from '@/Endpoints/reportsApi';
+import { getAllReports, updateReportSeverity, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
+import { DeployRespondersModal } from '@/Shared/DeployRespondersModal';
+import { IncidentPinData } from '@/Shared/SatelliteCommandMap';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import {
   getDutyRoster,
@@ -67,6 +70,7 @@ import {
   CLAY_SURFACE,
   CLAY_WELL,
   formatIncidentStatusBadge,
+  formatInvestigationStatusBadge,
   canVerifyOrReject,
   runStandbyAutoDispatch,
   type RankedAvailableUnit,
@@ -115,6 +119,98 @@ const getAgencyVisibilityTokens = (inc: ExtendedReportItem): string[] => {
   return agencies.length === 3 ? ['ALL'] : agencies;
 };
 
+const DISPATCHED_STATUSES = new Set([
+  'allocated',
+  'dispatched',
+  'enroute',
+  'en_route',
+  'onscene',
+  'on_scene',
+  'responded'
+]);
+
+const ACTIVE_DISPATCH_REQ_STATUSES = new Set([
+  'DEPLOY',
+  'TO BE DEPLOYED',
+  'RESPONDED'
+]);
+
+const isIncidentAlreadyDispatched = (
+  rep: ExtendedReportItem,
+  dispatchRequests: DispatchRequestRecord[]
+): boolean => {
+  const statusNorm = (rep.status || '').trim().toLowerCase();
+  if (
+    statusNorm === 'resolved' ||
+    statusNorm === 'closed' ||
+    statusNorm === 'completed' ||
+    statusNorm === 'done' ||
+    statusNorm === 'rejected' ||
+    statusNorm === 'declined' ||
+    Boolean(rep.resolvedAt) ||
+    Boolean(rep.closedAt)
+  ) {
+    return false;
+  }
+  if (
+    Boolean(rep.allocatedUnitId) ||
+    Boolean(rep.allocatedUnitCode) ||
+    (rep.dispatchedUnits?.length ?? 0) > 0 ||
+    DISPATCHED_STATUSES.has(statusNorm)
+  ) {
+    return true;
+  }
+  return dispatchRequests.some((req) => {
+    const reqStatus = (req.status || '').trim().toUpperCase();
+    if (!ACTIVE_DISPATCH_REQ_STATUSES.has(reqStatus)) return false;
+    return (
+      req.incidentId === rep.id ||
+      (Boolean(rep.referenceCode) && req.incidentCode === rep.referenceCode) ||
+      req.incidentCode === rep.id
+    );
+  });
+};
+
+const toIncidentPinData = (rep: ExtendedReportItem): IncidentPinData => {
+  const lat = Number(rep.currentLatitude ?? rep.latitude ?? KATIPUNAN_BASE_COORDS.latitude);
+  const lng = Number(rep.currentLongitude ?? rep.longitude ?? KATIPUNAN_BASE_COORDS.longitude);
+  const resolvedPlace =
+    (!isRawCoordinateLabel(rep.locationLabel) ? rep.locationLabel : undefined) ||
+    (!isRawCoordinateLabel(rep.location) ? rep.location : undefined) ||
+    resolveStreetAddressSync(lat, lng);
+  const dispatchedUnits: DispatchedUnitSummary[] | undefined = rep.dispatchedUnits;
+
+  return {
+    id: rep.id,
+    title: rep.title,
+    type: 'incident',
+    status: rep.status || 'Reported',
+    place: resolvedPlace,
+    locationLabel: resolvedPlace,
+    lat,
+    lng,
+    category: rep.category,
+    pointerIconType: rep.pointerIconType ?? undefined,
+    severity: rep.severity,
+    ipAddress: rep.submittedIpAddress || undefined,
+    evidenceUrl: rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : undefined,
+    verifiedAt: rep.verifiedAt,
+    resolvedAt: rep.resolvedAt,
+    closedAt: rep.closedAt,
+    reportedAt: rep.createdAt,
+    isBlurry: Boolean(rep.isBlurry),
+    requiresManualVerification: rep.requiresManualVerification,
+    recommendedAgency: rep.recommendedAgencyUnit ?? undefined,
+    gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
+    description: rep.note || undefined,
+    allocatedUnitId: rep.allocatedUnitId,
+    allocatedUnitCode: rep.allocatedUnitCode,
+    dispatchedUnits,
+    visibilityScope: rep.visibilityScope,
+    involvedAgencies: rep.involvedAgencies
+  };
+};
+
 export const IncidentsPage: FC = () => {
   const [reports, setReports] = useState<ExtendedReportItem[]>([]);
   const [roster, setRoster] = useState<ExtendedDutyUnit[]>([]);
@@ -135,6 +231,7 @@ export const IncidentsPage: FC = () => {
 
   // Dispatch modal state
   const [activeDispatchIncident, setActiveDispatchIncident] = useState<ExtendedReportItem | null>(null);
+  const [modifyDeployIncident, setModifyDeployIncident] = useState<IncidentPinData | null>(null);
   const [selectedResponderId, setSelectedResponderId] = useState<string>('');
   const [responderSearch, setResponderSearch] = useState<string>('');
   const [isSubmittingDispatch, setIsSubmittingDispatch] = useState<boolean>(false);
@@ -183,7 +280,7 @@ export const IncidentsPage: FC = () => {
       }
     };
     const handleReport = () => {
-      void getDispatchRequests().then((res) => setDispatchRequests(res || []));
+      void loadData();
     };
     window.addEventListener('resqtrack:notification', handleNotification);
     window.addEventListener('resqtrack:report', handleReport);
@@ -772,15 +869,32 @@ export const IncidentsPage: FC = () => {
               </select>
             )}
             {focusedIncident && (
-              <AdminButton
-                variant="primary"
-                size="sm"
-                isLoading={isAutoDispatchingId === focusedIncident.id}
-                onClick={() => void handleOneClickAutoDispatch(focusedIncident)}
-                icon={<Zap className="w-3.5 h-3.5" />}
-              >
-                Auto-Dispatch Nearest
-              </AdminButton>
+              isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Already Dispatched
+                  </span>
+                  <AdminButton
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setModifyDeployIncident(toIncidentPinData(focusedIncident))}
+                    icon={<Sliders className="w-3.5 h-3.5" />}
+                  >
+                    Modify Deploy
+                  </AdminButton>
+                </div>
+              ) : (
+                <AdminButton
+                  variant="primary"
+                  size="sm"
+                  isLoading={isAutoDispatchingId === focusedIncident.id}
+                  onClick={() => void handleOneClickAutoDispatch(focusedIncident)}
+                  icon={<Zap className="w-3.5 h-3.5" />}
+                >
+                  Auto-Dispatch Nearest
+                </AdminButton>
+              )
             )}
           </div>
         </div>
@@ -810,14 +924,25 @@ export const IncidentsPage: FC = () => {
                 <div className="flex items-center justify-between text-xs font-mono pt-2 border-t border-[#670626]/10">
                   <span className="font-black text-[#670626]">{item.distanceKm} km · ~{item.etaMinutes}m</span>
                   {focusedIncident && (
-                    <AdminButton
-                      variant={idx === 0 ? 'primary' : 'outline'}
-                      size="xs"
-                      isLoading={isAutoDispatchingId === focusedIncident.id}
-                      onClick={() => void handleOneClickAutoDispatch(focusedIncident, item.unit.unitCode)}
-                    >
-                      Auto-Dispatch
-                    </AdminButton>
+                    isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+                      <AdminButton
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setModifyDeployIncident(toIncidentPinData(focusedIncident))}
+                        icon={<Sliders className="w-3 h-3" />}
+                      >
+                        Modify Deploy
+                      </AdminButton>
+                    ) : (
+                      <AdminButton
+                        variant={idx === 0 ? 'primary' : 'outline'}
+                        size="xs"
+                        isLoading={isAutoDispatchingId === focusedIncident.id}
+                        onClick={() => void handleOneClickAutoDispatch(focusedIncident, item.unit.unitCode)}
+                      >
+                        Auto-Dispatch
+                      </AdminButton>
+                    )
                   )}
                 </div>
               </div>
@@ -928,8 +1053,10 @@ export const IncidentsPage: FC = () => {
                     inc.resolvedAt,
                     inc.closedAt
                   );
+                  const investigationBadge = formatInvestigationStatusBadge(inc.investigationStatus);
                   const canTriageVerify = canVerifyOrReject(inc);
                   const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
+                  const isAlreadyDispatched = isIncidentAlreadyDispatched(inc, dispatchRequests);
                   const isNonIncident = isNonIncidentReport(inc);
                   const agencyTokens = getAgencyVisibilityTokens(inc);
                   const isResponder = isResponderSubmitted(inc);
@@ -1051,14 +1178,24 @@ export const IncidentsPage: FC = () => {
                       </td>
 
                       <td className="py-3.5 px-4">
-                        <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-mono text-xs font-bold ${statusBadge.pillClass}`}>
-                          {statusBadge.label === 'Verified' || statusBadge.label === 'Done' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          ) : (
-                            <Clock className="w-3.5 h-3.5" />
+                        <div className="flex flex-col items-start gap-1.5">
+                          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-mono text-xs font-bold ${statusBadge.pillClass}`}>
+                            {statusBadge.label === 'Verified' || statusBadge.label === 'Done' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5" />
+                            )}
+                            {statusBadge.label}
+                          </span>
+                          {investigationBadge.label !== 'Unspecified' && (
+                            <span
+                              title={`${investigationBadge.group}: ${investigationBadge.label}`}
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[11px] font-bold ${investigationBadge.pillClass}`}
+                            >
+                              {investigationBadge.shortLabel}
+                            </span>
                           )}
-                          {statusBadge.label}
-                        </span>
+                        </div>
                       </td>
 
                       <td className="py-3.5 px-4 text-right">
@@ -1092,31 +1229,49 @@ export const IncidentsPage: FC = () => {
                             </>
                           )}
                           {!isClosedOrRejected && (
-                            <>
-                              <AdminButton
-                                variant="outline"
-                                size="xs"
-                                isLoading={isAutoDispatchingId === inc.id}
-                                onClick={() => void handleOneClickAutoDispatch(inc)}
-                                className="text-xs font-mono font-bold"
-                                icon={<Zap className="w-3.5 h-3.5" />}
-                                title="1-Click Standby AI Auto-Dispatch"
-                              >
-                                Auto
-                              </AdminButton>
-                              <AdminButton
-                                variant="primary"
-                                size="xs"
-                                onClick={() => {
-                                  setActiveDispatchIncident(inc);
-                                  setSelectedResponderId('');
-                                }}
-                                className="text-xs font-mono font-bold"
-                                icon={<Send className="w-3.5 h-3.5" />}
-                              >
-                                Dispatch
-                              </AdminButton>
-                            </>
+                            isAlreadyDispatched ? (
+                              <>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Already Dispatched
+                                </span>
+                                <AdminButton
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => setModifyDeployIncident(toIncidentPinData(inc))}
+                                  className="text-xs font-mono font-bold"
+                                  icon={<Sliders className="w-3.5 h-3.5" />}
+                                >
+                                  Modify Deploy
+                                </AdminButton>
+                              </>
+                            ) : (
+                              <>
+                                <AdminButton
+                                  variant="outline"
+                                  size="xs"
+                                  isLoading={isAutoDispatchingId === inc.id}
+                                  onClick={() => void handleOneClickAutoDispatch(inc)}
+                                  className="text-xs font-mono font-bold"
+                                  icon={<Zap className="w-3.5 h-3.5" />}
+                                  title="1-Click Standby AI Auto-Dispatch"
+                                >
+                                  Auto
+                                </AdminButton>
+                                <AdminButton
+                                  variant="primary"
+                                  size="xs"
+                                  onClick={() => {
+                                    setActiveDispatchIncident(inc);
+                                    setSelectedResponderId('');
+                                  }}
+                                  className="text-xs font-mono font-bold"
+                                  icon={<Send className="w-3.5 h-3.5" />}
+                                >
+                                  Dispatch
+                                </AdminButton>
+                              </>
+                            )
                           )}
                         </div>
                       </td>
@@ -1146,8 +1301,10 @@ export const IncidentsPage: FC = () => {
               inc.resolvedAt,
               inc.closedAt
             );
+            const investigationBadge = formatInvestigationStatusBadge(inc.investigationStatus);
             const canTriageVerify = canVerifyOrReject(inc);
             const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
+            const isAlreadyDispatched = isIncidentAlreadyDispatched(inc, dispatchRequests);
             const isNonIncident = isNonIncidentReport(inc);
             const agencyTokens = getAgencyVisibilityTokens(inc);
             const isResponder = isResponderSubmitted(inc);
@@ -1255,9 +1412,19 @@ export const IncidentsPage: FC = () => {
                 )}
 
                 <div className="pt-3 border-t border-[#670626]/15 flex items-center justify-between gap-2 flex-wrap">
-                  <span className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${statusBadge.pillClass}`}>
-                    {statusBadge.label}
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-md ${statusBadge.pillClass}`}>
+                      {statusBadge.label}
+                    </span>
+                    {investigationBadge.label !== 'Unspecified' && (
+                      <span
+                        title={`${investigationBadge.group}: ${investigationBadge.label}`}
+                        className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-md ${investigationBadge.pillClass}`}
+                      >
+                        {investigationBadge.shortLabel}
+                      </span>
+                    )}
+                  </div>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {canTriageVerify && isResponder && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
@@ -1284,28 +1451,46 @@ export const IncidentsPage: FC = () => {
                       </>
                     )}
                     {!isClosedOrRejected && (
-                      <>
-                        <AdminButton
-                          variant="outline"
-                          size="xs"
-                          isLoading={isAutoDispatchingId === inc.id}
-                          onClick={() => void handleOneClickAutoDispatch(inc)}
-                          icon={<Zap className="w-3 h-3" />}
-                        >
-                          Auto
-                        </AdminButton>
-                        <AdminButton
-                          variant="primary"
-                          size="xs"
-                          onClick={() => {
-                            setActiveDispatchIncident(inc);
-                            setSelectedResponderId('');
-                          }}
-                          icon={<Send className="w-3 h-3" />}
-                        >
-                          Dispatch
-                        </AdminButton>
-                      </>
+                      isAlreadyDispatched ? (
+                        <>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                            <CheckCircle2 className="w-3 h-3" />
+                            Already Dispatched
+                          </span>
+                          <AdminButton
+                            variant="outline"
+                            size="xs"
+                            onClick={() => setModifyDeployIncident(toIncidentPinData(inc))}
+                            className="text-xs font-mono font-bold"
+                            icon={<Sliders className="w-3 h-3" />}
+                          >
+                            Modify Deploy
+                          </AdminButton>
+                        </>
+                      ) : (
+                        <>
+                          <AdminButton
+                            variant="outline"
+                            size="xs"
+                            isLoading={isAutoDispatchingId === inc.id}
+                            onClick={() => void handleOneClickAutoDispatch(inc)}
+                            icon={<Zap className="w-3 h-3" />}
+                          >
+                            Auto
+                          </AdminButton>
+                          <AdminButton
+                            variant="primary"
+                            size="xs"
+                            onClick={() => {
+                              setActiveDispatchIncident(inc);
+                              setSelectedResponderId('');
+                            }}
+                            icon={<Send className="w-3 h-3" />}
+                          >
+                            Dispatch
+                          </AdminButton>
+                        </>
+                      )
                     )}
                   </div>
                 </div>
@@ -1653,6 +1838,22 @@ export const IncidentsPage: FC = () => {
           </div>
         </AdminModalCard>
       )}
+
+      <DeployRespondersModal
+        isOpen={Boolean(modifyDeployIncident)}
+        onClose={() => setModifyDeployIncident(null)}
+        incident={modifyDeployIncident}
+        rosterProp={roster}
+        mode="modify"
+        onDeploySuccess={(unit, inc) => {
+          setModifyDeployIncident(null);
+          showToast(`Dispatched ${unit.unitCode} to ${inc.id}.`);
+          void loadData();
+        }}
+        onModifySuccess={() => {
+          void loadData();
+        }}
+      />
     </div>
   );
 };
