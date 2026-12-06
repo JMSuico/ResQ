@@ -38,6 +38,7 @@ import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
 import { LinearCurveyChart, BarGraphChart, PieGraphChart, HeatmapChart } from '@/Shared/Charts';
 import { Dropdown } from '@/Shared';
 import { useValueRefreshAuto } from '@/Hooks';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
 import { CLAY_SURFACE, CLAY_WELL } from './Shared/adminCommandHelpers';
@@ -313,14 +314,19 @@ export const AnalyticsReportsPage: FC = () => {
   const handleExportCSV = (): void => {
     const headers = 'ID,ReferenceCode,Title,Category,Severity,Status,Location,CreatedAt,VerifiedAt\n';
     const rows = validReports
-      .map(
-        (r, i) =>
-          `"${r?.id || i + 1}","${r?.referenceCode || ''}","${r?.title || 'Incident'}","${r?.category || 'General'}","${
-            r?.severity || 'Medium'
-          }","${r?.status || 'Active'}","${r?.locationLabel || r?.location || 'Katipunan, Zamboanga del Norte'}","${r?.createdAt || ''}","${
-            r?.verifiedAt || ''
-          }"`
-      )
+      .map((r, i) => {
+        const lat = Number(r?.currentLatitude ?? r?.latitude);
+        const lng = Number(r?.currentLongitude ?? r?.longitude);
+        const hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && !(lat === 0 && lng === 0);
+        const locationText = hasCoords
+          ? resolveDisplayLocationLabel(r?.locationLabel || r?.location, lat, lng)
+          : r?.locationLabel || r?.location || 'Katipunan, Zamboanga del Norte';
+        return `"${r?.id || i + 1}","${r?.referenceCode || ''}","${r?.title || 'Incident'}","${r?.category || 'General'}","${
+          r?.severity || 'Medium'
+        }","${r?.status || 'Active'}","${locationText}","${r?.createdAt || ''}","${
+          r?.verifiedAt || ''
+        }"`;
+      })
       .join('\n');
 
     const blob = new Blob([headers + rows], { type: 'text/csv;charset=utf-8;' });

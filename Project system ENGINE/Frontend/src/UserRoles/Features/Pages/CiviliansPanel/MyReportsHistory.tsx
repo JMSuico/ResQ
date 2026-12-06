@@ -46,7 +46,7 @@ import {
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useSession } from '@/Hooks/useSession';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import {
@@ -323,7 +323,7 @@ export const MyReportsHistory: React.FC = () => {
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
-        const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
+        const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, r.latitude, r.longitude);
         const codeMatch = r.referenceCode?.toLowerCase().includes(q);
         const titleMatch = r.title?.toLowerCase().includes(q);
         const locMatch = resolvedStreet.toLowerCase().includes(q);
@@ -687,7 +687,7 @@ export const MyReportsHistory: React.FC = () => {
             } = getReportStatusProgression(r);
             const canonicalSeverity = normalizeIncidentSeverity(r.severity);
             const sevClass = SEVERITY_PILL_MAP[canonicalSeverity] || SEVERITY_PILL_MAP.Low;
-            const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
+            const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, r.latitude, r.longitude);
             const closureBadge = normalizedStatus === 'Done' ? getClosureApprovalBadge(r) : null;
 
             return (
@@ -1009,7 +1009,7 @@ export const MyReportsHistory: React.FC = () => {
                     getReportStatusProgression(r);
                   const canonicalSeverity = normalizeIncidentSeverity(r.severity);
                   const sevClass = SEVERITY_PILL_MAP[canonicalSeverity] || SEVERITY_PILL_MAP.Low;
-                  const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
+                  const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, r.latitude, r.longitude);
 
                   return (
                     <tr key={r.id} className="hover:bg-[#E9D9D0]/55 transition-colors">

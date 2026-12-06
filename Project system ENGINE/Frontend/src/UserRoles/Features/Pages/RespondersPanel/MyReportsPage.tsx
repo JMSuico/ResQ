@@ -25,6 +25,7 @@ import {
 import {
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
+  resolveDisplayLocationLabel,
   resolveStreetAddressSync
 } from '@/Libs/Map/addressResolver';
 import {
@@ -569,12 +570,11 @@ export const MyReportsPage: React.FC = () => {
         }
 
         const casualties = pcrByReportId[r.id] || [];
-        const resolvedStreet =
-          r.locationLabel &&
-          !isRawCoordinateLabel(r.locationLabel) &&
-          !isStaleOrGenericAddressForCoords(r.locationLabel, r.latitude, r.longitude)
-            ? r.locationLabel
-            : resolveStreetAddressSync(r.latitude, r.longitude);
+        const resolvedStreet = resolveDisplayLocationLabel(
+          r.locationLabel,
+          r.latitude,
+          r.longitude
+        );
 
         mergedById.set(r.id, {
           id: r.id,
@@ -2067,7 +2067,7 @@ export const MyReportsPage: React.FC = () => {
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-[#670626] font-bold">Extracted Street / Highway Location</label>
+                <label className="text-[#670626] font-bold">Plus Code Address</label>
                 {hasEditedLocation && (
                   <button
                     type="button"
@@ -2077,7 +2077,7 @@ export const MyReportsPage: React.FC = () => {
                     }}
                     className="text-xs font-mono font-bold text-[#A83B4D] hover:text-[#670626] underline cursor-pointer"
                   >
-                    Use GPS Street Address
+                    Use GPS Plus Code
                   </button>
                 )}
               </div>
@@ -2088,7 +2088,7 @@ export const MyReportsPage: React.FC = () => {
                   setHasEditedLocation(true);
                   setNewLocationLabel(e.target.value);
                 }}
-                placeholder="Dipolog-Sindangan National Highway, Katipunan, Zamboanga del Norte"
+                placeholder="e.g. G77M+VMP, Barangay Uno (Poblacion), Katipunan, Zamboanga del Norte"
                 className="px-3.5 py-2.5 rounded-xl bg-[#FFFBF7] border border-[#D8C1B5] text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626]"
               />
             </div>

@@ -1424,7 +1424,7 @@ export const RequestDeployPage: FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
-                Address / Barangay *
+                Plus Code / Barangay Location *
               </label>
               <input
                 type="text"
@@ -1433,7 +1433,7 @@ export const RequestDeployPage: FC = () => {
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                   setFormLocation(e.target.value)
                 }
-                placeholder="e.g., National Highway, Brgy. Dos, Katipunan"
+                placeholder="e.g., G77M+VMP, Barangay Dos (Poblacion), Katipunan, Zamboanga del Norte"
                 className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#2B010E] placeholder-[#A83B4D]/75 focus:outline-none focus:border-[#670626]"
               />
             </div>

@@ -52,6 +52,14 @@ import {
   AGENCY_BRAND_COLORS,
   WORKING_PROGRESS_COLOR
 } from './radarPointerCategories';
+import {
+  normalizeIncidentId,
+  isTerminalDispatchStatus,
+  normalizeDispatchedAgency,
+  computeActiveDispatchedUnits,
+  isIncidentAlreadyDispatched,
+  summarizeDispatchedAgencies
+} from './dispatchStateHelpers';
 import { ImageLightboxModal, LightboxMediaItem } from './ImageLightboxModal';
 import { AuthenticatedImage } from './AuthenticatedImage';
 import { DeployRespondersModal } from './DeployRespondersModal';
@@ -74,7 +82,7 @@ import {
 import {
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
-  resolveStreetAddressSync,
+  resolveDisplayLocationLabel,
   resolveStreetAddressAsync
 } from '@/Libs/Map/addressResolver';
 import { useFluidResposiveness, useDraggable } from '@/Hooks';
@@ -232,7 +240,7 @@ const resolveCoordinateStreetAddress = (
     cachedAsync &&
     !isRawCoordinateLabel(cachedAsync) &&
     !isStaleOrGenericAddressForCoords(cachedAsync, lat, lng)
-      ? cachedAsync
+      ? cachedAsync.trim()
       : null;
 
   const isLabelStaleOrRaw =
@@ -241,154 +249,14 @@ const resolveCoordinateStreetAddress = (
     isStaleOrGenericAddressForCoords(inc.locationLabel, lat, lng);
 
   if ((isLabelStaleOrRaw || inc.isFixture) && validCachedAsync) {
-    return validCachedAsync;
+    return resolveDisplayLocationLabel(validCachedAsync, lat, lng);
   }
 
   if (!isLabelStaleOrRaw && inc.locationLabel) {
-    return inc.locationLabel;
+    return resolveDisplayLocationLabel(inc.locationLabel, lat, lng);
   }
 
-  if (
-    inc.place &&
-    !isRawCoordinateLabel(inc.place) &&
-    !isStaleOrGenericAddressForCoords(inc.place, lat, lng)
-  ) {
-    return inc.place;
-  }
-
-  return resolveStreetAddressSync(lat, lng);
-};
-
-const normalizeIncidentId = (id: string): string =>
-  id.replace(/^(my-report-|community-report-)/i, '');
-
-const TERMINAL_DISPATCH_STATUSES = new Set([
-  'CANCELLED',
-  'CANCELED',
-  'DECLINED',
-  'CLOSED'
-]);
-
-const ACTIVE_DISPATCH_RECORD_STATUSES = new Set([
-  'TO BE DEPLOYED',
-  'DEPLOY',
-  'RESPONDED'
-]);
-
-const ACTIVE_INCIDENT_DISPATCH_STATUSES = new Set([
-  'allocated',
-  'dispatched',
-  'enroute',
-  'en_route',
-  'onscene',
-  'on_scene',
-  'responded'
-]);
-
-const isTerminalDispatchStatus = (status?: string | null): boolean =>
-  TERMINAL_DISPATCH_STATUSES.has((status || '').trim().toUpperCase());
-
-const normalizeDispatchedAgency = (agency?: string | null, fallbackCode?: string | null): string => {
-  const upper = (agency || '').trim().toUpperCase();
-  if (upper === 'BFP') return 'FIRE';
-  if (upper) return upper;
-  const codeUpper = (fallbackCode || '').trim().toUpperCase();
-  if (codeUpper.startsWith('RHU') || codeUpper.startsWith('MED')) return 'RHU';
-  if (codeUpper.startsWith('PNP') || codeUpper.startsWith('POL')) return 'PNP';
-  if (codeUpper.startsWith('FIRE') || codeUpper.startsWith('BFP')) return 'FIRE';
-  if (codeUpper.startsWith('LDRRMO') || codeUpper.startsWith('RES')) return 'LDRRMO';
-  return 'UNIT';
-};
-
-const computeActiveDispatchedUnitsForPointer = (
-  pointer: IncidentPinData,
-  effectiveDispatchRequests: DispatchRequestRecord[]
-): DispatchedUnitSummary[] => {
-  const cleanPointerId = normalizeIncidentId(pointer.id);
-  const byKey = new Map<string, DispatchedUnitSummary>();
-
-  (pointer.dispatchedUnits || []).forEach((unit) => {
-    if (isTerminalDispatchStatus(unit.dispatchStatus)) return;
-    const key = (unit.unitId || unit.unitCode || '').trim().toUpperCase();
-    if (!key) return;
-    byKey.set(key, {
-      ...unit,
-      agency: normalizeDispatchedAgency(unit.agency, unit.unitCode)
-    });
-  });
-
-  effectiveDispatchRequests.forEach((req) => {
-    const reqIncId = normalizeIncidentId(req.incidentId || '');
-    const reqCodeId = normalizeIncidentId(req.incidentCode || '');
-    if (reqIncId !== cleanPointerId && reqCodeId !== cleanPointerId) return;
-
-    const statusUpper = (req.status || '').trim().toUpperCase();
-    if (isTerminalDispatchStatus(statusUpper)) return;
-    const isActiveRecord =
-      ACTIVE_DISPATCH_RECORD_STATUSES.has(statusUpper) ||
-      statusUpper !== 'PENDING' ||
-      req.direction === 'ADMIN_ORDER';
-    if (!isActiveRecord) return;
-
-    const unitId = (req.allocatedUnitId || req.responderId || req.targetUnit || req.id || '').trim();
-    const unitCode = (req.targetUnit || req.responderName || unitId || 'UNIT').trim();
-    const keyById = unitId.toUpperCase();
-    const keyByCode = unitCode.toUpperCase();
-    if (!keyById || byKey.has(keyById) || byKey.has(keyByCode)) return;
-
-    byKey.set(keyById, {
-      unitId,
-      unitCode,
-      unitName: req.responderName || unitCode,
-      agency: normalizeDispatchedAgency(undefined, unitCode),
-      unitStatus: 'Dispatched',
-      dispatchRequestId: req.id,
-      dispatchRequestCode: req.incidentCode,
-      dispatchStatus: req.status,
-      isPrimary: byKey.size === 0,
-      dispatchedAtUtc: req.requestedAt
-    });
-  });
-
-  if (byKey.size === 0 && (pointer.allocatedUnitId || pointer.allocatedUnitCode)) {
-    const fallbackId = (pointer.allocatedUnitId || pointer.allocatedUnitCode || 'UNIT').trim();
-    const fallbackCode = (pointer.allocatedUnitCode || fallbackId).trim();
-    byKey.set(fallbackId.toUpperCase(), {
-      unitId: fallbackId,
-      unitCode: fallbackCode,
-      unitName: fallbackCode,
-      agency: normalizeDispatchedAgency(pointer.recommendedAgency, fallbackCode),
-      unitStatus: 'Dispatched',
-      dispatchStatus: 'DEPLOY',
-      isPrimary: true
-    });
-  }
-
-  return Array.from(byKey.values());
-};
-
-const isIncidentDispatched = (
-  pointer: IncidentPinData,
-  effectiveDispatchRequests: DispatchRequestRecord[],
-  precomputedUnits?: DispatchedUnitSummary[]
-): boolean => {
-  const activeUnits =
-    precomputedUnits ?? computeActiveDispatchedUnitsForPointer(pointer, effectiveDispatchRequests);
-  if (activeUnits.length > 0) return true;
-  if (pointer.allocatedUnitId || pointer.allocatedUnitCode) return true;
-  const statusLower = (pointer.status || '').trim().toLowerCase();
-  return ACTIVE_INCIDENT_DISPATCH_STATUSES.has(statusLower);
-};
-
-const summarizeDispatchedAgencies = (
-  units: DispatchedUnitSummary[]
-): Array<{ agency: string; count: number }> => {
-  const counts = new Map<string, number>();
-  units.forEach((u) => {
-    const ag = normalizeDispatchedAgency(u.agency, u.unitCode);
-    counts.set(ag, (counts.get(ag) || 0) + 1);
-  });
-  return Array.from(counts.entries()).map(([agency, count]) => ({ agency, count }));
+  return resolveDisplayLocationLabel(inc.place, lat, lng);
 };
 
 const normalizeIncidentForAction = (inc: IncidentPinData): IncidentPinData => {
@@ -1962,7 +1830,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const activeDispatchedUnits = useMemo(
     () =>
       resolvedActivePointer
-        ? computeActiveDispatchedUnitsForPointer(resolvedActivePointer, effectiveDispatchRequests)
+        ? computeActiveDispatchedUnits(resolvedActivePointer, effectiveDispatchRequests)
         : [],
     [resolvedActivePointer, effectiveDispatchRequests]
   );
@@ -1975,7 +1843,11 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const activePointerIsDispatched = useMemo(
     () =>
       resolvedActivePointer
-        ? isIncidentDispatched(resolvedActivePointer, effectiveDispatchRequests, activeDispatchedUnits)
+        ? isIncidentAlreadyDispatched(
+            resolvedActivePointer,
+            effectiveDispatchRequests,
+            activeDispatchedUnits
+          )
         : false,
     [resolvedActivePointer, effectiveDispatchRequests, activeDispatchedUnits]
   );
@@ -2601,7 +2473,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
                     <MapPin className="w-3 h-3 text-[#670626]" />
-                    <span>STREET ADDRESS</span>
+                    <span>PLUS CODE ADDRESS</span>
                   </div>
                   <div className="font-semibold text-[#3B1722] mt-0.5 leading-snug text-xs">
                     {activePointerAddress}

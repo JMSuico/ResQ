@@ -1166,6 +1166,171 @@ public class PerformChallengeAndRegressionTests
         Assert.Equal(StatusCodes.Status403Forbidden, civAutoDispatchResult.StatusCode);
     }
 
+    [Fact]
+    public void OpenLocationCodeHelper_EncodesDecodesShortensAndRecoversOfficialVectors_WithExactCoordinateMatch()
+    {
+        // 1. Katipunan reference center
+        const double katipunanLat = 8.5147;
+        const double katipunanLng = 123.2842;
+        string katipunanFull = OpenLocationCodeHelper.Encode(katipunanLat, katipunanLng);
+        Assert.Equal("6QW5G77M+VMP", katipunanFull);
+        Assert.Equal("G77M+VMP", OpenLocationCodeHelper.Shorten(katipunanFull, katipunanLat, katipunanLng));
+        Assert.Equal("6QW5G77M+VMP", OpenLocationCodeHelper.RecoverNearest("G77M+VMP", katipunanLat, katipunanLng));
+        Assert.True(OpenLocationCodeHelper.MatchesCoordinates(katipunanFull, katipunanLat, katipunanLng));
+        Assert.True(OpenLocationCodeHelper.MatchesCoordinates("G77M+VMP", katipunanLat, katipunanLng, katipunanLat, katipunanLng));
+        Assert.False(OpenLocationCodeHelper.MatchesCoordinates(katipunanFull, 8.5247, katipunanLng));
+
+        // 2. Poblacion sample coordinates + strict area containment
+        const double poblacionLat = 8.510451;
+        const double poblacionLng = 123.279993;
+        string poblacionFull = OpenLocationCodeHelper.Encode(poblacionLat, poblacionLng);
+        Assert.Equal("6QW5G76H+5XQ", poblacionFull);
+        Assert.Equal("G76H+5XQ", OpenLocationCodeHelper.Shorten(poblacionFull, katipunanLat, katipunanLng));
+        PlusCodeArea poblacionArea = OpenLocationCodeHelper.Decode(poblacionFull);
+        Assert.Equal(11, poblacionArea.CodeLength);
+        Assert.True(
+            poblacionArea.SouthLatitude <= poblacionLat && poblacionLat < poblacionArea.NorthLatitude,
+            $"Expected latitude {poblacionLat} in [{poblacionArea.SouthLatitude}, {poblacionArea.NorthLatitude}).");
+        Assert.True(
+            poblacionArea.WestLongitude <= poblacionLng && poblacionLng < poblacionArea.EastLongitude,
+            $"Expected longitude {poblacionLng} in [{poblacionArea.WestLongitude}, {poblacionArea.EastLongitude}).");
+
+        // 3. Global official OLC reference vectors & boundary conditions
+        Assert.Equal("8FVC9G8F+6XQ", OpenLocationCodeHelper.Encode(47.365590, 8.524997)); // Zurich
+        string dublinFull = OpenLocationCodeHelper.Encode(53.339688, -6.236688); // Dublin
+        Assert.Equal("9C5M8QQ7+V8F", dublinFull);
+        Assert.Equal("9C5M8QQ7+V8F", OpenLocationCodeHelper.Shorten(dublinFull, katipunanLat, katipunanLng));
+        Assert.Equal("CFX2X2X2+X2R", OpenLocationCodeHelper.Encode(90.0, 0.0)); // North Pole
+        Assert.Equal(
+            OpenLocationCodeHelper.Encode(0.0, 180.0),
+            OpenLocationCodeHelper.Encode(0.0, -180.0)); // Antimeridian wrap
+
+        // 4. FormatWithPlusCode formatting & idempotency
+        const string baseBarangayLabel = "Barangay Uno (Poblacion), Katipunan, Zamboanga del Norte";
+        string formatted = OpenLocationCodeHelper.FormatWithPlusCode(poblacionLat, poblacionLng, baseBarangayLabel);
+        Assert.Equal($"G76H+5XQ, {baseBarangayLabel}", formatted);
+        Assert.Equal(formatted, OpenLocationCodeHelper.FormatWithPlusCode(poblacionLat, poblacionLng, formatted));
+    }
+
+    [Fact]
+    public async Task PlusCodeLabels_PreservePlusSignAcrossSanitizerCreateReportBeaconAndBlankDispatchFallback()
+    {
+        // 1. InputSanitizer preserves '+' verbatim
+        const string expectedCleanLabel = "G76H+5XQ, Barangay Uno (Poblacion), Katipunan, Zamboanga del Norte";
+        Assert.Equal(expectedCleanLabel, InputSanitizer.Sanitize(expectedCleanLabel));
+
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.pluscode@resqtrack.gov.ph");
+        ReportService reportService = CreateReportService(db);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"resq_pluscode_{Guid.NewGuid():N}");
+        try
+        {
+            // 2. ReportService.CreateReportAsync preserves '+' even with <script> / CRLF injection attempts
+            const string createInjectionLabel =
+                "<script>alert('xss')</script>G76H+5XQ, Barangay Uno (Poblacion)\r\nKatipunan, Zamboanga del Norte";
+            ReportResponse created = await reportService.CreateReportAsync(
+                civilian.Id,
+                new CreateReportRequest(
+                    Title: "Plus Code Sanitization Incident",
+                    Note: "Verifying Plus Code preservation on create",
+                    Category: IncidentCategory.MedicalEmergency,
+                    Severity: IncidentSeverity.High,
+                    Latitude: 8.510451,
+                    Longitude: 123.279993,
+                    GpsAccuracyMeters: 5.0,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: false,
+                    LocationLabel: createInjectionLabel,
+                    ImageDataUrl: TinyPngDataUrl),
+                tempDir);
+
+            Assert.DoesNotContain("<script", created.LocationLabel, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("G76H+5XQ", created.LocationLabel, StringComparison.Ordinal);
+
+            // 3. ReportService.RecordDistressBeaconAsync preserves '+' and collapses CRLF without stripping '+'
+            const string beaconInjectionLabel =
+                "<script>fetch('http://evil.local')</script>G77M+VMP, Katipunan Municipal Hall\r\nZamboanga del Norte";
+            bool beaconSaved = await reportService.RecordDistressBeaconAsync(
+                created.Id,
+                new DistressBeaconRequest(
+                    Latitude: 8.5147,
+                    Longitude: 123.2842,
+                    GpsAccuracyMeters: 4.0,
+                    Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    LocationLabel: beaconInjectionLabel),
+                CancellationToken.None);
+
+            Assert.True(beaconSaved);
+            Report persistedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == created.Id);
+            Assert.DoesNotContain("<script", persistedReport.LocationLabel, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("\r", persistedReport.LocationLabel, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n", persistedReport.LocationLabel, StringComparison.Ordinal);
+            Assert.Equal("G77M+VMP, Katipunan Municipal Hall Zamboanga del Norte", persistedReport.LocationLabel);
+
+            // 4. DispatchRequestService.CreateAsync falls back to coordinate-matched Plus Code when LocationLabel is null or blank
+            var dispatchService = new DispatchRequestService(
+                db,
+                new AuditLogRepository(db),
+                new UserRepository(db),
+                new ReportRepository(db),
+                new DutyUnitRepository(db));
+
+            const string expectedFallbackLabel = "G76H+5XQ, Katipunan, Zamboanga del Norte (7109)";
+            DispatchRequestResponse nullFallback = await dispatchService.CreateAsync(
+                new CreateDispatchRequest(
+                    Direction: "MEDIC_REQUEST",
+                    TargetUnit: "LDRRMO",
+                    OriginUnit: "RHU",
+                    Title: "Blank Location Dispatch Fallback (Null)",
+                    Severity: "High",
+                    LocationLabel: null,
+                    Latitude: 8.510451,
+                    Longitude: 123.279993),
+                civilian.Id,
+                civilian.FullName,
+                "127.0.0.1",
+                CancellationToken.None);
+
+            DispatchRequestResponse blankFallback = await dispatchService.CreateAsync(
+                new CreateDispatchRequest(
+                    Direction: "MEDIC_REQUEST",
+                    TargetUnit: "LDRRMO",
+                    OriginUnit: "RHU",
+                    Title: "Blank Location Dispatch Fallback (Whitespace)",
+                    Severity: "High",
+                    LocationLabel: "   ",
+                    Latitude: 8.510451,
+                    Longitude: 123.279993),
+                civilian.Id,
+                civilian.FullName,
+                "127.0.0.1",
+                CancellationToken.None);
+
+            Assert.Equal(expectedFallbackLabel, nullFallback.LocationLabel);
+            Assert.Equal(expectedFallbackLabel, blankFallback.LocationLabel);
+            Assert.True(OpenLocationCodeHelper.MatchesCoordinates(
+                nullFallback.LocationLabel,
+                8.510451,
+                123.279993,
+                OpenLocationCodeHelper.KatipunanReferenceLatitude,
+                OpenLocationCodeHelper.KatipunanReferenceLongitude));
+
+            DispatchRequestRecord persistedDispatch = await db.DispatchRequests
+                .AsNoTracking()
+                .FirstAsync(d => d.Id == nullFallback.Id);
+            Assert.Equal(expectedFallbackLabel, persistedDispatch.LocationLabel);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private sealed class AlwaysGenuineOnlineVisionStrategy : IIncidentSceneAiAnalysisStrategy
     {
         public Task<IncidentImageAiAnalysisResponseDto> AnalyzeAsync(

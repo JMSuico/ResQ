@@ -24,7 +24,10 @@ import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import { KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  resolveDisplayLocationLabel,
+  resolveStreetAddressSync
+} from '@/Libs/Map/addressResolver';
 import { formatRelativeTime } from '@/Libs/Assets/formatters';
 import { getReportStatusProgression } from '@/Utils/reportStatusProgression';
 import { CivilianButton } from './Shared/CivilianButton';
@@ -54,7 +57,7 @@ export const CivilianLiveMapPage: React.FC = () => {
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
 
   const currentStreetAddress = useMemo(
-    () => resolvedAddress || resolveStreetAddressSync(coords.latitude, coords.longitude),
+    () => resolveDisplayLocationLabel(resolvedAddress, coords.latitude, coords.longitude),
     [resolvedAddress, coords.latitude, coords.longitude]
   );
 
@@ -162,7 +165,7 @@ export const CivilianLiveMapPage: React.FC = () => {
       myReports.forEach((r) => {
         const lat = Number(r.currentLatitude ?? r.latitude);
         const lng = Number(r.currentLongitude ?? r.longitude);
-        const resolvedStreet = r.locationLabel || resolveStreetAddressSync(lat, lng);
+        const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, lat, lng);
         list.push({
           id: `my-report-${r.id}`,
           lat,
@@ -206,7 +209,7 @@ export const CivilianLiveMapPage: React.FC = () => {
         .forEach((r) => {
           const lat = Number(r.currentLatitude ?? r.latitude);
           const lng = Number(r.currentLongitude ?? r.longitude);
-          const resolvedStreet = r.locationLabel || resolveStreetAddressSync(lat, lng);
+          const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, lat, lng);
           list.push({
             id: `community-report-${r.id}`,
             lat,
@@ -403,7 +406,11 @@ export const CivilianLiveMapPage: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
             {myReports.map((r) => {
               const statusInfo = getReportStatusProgression(r);
-              const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
+              const resolvedStreet = resolveDisplayLocationLabel(
+                r.locationLabel,
+                Number(r.currentLatitude ?? r.latitude),
+                Number(r.currentLongitude ?? r.longitude)
+              );
               return (
                 <button
                   key={r.id}

@@ -61,7 +61,7 @@ import {
   resolveIncidentInvolvedAgencies
 } from '@/Shared/radarPointerCategories';
 import { KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
-import { resolveStreetAddressSync, isRawCoordinateLabel } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
 import {
@@ -258,11 +258,11 @@ export const SubmittedReportsPage: FC = () => {
             (Boolean(rep.verifiedAt) || s === 'verified' || Boolean(rep.isVerified));
           const safePhoto = rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : null;
           const refCode = rep.referenceCode || `RESQ-${rep.id.slice(0, 8).toUpperCase()}`;
-          const lat = rep.latitude ?? KATIPUNAN_BASE_COORDS.latitude;
-          const lng = rep.longitude ?? KATIPUNAN_BASE_COORDS.longitude;
-          const resolvedLocation = !isRawCoordinateLabel(rep.locationLabel)
-            ? rep.locationLabel
-            : resolveStreetAddressSync(lat, lng);
+          const rawLat = Number(rep.currentLatitude ?? rep.latitude);
+          const rawLng = Number(rep.currentLongitude ?? rep.longitude);
+          const safeLat = Number.isFinite(rawLat) ? rawLat : KATIPUNAN_BASE_COORDS.latitude;
+          const safeLng = Number.isFinite(rawLng) ? rawLng : KATIPUNAN_BASE_COORDS.longitude;
+          const resolvedLocation = resolveDisplayLocationLabel(rep.locationLabel, safeLat, safeLng);
 
           return {
             id: rep.id,
@@ -272,8 +272,8 @@ export const SubmittedReportsPage: FC = () => {
             severity: rep.severity || 'Medium',
             status: rep.status || 'Reported',
             locationLabel: resolvedLocation,
-            latitude: lat,
-            longitude: lng,
+            latitude: safeLat,
+            longitude: safeLng,
             ipAddress: rep.submittedIpAddress || 'Unavailable',
             reporterRole: rep.reporterRole || undefined,
             responderName: rep.reporterName || 'Unknown Reporter',

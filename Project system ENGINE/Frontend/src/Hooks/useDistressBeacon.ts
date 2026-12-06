@@ -6,7 +6,11 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { sendDistressBeacon } from '@/Endpoints/reportsApi';
-import { resolveStreetAddressAsync, resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import {
+  resolveDisplayLocationLabel,
+  resolveStreetAddressAsync,
+  resolveStreetAddressSync
+} from '@/Libs/Map/addressResolver';
 
 export interface DistressBeaconOptions {
   readonly activeIncidentId?: string | null;
@@ -56,9 +60,10 @@ export const useDistressBeacon = (options: DistressBeaconOptions = {}): Distress
           const timestamp = position.timestamp || Date.now();
 
           try {
-            const matchedLocationLabel = await resolveStreetAddressAsync(lat, lng).catch(() =>
+            const candidateLabel = await resolveStreetAddressAsync(lat, lng).catch(() =>
               resolveStreetAddressSync(lat, lng)
             );
+            const matchedLocationLabel = resolveDisplayLocationLabel(candidateLabel, lat, lng);
             await sendDistressBeacon(activeIncidentId, {
               latitude: lat,
               longitude: lng,

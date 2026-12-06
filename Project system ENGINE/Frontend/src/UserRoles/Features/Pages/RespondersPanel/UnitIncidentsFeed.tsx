@@ -18,7 +18,7 @@ import {
   ReportEvidenceRecordDto,
   ReportItem
 } from '@/Endpoints/reportsApi';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import {
   ImageLightboxModal,
   AuthenticatedImage,
@@ -810,8 +810,11 @@ export const UnitIncidentsFeed: React.FC = () => {
             const effectiveStatus = getEffectiveStatus(inc);
             const isResponded = effectiveStatus === 'Responded';
             const incEvidences = evidenceMap[inc.id] || [];
-            const resolvedStreet =
-              inc.locationLabel || resolveStreetAddressSync(inc.latitude, inc.longitude);
+            const resolvedStreet = resolveDisplayLocationLabel(
+              inc.locationLabel,
+              inc.latitude,
+              inc.longitude
+            );
 
             const normalizedSeverity = normalizeIncidentSeverity(inc.severity);
             const isCritical = normalizedSeverity === 'Critical';
@@ -1036,8 +1039,11 @@ export const UnitIncidentsFeed: React.FC = () => {
               {paginatedItems.map((inc) => {
                 const statusBadge = resolveUnitStatusBadge(inc);
                 const incEvidences = evidenceMap[inc.id] || [];
-                const resolvedStreet =
-                  inc.locationLabel || resolveStreetAddressSync(inc.latitude, inc.longitude);
+                const resolvedStreet = resolveDisplayLocationLabel(
+                  inc.locationLabel,
+                  inc.latitude,
+                  inc.longitude
+                );
 
                 return (
                   <tr
@@ -1169,9 +1175,11 @@ export const UnitIncidentsFeed: React.FC = () => {
           detailStatusLower === 'closed' ||
           detailStatusLower === 'completed' ||
           Boolean(selectedDetailIncident.resolvedAt || selectedDetailIncident.closedAt);
-        const detailStreet =
-          selectedDetailIncident.locationLabel ||
-          resolveStreetAddressSync(selectedDetailIncident.latitude, selectedDetailIncident.longitude);
+        const detailStreet = resolveDisplayLocationLabel(
+          selectedDetailIncident.locationLabel,
+          selectedDetailIncident.latitude,
+          selectedDetailIncident.longitude
+        );
 
         return (
           <DefaultFloatingModalCard

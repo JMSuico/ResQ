@@ -35,10 +35,9 @@ import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import {
   calculateHaversineDistanceKm,
   calculateDynamicEtaMinutes,
-  KATIPUNAN_BASE_COORDS,
-  getKatipunanBarangay
+  KATIPUNAN_BASE_COORDS
 } from '@/Libs/Map/mapAccuracy';
-import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
+import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import {
   normalizeIncidentSeverity,
   resolveSeverityBadgeClasses,
@@ -270,7 +269,7 @@ export const StrategicMapPage: FC = () => {
       type: 'fixture' as const,
       category: fix.category,
       agency: fix.assignedUnitType,
-      locationLabel: resolveStreetAddressSync(Number(fix.latitude), Number(fix.longitude))
+      locationLabel: resolveDisplayLocationLabel(undefined, Number(fix.latitude), Number(fix.longitude))
     })),
     ...reports
       .filter((r) => matchesReportAgencyFilter(r, filterAgency, roster))
@@ -297,7 +296,11 @@ export const StrategicMapPage: FC = () => {
         isBlurry: Boolean(rep.isBlurry),
         requiresManualVerification: rep.requiresManualVerification,
         gpsAccuracyMeters: rep.gpsAccuracyMeters ?? undefined,
-        locationLabel: rep.locationLabel || resolveStreetAddressSync(Number(rep.currentLatitude ?? rep.latitude), Number(rep.currentLongitude ?? rep.longitude)),
+        locationLabel: resolveDisplayLocationLabel(
+          rep.locationLabel,
+          Number(rep.currentLatitude ?? rep.latitude),
+          Number(rep.currentLongitude ?? rep.longitude)
+        ),
         description: rep.note || undefined,
         allocatedUnitId: rep.allocatedUnitId,
         allocatedUnitCode: rep.allocatedUnitCode,
@@ -318,7 +321,7 @@ export const StrategicMapPage: FC = () => {
         type: 'gps' as const,
         agency: u.agency,
         status: u.status,
-        locationLabel: resolveStreetAddressSync(Number(u.baseLatitude), Number(u.baseLongitude))
+        locationLabel: resolveDisplayLocationLabel(undefined, Number(u.baseLatitude), Number(u.baseLongitude))
       }))
   ], [fixtures, reports, roster, filterAgency]);
 
@@ -553,7 +556,11 @@ export const StrategicMapPage: FC = () => {
               </div>
               <p className="text-xs text-[#A83B4D] flex items-center gap-1.5 mt-1">
                 <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
-                {selectedIncident.locationLabel || getKatipunanBarangay(selectedIncident.latitude, selectedIncident.longitude)}
+                {resolveDisplayLocationLabel(
+                  selectedIncident.locationLabel,
+                  Number(selectedIncident.currentLatitude ?? selectedIncident.latitude),
+                  Number(selectedIncident.currentLongitude ?? selectedIncident.longitude)
+                )}
               </p>
               <div className="mt-2.5 pt-2.5 border-t border-[#670626]/15 flex items-center justify-between font-mono text-xs">
                 <span className="text-[#A83B4D]">Severity:</span>
@@ -610,7 +617,7 @@ export const StrategicMapPage: FC = () => {
               <h3 className="font-bold text-[#670626] text-base truncate">{selectedFixture.title}</h3>
               <p className="text-xs text-[#A83B4D] flex items-center gap-1.5 mt-1">
                 <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
-                {resolveStreetAddressSync(Number(selectedFixture.latitude), Number(selectedFixture.longitude))}
+                {resolveDisplayLocationLabel(undefined, Number(selectedFixture.latitude), Number(selectedFixture.longitude))}
               </p>
               <div className="mt-2.5 pt-2.5 border-t border-[#670626]/15 space-y-1.5 font-mono text-xs">
                 <div className="flex items-center justify-between">
@@ -712,7 +719,11 @@ export const StrategicMapPage: FC = () => {
                     )}
 
                     <div className={`text-xs truncate ${isSelected ? 'text-[#E9D9D0]' : 'text-[#A83B4D]'}`}>
-                      {r.locationLabel || getKatipunanBarangay(r.latitude, r.longitude)}
+                      {resolveDisplayLocationLabel(
+                        r.locationLabel,
+                        Number(r.currentLatitude ?? r.latitude),
+                        Number(r.currentLongitude ?? r.longitude)
+                      )}
                     </div>
 
                     <div className={`flex items-center justify-between text-xs font-mono pt-1.5 border-t ${isSelected ? 'border-[#F7F1EA]/20' : 'border-[#670626]/10'}`}>
