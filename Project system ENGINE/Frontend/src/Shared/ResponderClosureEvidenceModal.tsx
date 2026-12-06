@@ -1,5 +1,5 @@
 // [Layer: Shared]
-// ResponderClosureEvidenceModal.tsx -- Responder scene evidence upload, colleague tagging, and AI/Admin closure modal.
+// ResponderClosureEvidenceModal.tsx -- Responder scene evidence upload, colleague tagging, and manual Admin closure modal.
 // Universal arrow lambdas (=>). ZERO 'any', ZERO emojis.
 
 import React, { FC, useEffect, useRef, useState } from 'react';
@@ -10,7 +10,6 @@ import {
   FileCheck2,
   Loader2,
   ShieldAlert,
-  Sparkles,
   Upload,
   X
 } from 'lucide-react';
@@ -32,7 +31,7 @@ export interface ResponderClosureEvidenceModalProps {
   onSubmitted?: (result: ClosureEvidenceSubmissionResult) => void;
 }
 
-type RequestedOutcomeOption = 'Auto' | 'InProgress' | 'Resolved';
+type RequestedOutcomeOption = 'InProgress' | 'Resolved';
 
 const MAX_IMAGE_WIDTH = 1280;
 const JPEG_QUALITY = 0.82;
@@ -79,10 +78,9 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [imageDataUrl, setImageDataUrl] = useState<string>('');
-  const [requestedOutcome, setRequestedOutcome] = useState<RequestedOutcomeOption>('Auto');
+  const [requestedOutcome, setRequestedOutcome] = useState<RequestedOutcomeOption>('Resolved');
   const [notes, setNotes] = useState<string>('');
   const [selectedColleagues, setSelectedColleagues] = useState<ColleagueResponderItem[]>([]);
-  const [triggerAiAutoApprove, setTriggerAiAutoApprove] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -91,10 +89,9 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
   useEffect(() => {
     if (!isOpen) return;
     setImageDataUrl('');
-    setRequestedOutcome('Auto');
+    setRequestedOutcome('Resolved');
     setNotes('');
     setSelectedColleagues([]);
-    setTriggerAiAutoApprove(true);
     setErrorMessage(null);
     setSubmissionResult(null);
   }, [isOpen, incident?.id]);
@@ -118,7 +115,7 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
     e.preventDefault();
     if (!incident) return;
     if (!imageDataUrl) {
-      setErrorMessage('Please upload or capture scene evidence photo before submitting.');
+      setErrorMessage('Attach a scene photo first.');
       return;
     }
 
@@ -131,7 +128,7 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
         notes: notes.trim() || undefined,
         requestedOutcome,
         taggedColleagueIds: selectedColleagues.map((c) => c.id),
-        triggerAiAutoApprove
+        triggerAiAutoApprove: false
       });
 
       setSubmissionResult(result);
@@ -169,19 +166,14 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
     subtitle: string;
   }> = [
     {
-      value: 'Auto',
-      title: 'Auto (Let AI Decide)',
-      subtitle: 'AI classifies Done vs Working Progress'
-    },
-    {
       value: 'InProgress',
       title: 'Working Progress',
-      subtitle: 'Ongoing treatment, suppression, or investigation'
+      subtitle: 'Ongoing field action'
     },
     {
       value: 'Resolved',
-      title: 'Case Done / Resolved',
-      subtitle: 'Scene cleared, stabilized, or resolved'
+      title: 'Done (Pending Admin)',
+      subtitle: 'Closure pending Admin approval'
     }
   ];
 
@@ -191,7 +183,7 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
       return {
         container: 'bg-emerald-50 border-emerald-400 text-emerald-950',
         badge: 'bg-emerald-600 text-white',
-        label: 'MARK AS DONE'
+        label: 'DONE'
       };
     }
     if (normVerdict.includes('progress') || normVerdict.includes('working')) {
@@ -204,7 +196,7 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
     return {
       container: 'bg-amber-50 border-amber-400 text-amber-950',
       badge: 'bg-amber-600 text-white',
-      label: 'AWAITING ADMIN MANUAL APPROVE'
+      label: 'PENDING ADMIN APPROVAL'
     };
   };
 
@@ -212,11 +204,11 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
     <DefaultFloatingModalCard
       isOpen={isOpen}
       onClose={onClose}
-      title="Submit Duty Evidence & Case Outcome"
+      title="Closure Evidence"
       subtitle={
         incident
           ? `${incident.referenceCode || incident.id} · ${incident.title}`
-          : 'Scene Evidence & Closure Review'
+          : 'Scene Evidence'
       }
       size="2xl"
       footer={
@@ -266,13 +258,8 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
 
               <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                 <span className="px-2 py-0.5 rounded bg-white/75 border border-black/10 font-bold">
-                  Approval Mode: {submissionResult.approvalMode}
+                  Mode: {submissionResult.approvalMode}
                 </span>
-                {submissionResult.modelUsed && (
-                  <span className="px-2 py-0.5 rounded bg-white/75 border border-black/10">
-                    Model: {submissionResult.modelUsed}
-                  </span>
-                )}
               </div>
 
               {submissionResult.aiReasoning && (
@@ -296,7 +283,7 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
           <div className="flex items-center justify-between">
             <label className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#670626]">
               <Camera className="w-3.5 h-3.5 text-[#A83B4D]" />
-              <span>Scene Action / Resolution Photo Evidence</span>
+              <span>Scene Photo</span>
             </label>
             {imageDataUrl && !submissionResult && (
               <button
@@ -359,10 +346,10 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
                     <Camera className="w-5 h-5" />
                   </div>
                   <div className="text-xs font-bold text-[#670626]">
-                    Capture or Upload Field Evidence Photo
+                    Upload Scene Photo
                   </div>
                   <p className="text-[11px] font-mono text-[#7A4E59] max-w-md">
-                    Photo of scene on investigation, injured victim treated, suspect apprehended, or fire contained.
+                    Action, treatment, or cleared scene.
                   </p>
                 </>
               )}
@@ -374,9 +361,9 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
         <div className="space-y-1.5">
           <label className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#670626]">
             <Clock className="w-3.5 h-3.5 text-[#A83B4D]" />
-            <span>Requested Case Outcome</span>
+            <span>Case Outcome</span>
           </label>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {outcomeOptions.map((opt) => {
               const isSelected = requestedOutcome === opt.value;
               return (
@@ -408,14 +395,14 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
         {/* Responder Notes */}
         <div className="space-y-1.5">
           <label className="block text-xs font-extrabold uppercase tracking-wider text-[#670626]">
-            Field Notes &amp; Actions Taken
+            Field Notes
           </label>
           <textarea
             rows={3}
             value={notes}
             disabled={Boolean(submissionResult)}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="Describe victim treatment, containment status, suspect custody, or ongoing scene work..."
+            placeholder="Actions taken or scene status..."
             className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-xs font-mono text-[#3B1722] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 disabled:opacity-60"
           />
         </div>
@@ -428,25 +415,13 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
           disabled={Boolean(submissionResult)}
         />
 
-        {/* Trigger AI Evaluation Toggle */}
-        <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#E9D9D0]/55 border border-[#D8C1B5] cursor-pointer">
-          <input
-            type="checkbox"
-            checked={triggerAiAutoApprove}
-            disabled={Boolean(submissionResult)}
-            onChange={(e) => setTriggerAiAutoApprove(e.target.checked)}
-            className="mt-0.5 h-4 w-4 rounded border-[#670626] text-[#670626] focus:ring-[#A83B4D]"
-          />
-          <div className="text-xs">
-            <div className="font-extrabold text-[#670626] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#A83B4D]" />
-              <span>Run AI Closure Verification &amp; Auto-Approve</span>
-            </div>
-            <p className="text-[11px] font-mono text-[#7A4E59] mt-0.5">
-              When enabled, AI inspects the photo evidence and notes to auto-approve Done or Working Progress; otherwise routes to Admin Manual Approve.
-            </p>
-          </div>
-        </label>
+        {/* Manual Admin Approval Notice */}
+        <div className="flex items-center gap-2.5 p-3 rounded-xl bg-[#E9D9D0]/55 border border-[#D8C1B5] text-xs">
+          <Clock className="w-4 h-4 text-[#670626] flex-shrink-0" />
+          <span className="font-mono font-bold text-[#670626]">
+            Routes to LDRRMO Admin for manual approval.
+          </span>
+        </div>
       </form>
     </DefaultFloatingModalCard>
   );

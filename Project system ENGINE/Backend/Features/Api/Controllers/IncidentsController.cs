@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
+using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Services.Interfaces;
 
@@ -23,6 +24,11 @@ public class IncidentsController(ITriageService triageService, IReportService re
 
     private Guid CurrentUserId =>
         HttpContext.Items["UserId"] is Guid uid ? uid : Guid.Empty;
+
+    private ResponderUnitType CallerUnit =>
+        HttpContext?.Items["UserUnit"] is ResponderUnitType unit && unit != ResponderUnitType.None
+            ? unit
+            : (HttpContext?.Items["User"] is User user ? user.Unit : ResponderUnitType.None);
 
     [HttpPost("incidents")]
     public async Task<IActionResult> CreateIncidentAsync([FromBody] CreateReportRequest request, CancellationToken ct)
@@ -60,10 +66,11 @@ public class IncidentsController(ITriageService triageService, IReportService re
     public async Task<IActionResult> GetAllIncidentsAsync(CancellationToken ct) =>
         HttpContext?.Items["UserRole"] switch
         {
+            UserRole.LDRRMO_Admin => Ok(await reportService.GetAllReportsAsync(ct)),
+            UserRole.Responder => Ok(await reportService.GetScopedReportsForResponderAsync(CallerUnit, ct)),
             UserRole.Civilian => HttpContext.Items["UserId"] is Guid uid && uid != Guid.Empty
-                ? Ok(await reportService.GetMyReportsAsync(uid, ct))
+                ? Ok(await reportService.GetReportsForCivilianAsync(uid, ct))
                 : Unauthorized(),
-            UserRole.Responder or UserRole.LDRRMO_Admin => Ok(await reportService.GetAllReportsAsync(ct)),
             _ => Unauthorized()
         };
 
@@ -116,12 +123,16 @@ public class IncidentsController(ITriageService triageService, IReportService re
         if (HttpContext?.Items["UserRole"] is not UserRole role || CurrentUserId == Guid.Empty)
             return Unauthorized(new { message = "Authentication session required." });
 
-        bool mayAccess = role == UserRole.LDRRMO_Admin
-            || role == UserRole.Responder
-            || (role == UserRole.Civilian && (await reportService.GetMyReportsAsync(CurrentUserId, ct)).Any(r => r.Id == id));
+        bool mayAccess = role switch
+        {
+            UserRole.LDRRMO_Admin => true,
+            UserRole.Responder => (await reportService.GetScopedReportsForResponderAsync(CallerUnit, ct)).Any(r => r.Id == id),
+            UserRole.Civilian => (await reportService.GetMyReportsAsync(CurrentUserId, ct)).Any(r => r.Id == id),
+            _ => false
+        };
 
         if (!mayAccess)
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for your own reports." });
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for authorized reports." });
 
         return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
             ? Ok(new { message = "Distress beacon telemetry recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })

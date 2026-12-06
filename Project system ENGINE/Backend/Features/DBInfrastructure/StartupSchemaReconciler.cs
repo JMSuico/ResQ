@@ -3,6 +3,9 @@
 // databases (from prior commits or other PCs) receive all required columns and tables without batch aborts.
 
 using Backend.Features.Data;
+using Backend.Features.Data.Enums;
+using Backend.Features.Data.Models;
+using Backend.Features.Repositories.Implementations;
 using Microsoft.EntityFrameworkCore;
 
 namespace Backend.Features.DBInfrastructure;
@@ -18,12 +21,14 @@ public static class StartupSchemaReconciler
         if (db.Database.IsSqlServer())
         {
             await ReconcileSqlServerAsync(db, logger);
+            await BackfillLegacyReportVisibilityScopesAsync(db, logger);
             return;
         }
 
         if (db.Database.IsNpgsql())
         {
             await ReconcilePostgreSqlAsync(db, logger);
+            await BackfillLegacyReportVisibilityScopesAsync(db, logger);
         }
     }
 
@@ -123,6 +128,7 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID('dbo.Reports') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'ClosureApprovalMode') IS NULL ALTER TABLE [dbo].[Reports] ADD [ClosureApprovalMode] NVARCHAR(64) NULL;",
             "IF OBJECT_ID('dbo.Reports') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'TaggedColleaguesJson') IS NULL ALTER TABLE [dbo].[Reports] ADD [TaggedColleaguesJson] NVARCHAR(MAX) NULL;",
             "IF OBJECT_ID('Reports') IS NOT NULL AND COL_LENGTH('Reports', 'CaptureSource') IS NULL ALTER TABLE [Reports] ADD [CaptureSource] NVARCHAR(32) NULL;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'VisibilityScope') IS NULL ALTER TABLE [dbo].[Reports] ADD [VisibilityScope] INT NOT NULL CONSTRAINT [DF_Reports_VisibilityScope] DEFAULT 0;",
             """
             IF OBJECT_ID('BiometricEnrollments') IS NOT NULL
             BEGIN
@@ -460,6 +466,7 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"ClosureApprovalMode\" character varying(64);",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"TaggedColleaguesJson\" text;",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"CaptureSource\" character varying(32);",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"VisibilityScope\" integer NOT NULL DEFAULT 0;",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"VerificationTokenId\" character varying(64);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"AuthenticityVerdict\" character varying(40);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"FaceToIdMatchScore\" numeric(5,4);",
@@ -581,6 +588,43 @@ public static class StartupSchemaReconciler
         foreach (string sql in steps)
         {
             await ExecuteStepSafeAsync(db, sql, logger);
+        }
+    }
+
+    private static async Task BackfillLegacyReportVisibilityScopesAsync(AppDbContext db, ILogger logger)
+    {
+        try
+        {
+            List<Report> legacyReports = await db.Reports
+                .Include(r => r.AllocatedUnit)
+                .Where(r => r.VisibilityScope == ResponderVisibilityScope.UnassignedOrAdminOnly)
+                .ToListAsync();
+
+            if (legacyReports.Count == 0)
+            {
+                return;
+            }
+
+            int updatedCount = 0;
+            foreach (Report report in legacyReports)
+            {
+                ResponderVisibilityScope resolved = ReportRepository.ResolveEffectiveVisibilityScope(report);
+                if (resolved != ResponderVisibilityScope.UnassignedOrAdminOnly)
+                {
+                    report.VisibilityScope = resolved;
+                    updatedCount++;
+                }
+            }
+
+            if (updatedCount > 0)
+            {
+                await db.SaveChangesAsync();
+                logger.LogInformation("Backfilled VisibilityScope for {Count} legacy report(s).", updatedCount);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Legacy report VisibilityScope backfill skipped due to non-fatal condition.");
         }
     }
 

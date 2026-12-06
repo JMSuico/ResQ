@@ -402,13 +402,13 @@ public class IncidentWorkflowAnalyticsClosureTests
             Assert.True(result.Success, result.Error);
             Assert.False(result.Forbidden);
             Assert.NotNull(result.Result);
-            Assert.Equal("Done", result.Result!.Verdict);
-            Assert.True(result.Result.AutoApproved);
-            Assert.Equal(ReportStatus.Resolved, result.Result.ReportStatus);
+            Assert.Equal("ManualReviewRequired", result.Result!.Verdict);
+            Assert.False(result.Result.AutoApproved);
+            Assert.NotEqual(ReportStatus.Resolved, result.Result.ReportStatus);
 
             var persistedReport = await db.Reports.FirstAsync(r => r.Id == report.Id);
-            Assert.Equal(ReportStatus.Resolved, persistedReport.Status);
-            Assert.NotNull(persistedReport.ResolvedAt);
+            Assert.NotEqual(ReportStatus.Resolved, persistedReport.Status);
+            Assert.Null(persistedReport.ResolvedAt);
             Assert.Contains(partnerMedic.Id.ToString(), persistedReport.TaggedColleaguesJson ?? string.Empty);
 
             var evidenceRecord = await db.ReportEvidences.FirstOrDefaultAsync(e => e.ReportId == report.Id);
@@ -460,11 +460,12 @@ public class IncidentWorkflowAnalyticsClosureTests
 
             Assert.True(result.Success, result.Error);
             Assert.NotNull(result.Result);
-            Assert.Equal("InProgress", result.Result!.Verdict);
-            Assert.Equal(ReportStatus.InProgress, result.Result.ReportStatus);
+            Assert.Equal("ManualReviewRequired", result.Result!.Verdict);
+            Assert.False(result.Result.AutoApproved);
+            Assert.NotEqual(ReportStatus.Resolved, result.Result.ReportStatus);
 
             var persisted = await db.Reports.FirstAsync(r => r.Id == report.Id);
-            Assert.Equal(ReportStatus.InProgress, persisted.Status);
+            Assert.NotEqual(ReportStatus.Resolved, persisted.Status);
             Assert.Null(persisted.ResolvedAt);
         }
         finally

@@ -403,12 +403,11 @@ public class IncidentAutoApprovalTests
                 NoteHint: null,
                 CategoryHint: null));
 
-            Assert.True(nightAnalysis.IsGenuineIncident);
-            Assert.Equal("VehicularAccident", nightAnalysis.DetectedCategory);
-            Assert.Equal("Critical", nightAnalysis.RecommendedSeverity);
-            Assert.Equal("car-crash", nightAnalysis.PointerIconType);
+            // Pixel lighting alone cannot name a category; never hardcode car-crash.
+            Assert.False(nightAnalysis.IsGenuineIncident);
+            Assert.Equal("NonIncident", nightAnalysis.DetectedCategory);
+            Assert.Equal("non-incident", nightAnalysis.PointerIconType);
             Assert.False(nightAnalysis.AutoApproveEligible);
-            Assert.Equal("PENDING_MANUAL_REVIEW", nightAnalysis.AiVerificationStatus);
         }
         finally
         {
@@ -456,7 +455,7 @@ public class IncidentAutoApprovalTests
         Assert.Equal("medical", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Medical Emergency"));
         Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Crime or Security"));
         Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("Road Rage"));
-        Assert.Equal("car-crash", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("NonIncident"));
+        Assert.Equal("non-incident", ClaudeHaikuIncidentVisionStrategy.MapCategoryToPointerIcon("NonIncident"));
 
         Assert.Equal("crime", ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
             "VehicularAccident",

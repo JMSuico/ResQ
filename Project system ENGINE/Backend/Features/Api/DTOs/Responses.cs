@@ -166,7 +166,9 @@ public record ReportResponse(
     string? ClosureSummary = null,
     string? ClosureApprovalMode = null,
     List<TaggedColleagueDto>? TaggedColleagues = null,
-    string? CaptureSource = null
+    string? CaptureSource = null,
+    ResponderVisibilityScope VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly,
+    List<string>? InvolvedAgencies = null
 );
 
 public record TaggedColleagueDto(

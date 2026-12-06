@@ -1,11 +1,12 @@
 // [Layer: Shared]
-// Responsibility: Interactive Leaflet satellite command map with 16 Tactical Incident Pointer Categories,
+// Responsibility: Interactive Leaflet Google Maps command map with 17 Tactical Incident Pointer Categories,
 // RHU Medic vs Non-Medic role filtering, Pale Non-Medic Pointer mode, Dynamic Centered Pointer Modal,
 // IP Address + GPS + Street Address + Picture Evidence display, 5-Minute Verification Loading Timer,
 // dynamic proximity circles and lines to closest on-duty units, and prominent pulsing red/amber markers for new incidents.
 // Universal lambda expressions (=>). 100% pure Lucide icons (zero emojis).
 
 import React, { FC, useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
@@ -17,7 +18,6 @@ import {
   MapPin,
   Cpu,
   Navigation,
-  Clock,
   CheckCircle2,
   Send,
   X,
@@ -27,24 +27,29 @@ import {
   GripHorizontal,
   Plus,
   Minus,
-  Crosshair
+  Crosshair,
+  Map as MapIcon
 } from 'lucide-react';
 import {
   RADAR_POINTER_CATEGORIES,
   MEDIC_ALLOWED_POINTER_CATEGORIES,
   NON_MEDIC_POINTER_CATEGORIES,
+  NON_INCIDENT_POINTER_META,
+  SVG_NON_INCIDENT,
   RadarPointerCategoryMeta,
   resolvePointerCategory,
   resolveIncidentBeaconVisual,
   resolveResponderBadgeVisual,
+  resolveIncidentInvolvedAgencies,
+  isIncidentVisibleToViewer,
   getMedicPointerSettings,
   saveMedicPointerSettings,
-  formatTwoMinCountdown,
   formatDateTimeWithSecondsAmPm,
-  parseIncidentTimestampMs,
   shouldPulseIncidentBeacon,
-  RESPONDED_GREEN_COLOR,
-  TWO_MINUTE_CLOSE_SECONDS
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses,
+  AGENCY_BRAND_COLORS,
+  WORKING_PROGRESS_COLOR
 } from './radarPointerCategories';
 import { ImageLightboxModal, LightboxMediaItem } from './ImageLightboxModal';
 import { AuthenticatedImage } from './AuthenticatedImage';
@@ -98,6 +103,9 @@ export interface IncidentPinData {
   displayPrefix?: string;
   isFixture?: boolean;
   rawReportedAt?: string | number | null;
+  visibilityScope?: string | null;
+  involvedAgencies?: string[];
+  isOwnReport?: boolean;
 }
 
 export interface MapMarker {
@@ -130,6 +138,9 @@ export interface MapMarker {
   gpsAccuracyMeters?: number;
   allocatedUnitId?: string | null;
   allocatedUnitCode?: string | null;
+  visibilityScope?: string | null;
+  involvedAgencies?: string[];
+  isOwnReport?: boolean;
 }
 
 export interface ResponderMapUnit {
@@ -168,64 +179,26 @@ export interface SatelliteCommandMapProps {
 interface PinLifecycleState {
   isWorkingProgress: boolean;
   isDone: boolean;
-  elapsedSeconds: number;
-  remainingFadeSeconds: number;
-  isFadedOut: boolean;
-  fadeOpacity: number;
 }
 
 const computePinLifecycle = (
-  inc: Pick<IncidentPinData, 'status' | 'resolvedAt' | 'closedAt'>,
-  nowMs: number
+  inc: Pick<IncidentPinData, 'status' | 'resolvedAt' | 'closedAt'>
 ): PinLifecycleState => {
   const statusLower = (inc.status || '').trim().toLowerCase();
-  const isWorkingProgress =
-    statusLower === 'inprogress' ||
-    statusLower === 'workingprogress' ||
-    statusLower === 'in_progress';
   const doneTsRaw = inc.resolvedAt || inc.closedAt || null;
   const isDone =
     statusLower === 'resolved' ||
     statusLower === 'closed' ||
     Boolean(doneTsRaw);
-
-  if (!isDone) {
-    return {
-      isWorkingProgress,
-      isDone: false,
-      elapsedSeconds: 0,
-      remainingFadeSeconds: TWO_MINUTE_CLOSE_SECONDS,
-      isFadedOut: false,
-      fadeOpacity: 1
-    };
-  }
-
-  const doneMs = doneTsRaw ? parseIncidentTimestampMs(doneTsRaw) : null;
-  if (doneMs === null) {
-    return {
-      isWorkingProgress: false,
-      isDone: true,
-      elapsedSeconds: 0,
-      remainingFadeSeconds: TWO_MINUTE_CLOSE_SECONDS,
-      isFadedOut: false,
-      fadeOpacity: 1
-    };
-  }
-
-  const elapsedSeconds = Math.max(0, Math.floor((nowMs - doneMs) / 1000));
-  const remainingFadeSeconds = Math.max(0, TWO_MINUTE_CLOSE_SECONDS - elapsedSeconds);
-  const isFadedOut = elapsedSeconds >= TWO_MINUTE_CLOSE_SECONDS;
-  const fadeOpacity = isFadedOut
-    ? 0
-    : Math.max(0.15, (TWO_MINUTE_CLOSE_SECONDS - elapsedSeconds) / TWO_MINUTE_CLOSE_SECONDS);
+  const isWorkingProgress =
+    !isDone &&
+    (statusLower === 'inprogress' ||
+      statusLower === 'workingprogress' ||
+      statusLower === 'in_progress');
 
   return {
-    isWorkingProgress: false,
-    isDone: true,
-    elapsedSeconds,
-    remainingFadeSeconds,
-    isFadedOut,
-    fadeOpacity
+    isWorkingProgress,
+    isDone
   };
 };
 
@@ -267,11 +240,35 @@ const buildFallbackReportItem = (inc: IncidentPinData, displayPlace: string): Re
   isBlurry: Boolean(inc.isBlurry),
   requiresManualVerification: Boolean(inc.requiresManualVerification),
   recommendedAgencyUnit: inc.recommendedAgency || null,
+  pointerIconType: inc.pointerIconType ?? null,
   aiVerificationStatus: inc.aiVerificationStatus || null,
   closureSummary: inc.closureSummary || null,
   closureApprovalMode: inc.closureApprovalMode || null,
   taggedColleagues: inc.taggedColleagues || []
 });
+
+type GoogleMapLayerMode = 'hybrid' | 'roadmap' | 'satellite' | 'terrain';
+
+const GOOGLE_MAP_LAYER_OPTIONS: ReadonlyArray<{
+  mode: GoogleMapLayerMode;
+  label: string;
+  lyrs: string;
+}> = [
+  { mode: 'hybrid', label: 'Hybrid', lyrs: 'y' },
+  { mode: 'roadmap', label: 'Roadmap', lyrs: 'm' },
+  { mode: 'satellite', label: 'Satellite', lyrs: 's' },
+  { mode: 'terrain', label: 'Terrain', lyrs: 'p' }
+];
+
+const GOOGLE_LAYER_LYRS_MAP: Record<GoogleMapLayerMode, string> = {
+  hybrid: 'y',
+  roadmap: 'm',
+  satellite: 's',
+  terrain: 'p'
+};
+
+const buildGoogleTileUrl = (lyrs: string): string =>
+  `https://{s}.google.com/vt/lyrs=${lyrs}&x={x}&y={y}&z={z}`;
 
 // Katipunan, Zamboanga del Norte (7109) Municipal Sector Geofence & Strategic Bounding Box
 // (Matching exact territorial boundary from Nabilid/Tuburan on the West to Malugas/Punta on the East)
@@ -289,7 +286,7 @@ export const KATIPUNAN_MAX_PAN_BOUNDS: [[number, number], [number, number]] = [
 export const KATIPUNAN_CENTER: [number, number] = [8.51145, 123.28261];
 export const DEFAULT_KATIPUNAN_ZOOM = 15.25;
 export const MIN_KATIPUNAN_ZOOM = 12; // Strictly locks minimum zoom to Katipunan Municipal Sector
-export const MAX_KATIPUNAN_ZOOM = 19; // Ultra-high resolution satellite zoom
+export const MAX_KATIPUNAN_ZOOM = 20; // Ultra-high resolution Google Maps zoom
 const BOUNDS_PADDING: [number, number] = [16, 16];
 const MIN_ACCURACY_RADIUS_METERS = 15;
 const PAN_DURATION_SECONDS = 0.8;
@@ -318,6 +315,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
+  const baseTileLayerRef = useRef<L.TileLayer | null>(null);
+  const trafficTileLayerRef = useRef<L.TileLayer | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const accuracyCirclesLayerRef = useRef<L.LayerGroup | null>(null);
   const dispatchRoutesLayerRef = useRef<L.LayerGroup | null>(null);
@@ -336,11 +335,14 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   >(new Map());
 
   const [sortMode, setSortMode] = useState<'ALL' | 'FOR_MEDICS'>('ALL');
+  const [mapLayerMode, setMapLayerMode] = useState<GoogleMapLayerMode>('hybrid');
+  const [showTrafficLayer, setShowTrafficLayer] = useState<boolean>(false);
   const [pointerSettings, setPointerSettings] = useState(() => getMedicPointerSettings());
   const [showLegendDrawer, setShowLegendDrawer] = useState<boolean>(false);
   const [isExpandedFullscreen, setIsExpandedFullscreen] = useState<boolean>(false);
   const [activePointer, setActivePointer] = useState<IncidentPinData | null>(null);
-  const [tickNow, setTickNow] = useState<number>(() => Date.now());
+  const activePointerRef = useRef<IncidentPinData | null>(null);
+  activePointerRef.current = activePointer;
   const [lightboxOpen, setLightboxOpen] = useState<boolean>(false);
   const [calloutPoint, setCalloutPoint] = useState<{ x: number; y: number } | null>(null);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState<boolean>(false);
@@ -494,14 +496,6 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     };
   }, []);
 
-  // 1-second ticker for active 5-minute verification countdowns
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setTickNow(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
   // Normalizes all responder units from both `responders` prop and `markers` where type === 'gps'
   const allResponderUnits = useMemo(() => {
     const list: Array<{
@@ -577,7 +571,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     [resolvedAddressesByCoord]
   );
 
-  // Merge `incidents` and `markers` into a unified enriched list with 16-category resolution
+  // Merge `incidents` and `markers` into a unified enriched list with 17-category resolution
   // Excludes responder units (type === 'gps') which are rendered separately
   const unifiedIncidents: Array<IncidentPinData & { categoryMeta: RadarPointerCategoryMeta }> =
     useMemo(() => {
@@ -643,7 +637,10 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             allocatedUnitId: m.allocatedUnitId,
             allocatedUnitCode: m.allocatedUnitCode,
             displayPrefix: m.displayPrefix,
-            isFixture: m.type === 'fixture'
+            isFixture: m.type === 'fixture',
+            visibilityScope: m.visibilityScope,
+            involvedAgencies: m.involvedAgencies,
+            isOwnReport: m.isOwnReport
           });
         }
       });
@@ -654,6 +651,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           inc.category ||
           inc.type ||
           inc.pointerIconType ||
+          inc.aiVerificationStatus ||
           inc.description ||
           inc.title
             ? resolvePointerCategory({
@@ -664,6 +662,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                 description: inc.description,
                 severity: inc.severity,
                 pointerIconType: inc.pointerIconType,
+                aiVerificationStatus: inc.aiVerificationStatus,
                 id: inc.id
               })
             : RADAR_POINTER_CATEGORIES[index % RADAR_POINTER_CATEGORIES.length];
@@ -679,21 +678,14 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       });
     }, [incidents, markers]);
 
-  // Track faded-out incident IDs as a primitive key so visibleIncidents keeps a stable reference across 1s ticks
-  const expiredIdsKey = useMemo(
-    () =>
-      unifiedIncidents
-        .filter((inc) => computePinLifecycle(inc, tickNow).isFadedOut)
-        .map((inc) => inc.id)
-        .join('|'),
-    [unifiedIncidents, tickNow]
-  );
-
-  // Filter pointers based on SORT mode, Medic Pointer Settings, and 2-minute Done fade-out expiration
+  // Immediately remove solved/closed incidents and enforce strict visibility scope per viewer role
   const visibleIncidents = useMemo(() => {
-    const expiredSet = new Set(expiredIdsKey ? expiredIdsKey.split('|') : []);
     return unifiedIncidents.filter((inc) => {
-      if (expiredSet.has(inc.id)) {
+      if (computePinLifecycle(inc).isDone) {
+        return false;
+      }
+
+      if (!isIncidentVisibleToViewer(inc, roleFilter)) {
         return false;
       }
 
@@ -707,13 +699,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
       return true;
     });
-  }, [unifiedIncidents, sortMode, isViewerMedic, pointerSettings.hideNonMedicOnSort, expiredIdsKey]);
-
-  useEffect(() => {
-    if (activePointer && !visibleIncidents.some((inc) => inc.id === activePointer.id)) {
-      setActivePointer(null);
-    }
-  }, [activePointer, visibleIncidents]);
+  }, [unifiedIncidents, roleFilter, sortMode, isViewerMedic, pointerSettings.hideNonMedicOnSort]);
 
   useEffect(() => {
     const nextMap = new Map<string, IncidentPinData & { categoryMeta: RadarPointerCategoryMeta }>();
@@ -746,17 +732,20 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     };
   }, [visibleIncidents, resolvedAddressesByCoord]);
 
-  // Auto-close callout selection when an active pin completes its 120s fade-out
+  // Auto-close callout immediately when an active pin is resolved/closed or no longer visible
   useEffect(() => {
     if (!activePointer) return;
     const latest = unifiedIncidents.find((i) => i.id === activePointer.id) || activePointer;
-    const lifecycle = computePinLifecycle(latest, tickNow);
-    if (lifecycle.isFadedOut) {
+    if (computePinLifecycle(latest).isDone) {
       closedIncidentIdRef.current = activePointer.id;
       setActivePointer(null);
       onCloseCallout?.();
+      return;
     }
-  }, [activePointer, unifiedIncidents, tickNow, onCloseCallout]);
+    if (!visibleIncidents.some((inc) => inc.id === activePointer.id)) {
+      setActivePointer(null);
+    }
+  }, [activePointer, unifiedIncidents, visibleIncidents, onCloseCallout]);
 
   // Initialize Leaflet map
   useEffect(() => {
@@ -789,21 +778,15 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     map.attributionControl.setPosition('bottomleft');
     map.setMaxBounds(maxBounds);
 
-    L.tileLayer(
-      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    const baseTileLayer = L.tileLayer(
+      buildGoogleTileUrl(GOOGLE_LAYER_LYRS_MAP.hybrid),
       {
+        subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
         maxZoom: MAX_KATIPUNAN_ZOOM,
-        attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics'
+        attribution: 'Map data &copy; Google'
       }
     ).addTo(map);
-
-    L.tileLayer(
-      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
-      {
-        maxZoom: MAX_KATIPUNAN_ZOOM,
-        attribution: 'Labels &copy; Esri'
-      }
-    ).addTo(map);
+    baseTileLayerRef.current = baseTileLayer;
 
     const accuracyCirclesLayer = L.layerGroup().addTo(map);
     const dispatchRoutesLayer = L.layerGroup().addTo(map);
@@ -863,8 +846,53 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         // Safe disposal
       }
       mapInstanceRef.current = null;
+      baseTileLayerRef.current = null;
+      trafficTileLayerRef.current = null;
     };
   }, []);
+
+  // Swap Google Maps base layer cleanly without recreating Leaflet map
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    const lyrs = GOOGLE_LAYER_LYRS_MAP[mapLayerMode];
+    const nextUrl = buildGoogleTileUrl(lyrs);
+    if (baseTileLayerRef.current) {
+      baseTileLayerRef.current.setUrl(nextUrl);
+    } else {
+      const baseLayer = L.tileLayer(nextUrl, {
+        subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+        maxZoom: MAX_KATIPUNAN_ZOOM,
+        attribution: 'Map data &copy; Google'
+      }).addTo(map);
+      baseLayer.bringToBack();
+      baseTileLayerRef.current = baseLayer;
+    }
+    if (trafficTileLayerRef.current) {
+      trafficTileLayerRef.current.bringToFront();
+    }
+  }, [mapLayerMode]);
+
+  // Toggle Google Maps real-time Traffic overlay without recreating map
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    if (showTrafficLayer) {
+      if (!trafficTileLayerRef.current) {
+        const trafficLayer = L.tileLayer(buildGoogleTileUrl('h,traffic'), {
+          subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+          maxZoom: MAX_KATIPUNAN_ZOOM,
+          opacity: 0.9,
+          attribution: 'Traffic &copy; Google'
+        }).addTo(map);
+        trafficTileLayerRef.current = trafficLayer;
+      }
+      trafficTileLayerRef.current.bringToFront();
+    } else if (trafficTileLayerRef.current) {
+      map.removeLayer(trafficTileLayerRef.current);
+      trafficTileLayerRef.current = null;
+    }
+  }, [showTrafficLayer]);
 
   // Smoothly pan when center coordinates change dynamically from outside
   useEffect(() => {
@@ -926,7 +954,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   // Keep activePointer coordinates synced when underlying telemetry moves (e.g. 1-BPM beacon)
   useEffect(() => {
     if (!activePointer) return;
-    const latest = unifiedIncidents.find((i) => i.id === activePointer.id);
+    const latest = visibleIncidents.find((i) => i.id === activePointer.id);
     if (
       latest &&
       (Math.abs(latest.lat - activePointer.lat) > 0.00001 ||
@@ -934,16 +962,17 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     ) {
       setActivePointer(latest);
     }
-  }, [unifiedIncidents, activePointer]);
+  }, [visibleIncidents, activePointer]);
 
-  // Sync external selectedIncidentId
+  // Sync external selectedIncidentId without wiping internal activePointer when parent omits or preserves null
   useEffect(() => {
     const didSelectedIdChange = prevSelectedIncidentIdRef.current !== selectedIncidentId;
     prevSelectedIncidentIdRef.current = selectedIncidentId;
+    const currentActive = activePointerRef.current;
 
     if (!selectedIncidentId) {
       closedIncidentIdRef.current = null;
-      if (lastFocusedIdRef.current !== null && !activePointer?.isFixture) {
+      if (didSelectedIdChange && lastFocusedIdRef.current !== null && !currentActive?.isFixture) {
         setActivePointer(null);
         lastFocusedIdRef.current = null;
       }
@@ -960,17 +989,17 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     }
 
     // Do not snap activePointer back if currently showing a fixture unless selectedIncidentId actively changed
-    if (activePointer?.isFixture && !didSelectedIdChange) {
+    if (currentActive?.isFixture && !didSelectedIdChange) {
       return;
     }
 
-    if (activePointer?.id === selectedIncidentId) {
+    if (currentActive?.id === selectedIncidentId) {
       lastFocusedIdRef.current = selectedIncidentId;
       return;
     }
 
-    const found = unifiedIncidents.find((i) => i.id === selectedIncidentId);
-    if (found && found.id !== activePointer?.id) {
+    const found = visibleIncidents.find((i) => i.id === selectedIncidentId);
+    if (found && found.id !== currentActive?.id) {
       lastFocusedIdRef.current = selectedIncidentId;
       setActivePointer(found);
       if (didSelectedIdChange) {
@@ -979,14 +1008,11 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     }
   }, [
     selectedIncidentId,
-    unifiedIncidents,
-    activePointer?.id,
-    activePointer?.isFixture,
+    visibleIncidents,
     smoothlyFocusIncident
   ]);
 
-  // Render static 16-category pointers onto Leaflet layer and bind click handlers ONCE per marker
-  // (Decoupled from tickNow, activePointer, and onSelectIncident so DOM nodes are never destroyed mid-click)
+  // Render static 17-category pointers onto Leaflet layer and bind click handlers ONCE per marker
   useEffect(() => {
     const markersLayer = markersLayerRef.current;
     const circlesLayer = accuracyCirclesLayerRef.current;
@@ -998,7 +1024,6 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     });
     latestIncidentByIdRef.current = latestMap;
 
-    const nowMs = Date.now();
     const activeIds = new Set<string>();
 
     visibleIncidents.forEach((inc) => {
@@ -1008,9 +1033,19 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       activeIds.add(inc.id);
 
       const meta = inc.categoryMeta;
-      const lifecycle = computePinLifecycle(inc, nowMs);
-      const isDone = lifecycle.isDone;
+      const lifecycle = computePinLifecycle(inc);
       const isWorkingProgress = lifecycle.isWorkingProgress;
+
+      const iconHintLower = (inc.pointerIconType || '').trim().toLowerCase();
+      const catLower = (inc.category || '').trim().toLowerCase();
+      const ptrCatLower = (inc.pointerCategory || '').trim().toLowerCase();
+      const isNonIncidentPin =
+        meta.code === 'NON_INCIDENT' ||
+        iconHintLower === 'non-incident' ||
+        iconHintLower === 'nonincident' ||
+        catLower === 'nonincident' ||
+        ptrCatLower === 'nonincident';
+      const effectiveMeta = isNonIncidentPin ? NON_INCIDENT_POINTER_META : meta;
 
       const viewerIsMedic =
         (roleFilter || '').toUpperCase().includes('MEDIC') ||
@@ -1019,54 +1054,49 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       const isPaleNonMedic =
         viewerIsMedic &&
         pointerSettings.paleNonMedicEnabled &&
-        !meta.isMedicAllowed &&
-        !isDone;
+        !effectiveMeta.isMedicAllowed;
 
       const beacon = resolveIncidentBeaconVisual(
         {
           category: inc.category,
           pointerCategory: inc.pointerCategory,
           pointerIconType: inc.pointerIconType,
+          aiVerificationStatus: inc.aiVerificationStatus,
           type: inc.type,
           title: inc.title,
           description: inc.description || inc.place,
           severity: inc.severity
         },
-        meta,
-        isDone
+        effectiveMeta,
+        false
       );
 
-      const pointerBgColor = isDone
-        ? RESPONDED_GREEN_COLOR
-        : isWorkingProgress
-        ? '#0284C7'
+      const pointerBgColor = isWorkingProgress
+        ? WORKING_PROGRESS_COLOR
+        : isNonIncidentPin
+        ? NON_INCIDENT_POINTER_META.color
         : beacon.bgColor;
-
-      const pinOpacity = isPaleNonMedic
-        ? 0.38
-        : isDone
-        ? lifecycle.fadeOpacity
-        : 1;
+      const svgMarkup = isNonIncidentPin ? SVG_NON_INCIDENT : beacon.svgMarkup;
 
       const paleStyle = isPaleNonMedic
-        ? `opacity: ${pinOpacity}; filter: grayscale(82%);`
-        : `opacity: ${pinOpacity.toFixed(3)};`;
+        ? 'opacity: 0.38; filter: grayscale(82%);'
+        : 'opacity: 1;';
 
       const statusLower = (inc.status || '').trim().toLowerCase();
       const pulseState = shouldPulseIncidentBeacon({
         status: inc.status,
         verifiedAt: inc.verifiedAt,
         reportedAt: inc.rawReportedAt,
-        isResponded: isDone,
+        isResponded: false,
         isFixture: inc.isFixture
       });
 
-      const isBlurryWarning = Boolean(inc.isBlurry) && !isDone && !isWorkingProgress;
+      const isBlurryWarning = Boolean(inc.isBlurry) && !isWorkingProgress && !isNonIncidentPin;
       const shouldPulse =
         (pulseState.shouldPulse || isBlurryWarning) &&
         !isPaleNonMedic &&
-        !isDone &&
-        !isWorkingProgress;
+        !isWorkingProgress &&
+        !isNonIncidentPin;
       const isNewUpload = shouldPulse && pulseState.isNewUpload;
       const isFastPulse = isNewUpload || isBlurryWarning;
       const effectivePulseColor = isBlurryWarning ? '#F59E0B' : pointerBgColor;
@@ -1086,32 +1116,12 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         `
         : '';
 
-      const statusBadgeHtml = isDone
-        ? `<span data-resqtrack-done-badge="true" style="position:absolute;top:-15px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 5px;border-radius:9999px;background:#059669;color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:7.5px;font-weight:800;letter-spacing:0.04em;line-height:1.25;box-shadow:0 2px 6px rgba(5,150,105,0.45);pointer-events:none;z-index:5;">MARK AS DONE · ${formatTwoMinCountdown(
-            lifecycle.remainingFadeSeconds
-          )}</span>`
-        : isWorkingProgress
-        ? '<span style="position:absolute;top:-14px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 5px;border-radius:9999px;background:#0284C7;color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:7.5px;font-weight:800;letter-spacing:0.04em;line-height:1.25;box-shadow:0 2px 6px rgba(2,132,199,0.45);pointer-events:none;z-index:5;">WORKING PROGRESS</span>'
+      const statusBadgeHtml = isWorkingProgress
+        ? `<span style="position:absolute;top:-14px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 5px;border-radius:9999px;background:${WORKING_PROGRESS_COLOR};color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:7.5px;font-weight:800;letter-spacing:0.04em;line-height:1.25;box-shadow:0 2px 6px rgba(217,119,6,0.45);pointer-events:none;z-index:5;">WORKING PROGRESS</span>`
         : isBlurryWarning
         ? '<span class="resqtrack-blur-badge">BLURRY</span>'
         : showNewPill
         ? '<span class="resqtrack-new-badge">NEW</span>'
-        : '';
-
-      // 2-minute SVG circular countdown ring around the pointer icon when Mark as Done
-      const ringRadius = 21;
-      const ringCircumference = 2 * Math.PI * ringRadius;
-      const ringProgress = lifecycle.remainingFadeSeconds / TWO_MINUTE_CLOSE_SECONDS;
-      const ringDashOffset = ringCircumference * (1 - Math.max(0, Math.min(1, ringProgress)));
-      const doneCountdownRingSvg = isDone
-        ? `<svg width="46" height="46" viewBox="0 0 46 46" style="position:absolute;top:-4px;left:-1px;pointer-events:none;z-index:3;transform:rotate(-90deg);">
-            <circle cx="23" cy="23" r="${ringRadius}" fill="none" stroke="rgba(255,255,255,0.35)" stroke-width="2.5" />
-            <circle data-resqtrack-ring-progress="true" data-circumference="${ringCircumference.toFixed(
-              2
-            )}" cx="23" cy="23" r="${ringRadius}" fill="none" stroke="#34D399" stroke-width="2.8" stroke-linecap="round" stroke-dasharray="${ringCircumference.toFixed(
-            2
-          )}" stroke-dashoffset="${ringDashOffset.toFixed(2)}" />
-          </svg>`
         : '';
 
       const dispatchHaloHtml = `<div class="resqtrack-dispatch-halo" data-resqtrack-halo="true" style="display:none;box-shadow:0 0 18px ${effectivePulseColor};"></div>`;
@@ -1131,8 +1141,11 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         ? 250
         : 0;
 
-      const useAssetPng = !isDone && !isWorkingProgress && Boolean(beacon.iconImageUrl || meta.iconImageUrl);
-      const pointerImgUrl = beacon.iconImageUrl || meta.iconImageUrl || '';
+      const useAssetPng =
+        !isNonIncidentPin &&
+        !isWorkingProgress &&
+        Boolean(beacon.iconImageUrl || effectiveMeta.iconImageUrl);
+      const pointerImgUrl = useAssetPng ? beacon.iconImageUrl || effectiveMeta.iconImageUrl || '' : '';
       const pngDropShadow = isBlurryWarning
         ? 'drop-shadow(0 0 8px rgba(245,158,11,0.92))'
         : isNewUpload
@@ -1140,14 +1153,14 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         : 'drop-shadow(0 4px 10px rgba(20,4,10,0.45))';
 
       const staticKey = [
-        meta.code,
+        effectiveMeta.code,
         pointerBgColor,
         effectiveRingColor,
         beacon.ariaLabel,
-        beacon.svgMarkup,
+        svgMarkup,
         pointerImgUrl,
         useAssetPng ? 'png' : 'vec',
-        isDone ? 'done' : isWorkingProgress ? 'wp' : isBlurryWarning ? 'blurry' : 'active',
+        isWorkingProgress ? 'wp' : isBlurryWarning ? 'blurry' : isNonIncidentPin ? 'noninc' : 'active',
         isPaleNonMedic ? 'pale' : 'full',
         shouldPulse ? 'pulse' : 'still',
         isFastPulse ? 'new' : 'std',
@@ -1158,16 +1171,15 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         ? `<img src="${pointerImgUrl}" alt="${beacon.ariaLabel}" class="${coreBadgeClass}" style="position:relative;width:44px;height:48px;object-fit:contain;display:block;pointer-events:none;z-index:2;filter:${pngDropShadow};" />`
         : `<div class="${coreBadgeClass}" style="position:relative;width:38px;height:38px;border-radius:9999px;background:${pointerBgColor};border:2.5px solid #F7F1EA;box-shadow:${coreBoxShadow};display:flex;align-items:center;justify-content:center;color:#FFFFFF;z-index:2;">
               <svg role="img" aria-label="${beacon.ariaLabel}" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 1px 2px rgba(0,0,0,0.45));">
-                ${beacon.svgMarkup}
+                ${svgMarkup}
               </svg>
             </div>
             <div style="width:10px;height:10px;background:${pointerBgColor};border-right:2px solid #F7F1EA;border-bottom:2px solid #F7F1EA;transform:rotate(45deg);margin-top:-6px;z-index:1;box-shadow:2px 2px 6px rgba(0,0,0,0.35);"></div>`;
 
       const pinHtml = `
-          <div data-resqtrack-pin-root="true" style="position:relative;width:44px;height:48px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow:visible;${paleStyle}transition:opacity 300ms ease;cursor:pointer;">
+          <div data-resqtrack-pin-root="true" style="position:relative;width:44px;height:48px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow:visible;${paleStyle}transition:opacity 200ms ease;cursor:pointer;">
             ${wavePulseHtml}
             ${dispatchHaloHtml}
-            ${doneCountdownRingSvg}
             ${statusBadgeHtml}
             ${pinCoreHtml}
           </div>
@@ -1206,7 +1218,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       const marker = L.marker([lat, lng], {
         icon: pinIcon,
         zIndexOffset: markerZIndexOffset,
-        title: `${meta.label} — ${inc.id}`
+        title: `${effectiveMeta.label} — ${inc.id}`
       });
 
       const incId = inc.id;
@@ -1233,7 +1245,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       });
     });
 
-    // Clean up expired or faded-out markers
+    // Clean up removed or closed markers immediately
     markerInstancesRef.current.forEach((val, id) => {
       if (!activeIds.has(id)) {
         markersLayer.removeLayer(val.marker);
@@ -1243,8 +1255,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     });
   }, [visibleIncidents, pointerSettings.paleNonMedicEnabled, roleFilter]);
 
-  // Lightweight DOM sync for 2-minute countdown text, fade opacity, and active target halo
-  // Updates marker.getElement() directly without calling setIcon() or detaching click handlers
+  // Lightweight DOM sync for active target halo & pale opacity without calling setIcon()
   useEffect(() => {
     const viewerIsMedic =
       (roleFilter || '').toUpperCase().includes('MEDIC') ||
@@ -1255,28 +1266,27 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       if (!entry) return;
 
       const meta = inc.categoryMeta;
-      const lifecycle = computePinLifecycle(inc, tickNow);
-      const isDone = lifecycle.isDone;
+      const lifecycle = computePinLifecycle(inc);
       const isWorkingProgress = lifecycle.isWorkingProgress;
       const isPaleNonMedic =
         viewerIsMedic &&
         pointerSettings.paleNonMedicEnabled &&
-        !meta.isMedicAllowed &&
-        !isDone;
+        !meta.isMedicAllowed;
 
       const pulseState = shouldPulseIncidentBeacon({
         status: inc.status,
         verifiedAt: inc.verifiedAt,
         reportedAt: inc.rawReportedAt,
-        isResponded: isDone,
+        isResponded: false,
         isFixture: inc.isFixture
       });
-      const isBlurryWarning = Boolean(inc.isBlurry) && !isDone && !isWorkingProgress;
+      const isNonIncidentPin = meta.code === 'NON_INCIDENT';
+      const isBlurryWarning = Boolean(inc.isBlurry) && !isWorkingProgress && !isNonIncidentPin;
       const shouldPulse =
         (pulseState.shouldPulse || isBlurryWarning) &&
         !isPaleNonMedic &&
-        !isDone &&
-        !isWorkingProgress;
+        !isWorkingProgress &&
+        !isNonIncidentPin;
       const isNewUpload = shouldPulse && pulseState.isNewUpload;
       const isTargetDispatch = selectedIncidentId === inc.id || activePointer?.id === inc.id;
 
@@ -1307,36 +1317,14 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
       const rootEl = el.querySelector('[data-resqtrack-pin-root="true"]') as HTMLElement | null;
       if (rootEl) {
-        const nextOpacity = isPaleNonMedic
-          ? '0.38'
-          : isDone
-          ? lifecycle.fadeOpacity.toFixed(3)
-          : '1';
+        const nextOpacity = isPaleNonMedic ? '0.38' : '1';
         if (rootEl.style.opacity !== nextOpacity) {
           rootEl.style.opacity = nextOpacity;
-        }
-      }
-
-      if (isDone) {
-        const badgeEl = el.querySelector('[data-resqtrack-done-badge="true"]') as HTMLElement | null;
-        if (badgeEl) {
-          const nextText = `MARK AS DONE · ${formatTwoMinCountdown(lifecycle.remainingFadeSeconds)}`;
-          if (badgeEl.textContent !== nextText) {
-            badgeEl.textContent = nextText;
-          }
-        }
-        const ringEl = el.querySelector('[data-resqtrack-ring-progress="true"]') as SVGElement | null;
-        if (ringEl) {
-          const circ = Number(ringEl.getAttribute('data-circumference') || '131.95');
-          const ringProgress = lifecycle.remainingFadeSeconds / TWO_MINUTE_CLOSE_SECONDS;
-          const dashOffset = circ * (1 - Math.max(0, Math.min(1, ringProgress)));
-          ringEl.setAttribute('stroke-dashoffset', dashOffset.toFixed(2));
         }
       }
     });
   }, [
     visibleIncidents,
-    tickNow,
     activePointer?.id,
     selectedIncidentId,
     pointerSettings.paleNonMedicEnabled,
@@ -1397,13 +1385,13 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     });
   }, [allResponderUnits]);
 
-  // Render high-tech concentric radar sonar rings centered on active/newest incident or Katipunan cluster
+  // Clear standalone radar sonar layer
   useEffect(() => {
     const radarLayer = radarRingsLayerRef.current;
     if (!radarLayer) return;
 
     radarLayer.clearLayers();
-  }, [activePointer, selectedIncidentId, visibleIncidents, tickNow]);
+  }, [activePointer, selectedIncidentId, visibleIncidents]);
 
   // When a report is clicked, dynamically center map and draw proximity circles or lines to closest on-duty units
   useEffect(() => {
@@ -1413,7 +1401,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     dispatchLayer.clearLayers();
 
     const selectedInc =
-      activePointer || unifiedIncidents.find((i) => i.id === selectedIncidentId);
+      activePointer || visibleIncidents.find((i) => i.id === selectedIncidentId);
     if (!selectedInc || typeof selectedInc.lat !== 'number' || typeof selectedInc.lng !== 'number') {
       return;
     }
@@ -1519,7 +1507,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
       dispatchLayer.addLayer(polyline);
     });
-  }, [activePointer, selectedIncidentId, unifiedIncidents, allResponderUnits]);
+  }, [activePointer, selectedIncidentId, visibleIncidents, allResponderUnits]);
 
   const handleTogglePaleNonMedic = () => {
     const updated = saveMedicPointerSettings({
@@ -1562,7 +1550,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   };
 
   const resolvedActivePointer = activePointer
-    ? unifiedIncidents.find((i) => i.id === activePointer.id) || activePointer
+    ? visibleIncidents.find((i) => i.id === activePointer.id) || null
     : null;
 
   const activeCategoryMeta = resolvedActivePointer
@@ -1574,20 +1562,61 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         description: resolvedActivePointer.description,
         severity: resolvedActivePointer.severity,
         pointerIconType: resolvedActivePointer.pointerIconType,
+        aiVerificationStatus: resolvedActivePointer.aiVerificationStatus,
         id: resolvedActivePointer.id
       })
     : null;
 
+  const activeInvolvedAgencies = resolvedActivePointer
+    ? resolveIncidentInvolvedAgencies({
+        visibilityScope: resolvedActivePointer.visibilityScope,
+        involvedAgencies: resolvedActivePointer.involvedAgencies,
+        recommendedAgency: resolvedActivePointer.recommendedAgency,
+        category: resolvedActivePointer.category,
+        title: resolvedActivePointer.title,
+        description: resolvedActivePointer.description,
+        severity: resolvedActivePointer.severity,
+        allocatedUnitCode: resolvedActivePointer.allocatedUnitCode
+      })
+    : [];
+
   const activeLifecycle = resolvedActivePointer
-    ? computePinLifecycle(resolvedActivePointer, tickNow)
+    ? computePinLifecycle(resolvedActivePointer)
     : null;
 
-  const activeIsDone = Boolean(activeLifecycle?.isDone);
   const activeIsWorkingProgress = Boolean(activeLifecycle?.isWorkingProgress);
-  const activeFadeRemainingSeconds = activeLifecycle?.remainingFadeSeconds ?? TWO_MINUTE_CLOSE_SECONDS;
   const activeDisplayPlace = resolvedActivePointer
     ? getExtractedStreetAddress(resolvedActivePointer)
     : 'Katipunan, Zamboanga del Norte';
+
+  const containerW = mapContainerRef.current?.clientWidth || 700;
+  const containerH = mapContainerRef.current?.clientHeight || 500;
+  const isCompactMinimap =
+    !effectiveExpanded && (isMinimapProp || containerH < 330 || containerW < 340);
+  const shouldUsePortalModal = isCompactMinimap;
+
+  const activeNormalizedSeverity = resolvedActivePointer
+    ? normalizeIncidentSeverity(resolvedActivePointer.severity || activeCategoryMeta?.severityLevel)
+    : 'Medium';
+  const activeSeverityBadgeClasses = resolveSeverityBadgeClasses(activeNormalizedSeverity);
+
+  useEffect(() => {
+    if (!shouldUsePortalModal || !resolvedActivePointer) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !lightboxOpen && !isDeployModalOpen && !closureTargetIncident) {
+        handleCloseCallout();
+      }
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [
+    shouldUsePortalModal,
+    resolvedActivePointer,
+    lightboxOpen,
+    isDeployModalOpen,
+    closureTargetIncident,
+    handleCloseCallout
+  ]);
 
   return (
     <div
@@ -1848,12 +1877,54 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         </div>
       )}
 
-      {/* 16 Pointer Categories Legend Drawer */}
+      {/* Compact Google Maps Layer & Traffic Switcher */}
+      <div
+        className={`absolute ${
+          showMedicHud ? 'top-14' : 'top-3'
+        } left-3 z-[450] max-w-[calc(100%-6.5rem)] pointer-events-none`}
+      >
+        <div className="clay-surface inline-flex flex-wrap items-center gap-1 bg-[#F7F1EA]/95 border border-[#E9D9D0] backdrop-blur-md px-1.5 py-1 rounded-xl shadow-[0_10px_24px_-6px_rgba(103,6,38,0.22),inset_0_2px_4px_rgba(255,255,255,0.85)] pointer-events-auto">
+          <MapIcon className="w-3.5 h-3.5 text-[#670626] mx-1 flex-shrink-0" />
+          {GOOGLE_MAP_LAYER_OPTIONS.map((opt) => {
+            const isActive = mapLayerMode === opt.mode;
+            return (
+              <button
+                key={opt.mode}
+                type="button"
+                onClick={() => setMapLayerMode(opt.mode)}
+                className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-[#670626] text-[#F7F1EA] shadow-sm'
+                    : 'bg-[#E9D9D0]/75 text-[#670626] hover:bg-[#DFC9BE]'
+                }`}
+                aria-pressed={isActive}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setShowTrafficLayer((prev) => !prev)}
+            className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold transition-all border cursor-pointer ${
+              showTrafficLayer
+                ? 'bg-amber-600 text-white border-amber-500 shadow-sm'
+                : 'bg-[#E9D9D0]/75 text-[#670626] border-[#D4B8AA] hover:bg-[#DFC9BE]'
+            }`}
+            aria-pressed={showTrafficLayer}
+            title="Toggle traffic"
+          >
+            Traffic
+          </button>
+        </div>
+      </div>
+
+      {/* 17 Pointer Categories Legend Drawer */}
       {showLegendDrawer && (
         <div className="clay-surface absolute top-16 right-3 z-[460] w-80 max-h-[75%] overflow-y-auto bg-[#F7F1EA]/95 border border-[#E9D9D0] rounded-2xl p-3.5 shadow-[0_18px_40px_-10px_rgba(103,6,38,0.28)] backdrop-blur-md space-y-3 text-[#3B1722]">
           <div className="flex items-center justify-between border-b border-[#E9D9D0] pb-2">
             <span className="text-sm font-extrabold uppercase tracking-wider text-[#670626]">
-              {RADAR_POINTER_CATEGORIES.length} Radar Pointer Categories
+              Pointer Legend ({RADAR_POINTER_CATEGORIES.length})
             </span>
             <button
               type="button"
@@ -1866,7 +1937,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
           <div className="space-y-1.5">
             <div className="text-xs font-mono uppercase tracking-wider text-emerald-700 font-bold">
-              7 Medic-Allowed Categories (Deployable)
+              {`Medic-Allowed (${MEDIC_ALLOWED_POINTER_CATEGORIES.length})`}
             </div>
             {RADAR_POINTER_CATEGORIES.filter((c) => c.isMedicAllowed).map((c) => {
               const IconComp = c.icon;
@@ -1894,7 +1965,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
           <div className="space-y-1.5 pt-2 border-t border-[#E9D9D0]">
             <div className="text-xs font-mono uppercase tracking-wider text-amber-800 font-bold">
-              {NON_MEDIC_POINTER_CATEGORIES.length} View-Only Non-Medic Categories (Pale)
+              {`View-Only (${NON_MEDIC_POINTER_CATEGORIES.length})`}
             </div>
             {RADAR_POINTER_CATEGORIES.filter((c) => !c.isMedicAllowed).map((c) => {
               const IconComp = c.icon;
@@ -1920,26 +1991,349 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             })}
           </div>
 
-          <div className="pt-2 border-t border-[#E9D9D0] flex items-center gap-2 text-xs text-emerald-800 font-mono font-bold">
+          <div className="pt-2 border-t border-[#E9D9D0] flex items-center gap-2 text-xs text-amber-800 font-mono font-bold">
             <span
               className="w-3.5 h-3.5 rounded-full inline-block"
-              style={{ backgroundColor: RESPONDED_GREEN_COLOR }}
+              style={{ backgroundColor: WORKING_PROGRESS_COLOR }}
             />
-            <span>GREEN POINTER = Mark as Done (2-Min Fade)</span>
+            <span>AMBER = Working Progress</span>
           </div>
         </div>
       )}
 
-      {/* Tactical Cloud Message Box Callout (Speech bubble pointing directly at the UI pointer icon) */}
-      {resolvedActivePointer && activeCategoryMeta && calloutPoint && (() => {
-        const containerW = mapContainerRef.current?.clientWidth || 700;
-        const containerH = mapContainerRef.current?.clientHeight || 500;
-        const isCompactMinimap = isMinimapProp || containerH < 330 || containerW < 340;
+      {/* Tactical Pointer Callout (Portaled Full Modal on Mini-Map / Anchored Cloud Box on Full Map) */}
+      {resolvedActivePointer && activeCategoryMeta && (shouldUsePortalModal || calloutPoint) && (() => {
+        const headerAccentColor = activeIsWorkingProgress
+          ? WORKING_PROGRESS_COLOR
+          : activeCategoryMeta.color;
 
-        // Fluid responsive sizing tailored to device width & zoom
-        const cardW = isCompactMinimap
-          ? Math.min(290, containerW - 20)
-          : isMobile
+        const renderPointerHeader = (isDraggable: boolean) => (
+          <div
+            {...(isDraggable ? dragHandleProps : {})}
+            onPointerDown={
+              isDraggable
+                ? (e) => {
+                    e.stopPropagation();
+                    dragHandleProps.onPointerDown(e);
+                  }
+                : undefined
+            }
+            className={`flex-shrink-0 px-3.5 py-2.5 border-b border-[#E9D9D0] flex items-center justify-between gap-2 select-none ${
+              isDraggable ? 'cursor-grab active:cursor-grabbing' : ''
+            }`}
+            title={isDraggable ? 'Drag card' : undefined}
+            style={{
+              ...(isDraggable ? dragHandleProps.style : {}),
+              background: `linear-gradient(90deg, ${headerAccentColor}1A 0%, #F7F1EA 100%)`
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0 pointer-events-none">
+              <div
+                className="w-7 h-7 rounded-full flex items-center justify-center text-white border-2 border-[#F7F1EA] flex-shrink-0 shadow"
+                style={{ backgroundColor: headerAccentColor }}
+              >
+                {React.createElement(activeCategoryMeta.icon, { className: 'w-3.5 h-3.5' })}
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#D4B8AA] text-[#670626] font-bold">
+                    {resolvedActivePointer.displayPrefix
+                      ? `${resolvedActivePointer.displayPrefix} · ${resolvedActivePointer.id}`
+                      : resolvedActivePointer.id}
+                  </span>
+                  {activeIsWorkingProgress ? (
+                    <span
+                      className="text-[11px] font-mono font-extrabold uppercase px-1.5 py-0.5 rounded text-white border border-amber-300"
+                      style={{ backgroundColor: WORKING_PROGRESS_COLOR }}
+                    >
+                      WORKING PROGRESS
+                    </span>
+                  ) : (
+                    !isCivilianViewer &&
+                    activeCategoryMeta.code !== 'NON_INCIDENT' && (
+                      <span
+                        className={`text-xs font-mono font-bold uppercase px-1.5 py-0.5 rounded border ${
+                          activeCategoryMeta.isMedicAllowed
+                            ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
+                            : 'bg-amber-100 border-amber-300 text-amber-900'
+                        }`}
+                      >
+                        {activeCategoryMeta.isMedicAllowed ? 'MEDIC ALLOWED' : 'VIEW-ONLY'}
+                      </span>
+                    )
+                  )}
+                  {activeInvolvedAgencies.length === 3 ? (
+                    <span
+                      className="text-[10px] font-mono font-extrabold uppercase px-1.5 py-0.5 rounded text-white"
+                      style={{ backgroundColor: AGENCY_BRAND_COLORS.LDRRMO }}
+                    >
+                      ALL RESPONDERS
+                    </span>
+                  ) : (
+                    activeInvolvedAgencies.map((ag) => (
+                      <span
+                        key={ag}
+                        className="text-[10px] font-mono font-extrabold uppercase px-1.5 py-0.5 rounded text-white"
+                        style={{ backgroundColor: AGENCY_BRAND_COLORS[ag] }}
+                      >
+                        {ag === 'RHU' ? 'MEDIC' : ag}
+                      </span>
+                    ))
+                  )}
+                </div>
+                <h4 className="text-sm font-extrabold text-[#670626] truncate mt-0.5">
+                  {activeCategoryMeta.label}
+                </h4>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 flex-shrink-0">
+              {isDraggable && (
+                <div className="p-1 text-[#7A4E59] hover:text-[#670626]" title="Drag card">
+                  <GripHorizontal className="w-4 h-4 opacity-75" />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  handleCloseCallout(e);
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                }}
+                className="p-1 rounded-lg text-[#7A4E59] hover:text-[#670626] hover:bg-[#E9D9D0]/70 cursor-pointer pointer-events-auto"
+                title="Close Callout"
+                aria-label="Close pointer details"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        );
+
+        const renderPointerBody = (showEnlargeCta: boolean) => (
+          <div className="p-3 space-y-2.5 text-xs">
+            {/* Picture Evidence Preview */}
+            {resolvedActivePointer.evidenceUrl ? (
+              <div className="relative rounded-xl overflow-hidden border border-[#D4B8AA] bg-[#3B1722] group">
+                <AuthenticatedImage
+                  src={resolvedActivePointer.evidenceUrl}
+                  cacheKey={resolvedActivePointer.id}
+                  alt={activeCategoryMeta.label}
+                  className="w-full h-32 object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#240812]/90 via-black/15 to-transparent flex flex-col justify-between p-2">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA]/95 border border-[#E9D9D0] text-xs font-mono font-bold text-[#670626]">
+                      {resolvedActivePointer.reportedAt || 'Live Incident'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxOpen(true)}
+                      className="px-2 py-0.5 rounded bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] text-xs font-mono font-bold flex items-center gap-1 cursor-pointer shadow"
+                    >
+                      <Camera className="w-3 h-3" />
+                      <span>INSPECT</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between text-xs font-mono text-[#F7F1EA] gap-1.5">
+                    <span className="truncate font-semibold">{resolvedActivePointer.type}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-xs font-bold shrink-0 ${
+                        activeIsWorkingProgress
+                          ? 'bg-[#D97706] text-white'
+                          : activeSeverityBadgeClasses
+                      }`}
+                    >
+                      {activeIsWorkingProgress ? 'WORKING PROGRESS' : activeNormalizedSeverity}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-[#D4B8AA] bg-[#E9D9D0]/65 p-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#F7F1EA] border border-[#D4B8AA] flex items-center justify-center text-[#A83B4D] shrink-0">
+                    <Camera className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#3B1722] truncate">
+                      {resolvedActivePointer.type || activeCategoryMeta.shortLabel}
+                    </div>
+                    <div className="text-xs font-mono text-[#7A4E59] truncate">
+                      {resolvedActivePointer.reportedAt || 'Live Incident'}
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded text-xs font-mono font-bold shrink-0 ${
+                    activeIsWorkingProgress
+                      ? 'bg-[#D97706] text-white'
+                      : activeSeverityBadgeClasses
+                  }`}
+                >
+                  {activeIsWorkingProgress ? 'WORKING PROGRESS' : activeNormalizedSeverity}
+                </span>
+              </div>
+            )}
+
+            {/* Telemetry Grid (IP Address strictly hidden for Civilian viewers) */}
+            <div className="grid grid-cols-2 gap-1.5 text-xs">
+              {!isCivilianViewer && (
+                <div className="p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5]">
+                  <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
+                    <Cpu className="w-3 h-3 text-[#A83B4D]" />
+                    <span>IP ADDRESS</span>
+                  </div>
+                  <div className="font-mono font-bold text-[#670626] mt-0.5 truncate text-xs">
+                    {resolvedActivePointer.ipAddress || 'Direct GPS'}
+                  </div>
+                </div>
+              )}
+
+              <div
+                className={`p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5] ${
+                  isCivilianViewer ? 'col-span-2' : ''
+                }`}
+              >
+                <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
+                  <Navigation className="w-3 h-3 text-emerald-700" />
+                  <span>EXACT COORDS</span>
+                </div>
+                <div className="font-mono font-bold text-emerald-800 mt-0.5 truncate text-[11px]">
+                  {resolvedActivePointer.lat.toFixed(6)}, {resolvedActivePointer.lng.toFixed(6)}
+                </div>
+              </div>
+
+              <div className="col-span-2 p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5] flex items-start justify-between gap-1.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
+                    <MapPin className="w-3 h-3 text-[#670626]" />
+                    <span>STREET ADDRESS</span>
+                  </div>
+                  <div className="font-semibold text-[#3B1722] mt-0.5 leading-snug text-xs">
+                    {activeDisplayPlace}
+                  </div>
+                </div>
+                {!isCivilianViewer && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-xs font-mono font-bold text-[#670626] flex-shrink-0">
+                    {activeCategoryMeta.agency}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Working Progress Status Card */}
+            {activeIsWorkingProgress && (
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="px-2 py-0.5 rounded text-white text-[11px] font-mono font-extrabold"
+                    style={{ backgroundColor: WORKING_PROGRESS_COLOR }}
+                  >
+                    WORKING PROGRESS
+                  </span>
+                  {resolvedActivePointer.closureApprovalMode && (
+                    <span className="text-[11px] font-mono font-bold text-amber-900">
+                      {resolvedActivePointer.closureApprovalMode}
+                    </span>
+                  )}
+                </div>
+                {resolvedActivePointer.closureSummary && (
+                  <p className="text-xs text-amber-950 font-medium leading-snug">
+                    {resolvedActivePointer.closureSummary}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Situation Details */}
+            {resolvedActivePointer.description && (
+              <div className="p-2 rounded-xl bg-[#EFE5DC]/70 border border-[#D8C1B5] text-xs text-[#3B1722] leading-snug">
+                {resolvedActivePointer.description}
+              </div>
+            )}
+
+            {/* Action Footer: STRICTLY HIDDEN FOR CIVILIANS AND FIXTURE PINS */}
+            {((!isCivilianViewer && !resolvedActivePointer.isFixture) || (showEnlargeCta && Boolean(onExpandMap))) && (
+              <div className="pt-0.5 flex flex-col gap-1.5">
+                {!isCivilianViewer && !resolvedActivePointer.isFixture && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenClosureEvidenceClick(resolvedActivePointer)}
+                      className="w-full py-1.5 px-2.5 rounded-lg text-xs font-mono font-bold border bg-emerald-600 hover:bg-emerald-700 border-emerald-500 text-white transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>CLOSE / EVIDENCE</span>
+                    </button>
+
+                    {(!isViewerMedic || activeCategoryMeta.isMedicAllowed) ? (
+                      <button
+                        type="button"
+                        onClick={() => handleRequestDeployClick(resolvedActivePointer)}
+                        className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>DISPATCH UNIT</span>
+                      </button>
+                    ) : (
+                      <div className="w-full py-1.5 px-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-xs font-mono font-bold flex items-center justify-center gap-1.5 text-center">
+                        <Lock className="w-3.5 h-3.5 flex-shrink-0 text-amber-800" />
+                        <span>NON-MEDIC // {activeCategoryMeta.agency}</span>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {showEnlargeCta && onExpandMap && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleCloseCallout();
+                      onExpandMap();
+                    }}
+                    className="w-full py-1.5 px-3 rounded-xl bg-[#E9D9D0] hover:bg-[#DFC9BE] text-[#670626] border border-[#D4B8AA] text-xs font-mono font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>ENLARGE MAP</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+
+        if (shouldUsePortalModal) {
+          return createPortal(
+            <div
+              className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px] animate-fadeIn"
+              onClick={() => handleCloseCallout()}
+              role="presentation"
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={activeCategoryMeta.label}
+                onClick={(e) => e.stopPropagation()}
+                className="clay-surface relative w-full max-w-md max-h-[88vh] bg-[#F7F1EA] border-2 border-[#670626]/75 rounded-2xl shadow-[0_24px_60px_-12px_rgba(103,6,38,0.42),inset_0_2px_4px_rgba(255,255,255,0.85)] text-[#3B1722] flex flex-col overflow-hidden"
+              >
+                {renderPointerHeader(false)}
+                <div className="overflow-y-auto flex-1 min-h-0 tactical-modal-scroll">
+                  {renderPointerBody(Boolean(onExpandMap))}
+                </div>
+              </div>
+            </div>,
+            document.body
+          );
+        }
+
+        if (!calloutPoint) {
+          return null;
+        }
+
+        const cardW = isMobile
           ? Math.min(310, containerW - 24)
           : isTablet
           ? Math.min(350, containerW - 32)
@@ -1951,9 +2345,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         const safeMargin = 12;
 
         const cardMaxH = Math.max(160, containerH - safeMargin * 2);
-        const targetCardH = isCompactMinimap
-          ? Math.min(250, cardMaxH)
-          : Math.min(450, cardMaxH);
+        const targetCardH = Math.min(450, cardMaxH);
 
         const clampX = Math.round(containerW / 2);
         const clampedTop = Math.max(safeMargin, Math.round((containerH - targetCardH) / 2));
@@ -1969,17 +2361,6 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         );
 
         const arrowOffset = Math.max(-halfW + 28, Math.min(halfW - 28, rawX - clampX));
-
-        const headerAccentColor = activeIsDone
-          ? RESPONDED_GREEN_COLOR
-          : activeIsWorkingProgress
-          ? '#0284C7'
-          : activeCategoryMeta.color;
-
-        const miniRingRadius = 8;
-        const miniRingCirc = 2 * Math.PI * miniRingRadius;
-        const miniRingOffset =
-          miniRingCirc * (1 - Math.max(0, Math.min(1, activeFadeRemainingSeconds / TWO_MINUTE_CLOSE_SECONDS)));
 
         return (
           <div
@@ -1997,430 +2378,28 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                 maxHeight: `${targetCardH}px`
               }}
             >
-              {/* 1. FIXED DRAGGABLE HEADER */}
-              <div
-                {...dragHandleProps}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  dragHandleProps.onPointerDown(e);
-                }}
-                className="flex-shrink-0 px-3.5 py-2.5 border-b border-[#E9D9D0] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none"
-                title="Drag to reposition card on map"
-                style={{
-                  ...dragHandleProps.style,
-                  background: `linear-gradient(90deg, ${headerAccentColor}1A 0%, #F7F1EA 100%)`
-                }}
-              >
-                <div className="flex items-center gap-2 min-w-0 pointer-events-none">
-                  <div
-                    className="w-7 h-7 rounded-full flex items-center justify-center text-white border-2 border-[#F7F1EA] flex-shrink-0 shadow"
-                    style={{ backgroundColor: headerAccentColor }}
-                  >
-                    {React.createElement(activeCategoryMeta.icon, { className: 'w-3.5 h-3.5' })}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#D4B8AA] text-[#670626] font-bold">
-                        {resolvedActivePointer.displayPrefix
-                          ? `${resolvedActivePointer.displayPrefix} · ${resolvedActivePointer.id}`
-                          : resolvedActivePointer.id}
-                      </span>
-                      {activeIsDone ? (
-                        <span className="text-[11px] font-mono font-extrabold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white border border-emerald-500">
-                          MARK AS DONE
-                        </span>
-                      ) : activeIsWorkingProgress ? (
-                        <span className="text-[11px] font-mono font-extrabold uppercase px-1.5 py-0.5 rounded bg-sky-600 text-white border border-amber-300">
-                          WORKING PROGRESS
-                        </span>
-                      ) : (
-                        !isCivilianViewer && (
-                          <span
-                            className={`text-xs font-mono font-bold uppercase px-1.5 py-0.5 rounded border ${
-                              activeCategoryMeta.isMedicAllowed
-                                ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
-                                : 'bg-amber-100 border-amber-300 text-amber-900'
-                            }`}
-                          >
-                            {activeCategoryMeta.isMedicAllowed
-                              ? 'MEDIC ALLOWED'
-                              : 'VIEW-ONLY (NON-MEDIC)'}
-                          </span>
-                        )
-                      )}
-                    </div>
-                    <h4 className="text-sm font-extrabold text-[#670626] truncate mt-0.5">
-                      {activeCategoryMeta.label}
-                    </h4>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 flex-shrink-0">
-                  <div className="p-1 text-[#7A4E59] hover:text-[#670626]" title="Drag card">
-                    <GripHorizontal className="w-4 h-4 opacity-75" />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      e.preventDefault();
-                      handleCloseCallout(e);
-                    }}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                    }}
-                    className="p-1 rounded-lg text-[#7A4E59] hover:text-[#670626] hover:bg-[#E9D9D0]/70 cursor-pointer pointer-events-auto"
-                    title="Close Callout"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* 2. SCROLLABLE BODY */}
+              {renderPointerHeader(true)}
               <div
                 className="overflow-y-auto flex-1 min-h-0 tactical-modal-scroll"
                 style={{
                   maxHeight: `${cardMaxH - 52}px`
                 }}
               >
-              {isCompactMinimap ? (
-                /* Compact Minimap Callout */
-                <div className="p-2.5 space-y-2 text-xs">
-                  <div className="flex items-center justify-between gap-1 text-xs font-mono">
-                    <span className="text-[#3B1722] font-bold truncate">
-                      {resolvedActivePointer.type || activeCategoryMeta.label}
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-xs font-bold ${
-                        activeIsDone
-                          ? 'bg-emerald-600 text-white'
-                          : activeIsWorkingProgress
-                          ? 'bg-sky-600 text-white'
-                          : 'bg-[#670626] text-[#F7F1EA]'
-                      }`}
-                    >
-                      {activeIsDone
-                        ? 'MARK AS DONE'
-                        : activeIsWorkingProgress
-                        ? 'WORKING PROGRESS'
-                        : activeCategoryMeta.severityLevel}
-                    </span>
-                  </div>
-
-                  <div className="p-2 rounded-xl bg-[#E9D9D0]/65 border border-[#D4B8AA] space-y-1 text-xs font-mono">
-                    <div className="flex items-start gap-1 text-[#5C313E]">
-                      <MapPin className="w-3 h-3 text-[#670626] shrink-0 mt-0.5" />
-                      <span className="text-[#3B1722] font-semibold leading-snug">
-                        {activeDisplayPlace}
-                      </span>
-                    </div>
-                    <div className="text-emerald-800 font-bold pl-4">
-                      {resolvedActivePointer.lat.toFixed(6)}, {resolvedActivePointer.lng.toFixed(6)}
-                    </div>
-                  </div>
-
-                  {activeIsDone && (
-                    <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-300 flex items-center justify-between gap-2 text-xs font-mono text-emerald-900">
-                      <span className="font-bold">
-                        Fading from map in {formatTwoMinCountdown(activeFadeRemainingSeconds)}
-                      </span>
-                      <svg width="22" height="22" viewBox="0 0 22 22" className="-rotate-90 shrink-0">
-                        <circle cx="11" cy="11" r={miniRingRadius} fill="none" stroke="#A7F3D0" strokeWidth="2.5" />
-                        <circle
-                          cx="11"
-                          cy="11"
-                          r={miniRingRadius}
-                          fill="none"
-                          stroke="#059669"
-                          strokeWidth="2.5"
-                          strokeLinecap="round"
-                          strokeDasharray={miniRingCirc}
-                          strokeDashoffset={miniRingOffset}
-                        />
-                      </svg>
-                    </div>
-                  )}
-
-                  {((!isCivilianViewer && !resolvedActivePointer.isFixture) || Boolean(onExpandMap)) && (
-                    <div className="flex items-center gap-1.5 pt-0.5">
-                      {!isCivilianViewer && !activeIsDone && !resolvedActivePointer.isFixture && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenClosureEvidenceClick(resolvedActivePointer)}
-                          className="flex-1 py-1.5 px-2 rounded-lg text-xs font-mono font-bold border bg-emerald-600 hover:bg-emerald-700 border-emerald-500 text-white transition-all flex items-center justify-center gap-1 cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                          <span>CLOSE CASE</span>
-                        </button>
-                      )}
-
-                      {onExpandMap && (
-                        <button
-                          type="button"
-                          onClick={onExpandMap}
-                          className="py-1.5 px-2.5 rounded-lg bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] text-xs font-mono font-bold flex items-center justify-center gap-1 cursor-pointer shadow"
-                          title="Enlarge map to full view"
-                        >
-                          <Maximize2 className="w-3 h-3" />
-                          <span>ENLARGE</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                /* Full Map View Callout Body */
-                <div className="p-3 space-y-2.5 text-xs">
-                  {/* Picture Evidence Preview */}
-                  {resolvedActivePointer.evidenceUrl ? (
-                    <div className="relative rounded-xl overflow-hidden border border-[#D4B8AA] bg-[#3B1722] group">
-                      <AuthenticatedImage
-                        src={resolvedActivePointer.evidenceUrl}
-                        cacheKey={resolvedActivePointer.id}
-                        alt={activeCategoryMeta.label}
-                        className="w-full h-28 object-cover"
-                      />
-                      <div className="absolute inset-0 bg-gradient-to-t from-[#240812]/90 via-black/15 to-transparent flex flex-col justify-between p-2">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA]/95 border border-[#E9D9D0] text-xs font-mono font-bold text-[#670626]">
-                            {resolvedActivePointer.reportedAt || 'Live Incident'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setLightboxOpen(true)}
-                            className="px-2 py-0.5 rounded bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] text-xs font-mono font-bold flex items-center gap-1 cursor-pointer shadow"
-                          >
-                            <Camera className="w-3 h-3" />
-                            <span>INSPECT</span>
-                          </button>
-                        </div>
-                        <div className="flex items-center justify-between text-xs font-mono text-[#F7F1EA]">
-                          <span className="truncate font-semibold">{resolvedActivePointer.type}</span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-xs font-bold ${
-                              activeIsDone
-                                ? 'bg-emerald-600 text-white'
-                                : activeIsWorkingProgress
-                                ? 'bg-sky-600 text-white'
-                                : 'bg-[#991B1B] text-white'
-                            }`}
-                          >
-                            {activeIsDone
-                              ? 'MARK AS DONE'
-                              : activeIsWorkingProgress
-                              ? 'WORKING PROGRESS'
-                              : activeCategoryMeta.severityLevel}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-[#D4B8AA] bg-[#E9D9D0]/65 p-2.5 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div className="w-8 h-8 rounded-lg bg-[#F7F1EA] border border-[#D4B8AA] flex items-center justify-center text-[#A83B4D] shrink-0">
-                          <Camera className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-[#3B1722] truncate">
-                            {resolvedActivePointer.type || activeCategoryMeta.shortLabel}
-                          </div>
-                          <div className="text-xs font-mono text-[#7A4E59] truncate">
-                            {resolvedActivePointer.reportedAt || 'Live Incident'}
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        className={`px-2 py-0.5 rounded text-xs font-mono font-bold shrink-0 ${
-                          activeIsDone
-                            ? 'bg-emerald-600 text-white'
-                            : activeIsWorkingProgress
-                            ? 'bg-sky-600 text-white'
-                            : 'bg-[#670626] text-[#F7F1EA]'
-                        }`}
-                      >
-                        {activeIsDone
-                          ? 'MARK AS DONE'
-                          : activeIsWorkingProgress
-                          ? 'WORKING PROGRESS'
-                          : activeCategoryMeta.severityLevel}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Telemetry Grid */}
-                  <div className="grid grid-cols-2 gap-1.5 text-xs">
-                    <div className="p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5]">
-                      <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
-                        <Cpu className="w-3 h-3 text-[#A83B4D]" />
-                        <span>IP ADDRESS</span>
-                      </div>
-                      <div className="font-mono font-bold text-[#670626] mt-0.5 truncate text-xs">
-                        {resolvedActivePointer.ipAddress || 'Direct GPS'}
-                      </div>
-                    </div>
-
-                    <div className="p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5]">
-                      <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
-                        <Navigation className="w-3 h-3 text-emerald-700" />
-                        <span>EXACT COORDS</span>
-                      </div>
-                      <div className="font-mono font-bold text-emerald-800 mt-0.5 truncate text-[11px]">
-                        {resolvedActivePointer.lat.toFixed(6)}, {resolvedActivePointer.lng.toFixed(6)}
-                      </div>
-                    </div>
-
-                    <div className="col-span-2 p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5] flex items-start justify-between gap-1.5">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59]">
-                          <MapPin className="w-3 h-3 text-[#670626]" />
-                          <span>STREET ADDRESS</span>
-                        </div>
-                        <div className="font-semibold text-[#3B1722] mt-0.5 leading-snug text-xs">
-                          {activeDisplayPlace}
-                        </div>
-                      </div>
-                      {!isCivilianViewer && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-xs font-mono font-bold text-[#670626] flex-shrink-0">
-                          {activeCategoryMeta.agency}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Working Progress Status Card */}
-                  {activeIsWorkingProgress && !activeIsDone && (
-                    <div className="p-2.5 rounded-xl bg-sky-50 border border-sky-300 space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="px-2 py-0.5 rounded bg-sky-600 text-white text-[11px] font-mono font-extrabold">
-                          WORKING PROGRESS
-                        </span>
-                        {resolvedActivePointer.closureApprovalMode && (
-                          <span className="text-[11px] font-mono font-bold text-sky-900">
-                            {resolvedActivePointer.closureApprovalMode}
-                          </span>
-                        )}
-                      </div>
-                      {resolvedActivePointer.closureSummary && (
-                        <p className="text-xs text-sky-950 font-medium leading-snug">
-                          {resolvedActivePointer.closureSummary}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Mark as Done 2-Minute (120s) Fade Countdown & Closure Details */}
-                  {activeIsDone && (
-                    <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <svg width="24" height="24" viewBox="0 0 22 22" className="-rotate-90 shrink-0">
-                            <circle cx="11" cy="11" r={miniRingRadius} fill="none" stroke="#A7F3D0" strokeWidth="2.5" />
-                            <circle
-                              cx="11"
-                              cy="11"
-                              r={miniRingRadius}
-                              fill="none"
-                              stroke="#059669"
-                              strokeWidth="2.5"
-                              strokeLinecap="round"
-                              strokeDasharray={miniRingCirc}
-                              strokeDashoffset={miniRingOffset}
-                            />
-                          </svg>
-                          <div className="text-xs font-mono font-extrabold text-emerald-900">
-                            Fading from map in {formatTwoMinCountdown(activeFadeRemainingSeconds)}
-                          </div>
-                        </div>
-                        <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-mono font-extrabold">
-                          MARK AS DONE
-                        </span>
-                      </div>
-
-                      {resolvedActivePointer.closureApprovalMode && (
-                        <div className="text-[11px] font-mono font-bold text-emerald-800">
-                          Approval Mode: {resolvedActivePointer.closureApprovalMode}
-                        </div>
-                      )}
-
-                      {resolvedActivePointer.closureSummary && (
-                        <p className="text-xs text-emerald-950 font-medium leading-snug">
-                          {resolvedActivePointer.closureSummary}
-                        </p>
-                      )}
-
-                      {resolvedActivePointer.taggedColleagues &&
-                        resolvedActivePointer.taggedColleagues.length > 0 && (
-                          <div className="flex flex-wrap gap-1 pt-0.5">
-                            {resolvedActivePointer.taggedColleagues.map((colleague) => (
-                              <span
-                                key={colleague.userId}
-                                className="px-2 py-0.5 rounded-full bg-emerald-700 text-white text-[10px] font-mono font-semibold"
-                              >
-                                @{colleague.fullName}
-                                {colleague.rankOrTitle ? ` · ${colleague.rankOrTitle}` : ''}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                    </div>
-                  )}
-
-                  {/* Situation Details */}
-                  {resolvedActivePointer.description && (
-                    <div className="p-2 rounded-xl bg-[#EFE5DC]/70 border border-[#D8C1B5] text-xs text-[#3B1722] leading-snug">
-                      {resolvedActivePointer.description}
-                    </div>
-                  )}
-
-                  {/* Action Footer: STRICTLY HIDDEN FOR CIVILIANS AND FIXTURE PINS */}
-                  {!isCivilianViewer && !resolvedActivePointer.isFixture && (
-                    <div className="pt-0.5 flex flex-col gap-1.5">
-                      {!activeIsDone && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenClosureEvidenceClick(resolvedActivePointer)}
-                          className="w-full py-1.5 px-2.5 rounded-lg text-xs font-mono font-bold border bg-emerald-600 hover:bg-emerald-700 border-emerald-500 text-white transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>SUBMIT DUTY EVIDENCE / CLOSE CASE</span>
-                        </button>
-                      )}
-
-                      {(!isViewerMedic || activeCategoryMeta.isMedicAllowed) ? (
-                        <button
-                          type="button"
-                          onClick={() => handleRequestDeployClick(resolvedActivePointer)}
-                          className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          <span>DISPATCH UNIT</span>
-                        </button>
-                      ) : (
-                        <div className="w-full py-1.5 px-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-xs font-mono font-bold flex items-center justify-center gap-1.5 text-center">
-                          <Lock className="w-3.5 h-3.5 flex-shrink-0 text-amber-800" />
-                          <span>NON-MEDIC // ASSIGNED TO {activeCategoryMeta.agency}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+                {renderPointerBody(false)}
               </div>
 
               {/* Cloud Message Box Caret / Tail */}
-              {!isCompactMinimap && (
-                <div
-                  className={`absolute w-3.5 h-3.5 bg-[#F7F1EA] ${
-                    isPlacedAbove
-                      ? '-bottom-1.5 border-r-2 border-b-2 border-[#670626]/70'
-                      : '-top-1.5 border-l-2 border-t-2 border-[#670626]/70'
-                  }`}
-                  style={{
-                    left: `calc(50% + ${arrowOffset}px)`,
-                    transform: 'translateX(-50%) rotate(45deg)'
-                  }}
-                />
-              )}
+              <div
+                className={`absolute w-3.5 h-3.5 bg-[#F7F1EA] ${
+                  isPlacedAbove
+                    ? '-bottom-1.5 border-r-2 border-b-2 border-[#670626]/70'
+                    : '-top-1.5 border-l-2 border-t-2 border-[#670626]/70'
+                }`}
+                style={{
+                  left: `calc(50% + ${arrowOffset}px)`,
+                  transform: 'translateX(-50%) rotate(45deg)'
+                }}
+              />
             </div>
           </div>
         );
@@ -2471,8 +2450,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             type="button"
             onClick={handleRecenterSector}
             className="w-8 h-8 flex items-center justify-center text-[#A83B4D] hover:text-[#670626] hover:bg-[#E9D9D0]/70 rounded-lg transition-all cursor-pointer"
-            title="Recenter Katipunan Sector View (7109)"
-            aria-label="Recenter on Katipunan Sector"
+            title="Recenter Katipunan"
+            aria-label="Recenter Katipunan"
           >
             <Crosshair className="w-4 h-4 stroke-[2.2] text-[#A83B4D]" />
           </button>
@@ -2502,7 +2481,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         title={
           resolvedActivePointer && activeCategoryMeta
             ? `${activeCategoryMeta.label} — ${resolvedActivePointer.id}`
-            : 'Incident Evidence Inspection'
+            : 'Evidence Inspection'
         }
       />
 
@@ -2543,9 +2522,25 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         }
         responderUnit={roleFilter}
         onSubmitted={(result) => {
+          if (!result.report) return;
+          const isClosedNow = computePinLifecycle({
+            status: result.report.status,
+            resolvedAt: result.report.resolvedAt || null,
+            closedAt: result.report.closedAt || null
+          }).isDone;
+          if (isClosedNow) {
+            if (
+              activePointer &&
+              normalizeIncidentId(activePointer.id) === normalizeIncidentId(result.report.id)
+            ) {
+              closedIncidentIdRef.current = activePointer.id;
+              setActivePointer(null);
+              onCloseCallout?.();
+            }
+            return;
+          }
           setActivePointer((prev) =>
             prev &&
-            result.report &&
             normalizeIncidentId(prev.id) === normalizeIncidentId(result.report.id)
               ? {
                   ...prev,

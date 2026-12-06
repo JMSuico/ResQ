@@ -15,6 +15,8 @@ public interface IReportService
     Task<List<ReportResponse>> GetAllReportsAsync(CancellationToken ct = default);
     Task<List<ReportResponse>> GetMyReportsAsync(Guid userId, CancellationToken ct = default);
     Task<List<ReportResponse>> GetAgencyReportsAsync(ResponderUnitType agency, CancellationToken ct = default);
+    Task<List<ReportResponse>> GetScopedReportsForResponderAsync(ResponderUnitType agency, CancellationToken ct = default);
+    Task<List<ReportResponse>> GetReportsForCivilianAsync(Guid reporterId, CancellationToken ct = default);
     Task<string?> GetReportImagePathAsync(Guid reportId, CancellationToken ct = default);
     Task<Guid> ResolveReporterIdAsync(Guid? currentUserId, CancellationToken ct = default);
     Task<bool> RecordDistressBeaconAsync(Guid reportId, DistressBeaconRequest beacon, CancellationToken ct = default);

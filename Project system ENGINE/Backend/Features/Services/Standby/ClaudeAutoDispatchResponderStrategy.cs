@@ -46,7 +46,18 @@ public class ClaudeAutoDispatchResponderStrategy(
             .Select(r => new ReportDispatchAllocationRow(r.AllocatedUnitId, r.AllocatedUnitCode))
             .ToListAsync(ct);
 
-        var filteredUnits = FilterByRequiredAgency(units, request.RequiredAgencyType);
+        HashSet<Guid> requestedUnitIdSet = (request.RequestedUnitIds ?? [])
+            .Where(id => id != Guid.Empty)
+            .ToHashSet();
+        List<ResponderUnitType> requestedAgencies = ParseRequestedAgencies(request.RequestedAgencies, request.RequiredAgencyType);
+
+        List<DutyUnit> filteredUnits = (requestedUnitIdSet.Count > 0 || requestedAgencies.Count > 0)
+            ? units.Where(u =>
+                    requestedUnitIdSet.Contains(u.Id) ||
+                    requestedAgencies.Any(a => MatchesAgencyEnum(u.Agency, a)))
+                .ToList()
+            : FilterByRequiredAgency(units, request.RequiredAgencyType);
+
         var candidatePool = filteredUnits.Count > 0 ? filteredUnits : units;
 
         var scoredCandidates = candidatePool
@@ -56,40 +67,137 @@ public class ClaudeAutoDispatchResponderStrategy(
             .ThenBy(c => c.DistanceKm)
             .ToList();
 
-        var selected = scoredCandidates.FirstOrDefault();
+        List<(DutyUnit Unit, StandbyCandidateScoreDto Score)> selectedPairs = SelectTargetUnits(
+            candidatePool,
+            scoredCandidates,
+            requestedUnitIdSet,
+            requestedAgencies);
 
-        if (request.ApplyDispatch && selected != null && request.TargetReportId.HasValue)
+        var selected = selectedPairs.Select(p => p.Score).FirstOrDefault();
+        List<StandbyDispatchUnitSummary>? dispatchedUnits = null;
+
+        if (request.ApplyDispatch && selectedPairs.Count > 0 && request.TargetReportId.HasValue)
         {
             var targetReport = await db.Reports.FirstOrDefaultAsync(r => r.Id == request.TargetReportId.Value, ct);
-            var unitEntity = candidatePool.FirstOrDefault(u =>
-                string.Equals(u.UnitCode, selected.UnitCode, StringComparison.OrdinalIgnoreCase));
+            List<(DutyUnit Unit, StandbyCandidateScoreDto Score)> activePairs = selectedPairs
+                .Where(p => p.Unit.Status != DutyStatus.OffDuty)
+                .ToList();
+
             if (targetReport != null &&
-                unitEntity != null &&
-                unitEntity.Status != DutyStatus.OffDuty &&
+                activePairs.Count > 0 &&
                 targetReport.Status is not (ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected))
             {
+                DateTime now = DateTime.UtcNow;
+                var primaryPair = activePairs[0];
+
                 Guid? prevUnitId = targetReport.AllocatedUnitId;
-                if (prevUnitId.HasValue && prevUnitId.Value != unitEntity.Id)
+                if (prevUnitId.HasValue && activePairs.All(p => p.Unit.Id != prevUnitId.Value))
                 {
                     var prevUnit = await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == prevUnitId.Value, ct);
                     if (prevUnit != null && prevUnit.Status == DutyStatus.Dispatched)
                     {
                         prevUnit.Status = DutyStatus.OnDuty;
-                        prevUnit.UpdatedAt = DateTime.UtcNow;
+                        prevUnit.UpdatedAt = now;
                     }
                 }
 
-                unitEntity.Status = DutyStatus.Dispatched;
-                unitEntity.UpdatedAt = DateTime.UtcNow;
-
-                targetReport.AllocatedUnitId = unitEntity.Id;
-                targetReport.AllocatedUnitCode = unitEntity.UnitCode;
+                targetReport.AllocatedUnitId = primaryPair.Unit.Id;
+                targetReport.AllocatedUnitCode = primaryPair.Unit.UnitCode;
                 targetReport.Status = ReportStatus.Allocated;
-                targetReport.VerifiedAt ??= DateTime.UtcNow;
+                targetReport.VerifiedAt ??= now;
                 targetReport.RequiresManualVerification = false;
 
+                HashSet<string> existingTargetUnits = (await db.DispatchRequests
+                    .Where(d => d.IncidentId == targetReport.Id && d.Status != "DECLINED" && d.Status != "CLOSED")
+                    .Select(d => d.TargetUnit)
+                    .ToListAsync(ct))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                dispatchedUnits = [];
+                ResponderAgencyMask dispatchedAgencyMask = targetReport.VisibilityScope != ResponderVisibilityScope.UnassignedOrAdminOnly
+                    ? (ResponderAgencyMask)(int)targetReport.VisibilityScope
+                    : ResponderAgencyMask.None;
+                for (int i = 0; i < activePairs.Count; i++)
+                {
+                    var (unitEntity, scoreDto) = activePairs[i];
+                    unitEntity.Status = DutyStatus.Dispatched;
+                    unitEntity.UpdatedAt = now;
+                    dispatchedAgencyMask |= unitEntity.Agency switch
+                    {
+                        ResponderUnitType.RHU => ResponderAgencyMask.Medic,
+                        ResponderUnitType.FIRE => ResponderAgencyMask.Fire,
+                        ResponderUnitType.PNP => ResponderAgencyMask.Pnp,
+                        _ => ResponderAgencyMask.None
+                    };
+
+                    string targetAgency = NormalizeCanonicalAgency(unitEntity.Agency);
+                    Guid? dispatchRequestId = null;
+                    string? dispatchRequestCode = null;
+
+                    if (!existingTargetUnits.Contains(targetAgency))
+                    {
+                        string requestCode = $"DSP-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}";
+                        var dispatchRecord = new DispatchRequestRecord
+                        {
+                            RequestCode = requestCode,
+                            Direction = "ADMIN_ORDER",
+                            TargetUnit = targetAgency,
+                            OriginUnit = "LDRRMO",
+                            Title = TruncateField(targetReport.Title, 200),
+                            Description = TruncateField(
+                                $"Auto-dispatched {unitEntity.UnitCode} ({unitEntity.UnitName}) via {StrategyKey}. {scoreDto.SelectionReason}",
+                                2000),
+                            Severity = TruncateField(targetReport.Severity.ToString(), 32),
+                            Status = "TO BE DEPLOYED",
+                            LocationLabel = TruncateField(
+                                string.IsNullOrWhiteSpace(targetReport.LocationLabel)
+                                    ? "Katipunan, Zamboanga del Norte (7109)"
+                                    : targetReport.LocationLabel,
+                                255),
+                            Latitude = targetReport.CurrentLatitude ?? targetReport.Latitude,
+                            Longitude = targetReport.CurrentLongitude ?? targetReport.Longitude,
+                            IpAddress = TruncateOptionalField(targetReport.SubmittedIpAddress, 64),
+                            RequestedByUserId = targetReport.VerifiedByAdminId is { } verifierId && verifierId != Guid.Empty
+                                ? verifierId
+                                : null,
+                            RequestedByName = "ResQTrack AI Auto-Dispatch",
+                            IncidentId = targetReport.Id,
+                            Category = TruncateOptionalField(targetReport.Category.ToString(), 64),
+                            EvidenceUrl = !string.IsNullOrWhiteSpace(targetReport.ImageCapturePath)
+                                ? $"/api/reports/{targetReport.Id}/image"
+                                : null,
+                            AllocatedUnitId = unitEntity.Id,
+                            CreatedAtUtc = now,
+                            UpdatedAtUtc = now
+                        };
+
+                        await db.DispatchRequests.AddAsync(dispatchRecord, ct);
+                        existingTargetUnits.Add(targetAgency);
+                        dispatchRequestId = dispatchRecord.Id;
+                        dispatchRequestCode = dispatchRecord.RequestCode;
+                    }
+
+                    dispatchedUnits.Add(new StandbyDispatchUnitSummary(
+                        UnitId: unitEntity.Id,
+                        UnitCode: unitEntity.UnitCode,
+                        UnitName: unitEntity.UnitName,
+                        AgencyType: unitEntity.Agency.ToString(),
+                        DistanceKm: scoreDto.DistanceKm,
+                        CompositeScore: scoreDto.CompositeScore,
+                        IsPrimary: i == 0,
+                        DispatchRequestId: dispatchRequestId,
+                        DispatchRequestCode: dispatchRequestCode));
+                }
+
+                targetReport.VisibilityScope = (ResponderVisibilityScope)(int)(dispatchedAgencyMask & ResponderAgencyMask.All);
+
                 await ResetAlertReadStatesForReportAsync(targetReport.Id, ct);
-                await AddAutoDispatchAuditLogAsync(targetReport, unitEntity, selected, ct);
+                await AddAutoDispatchAuditLogAsync(
+                    targetReport,
+                    primaryPair.Unit,
+                    primaryPair.Score,
+                    activePairs.Select(p => p.Unit).ToList(),
+                    ct);
 
                 await db.SaveChangesAsync(ct);
             }
@@ -109,7 +217,8 @@ public class ClaudeAutoDispatchResponderStrategy(
             SelectedUnit: selected,
             RankedCandidates: scoredCandidates,
             TacticalAiReasoning: tacticalReasoning,
-            EvaluatedAtUtc: DateTime.UtcNow);
+            EvaluatedAtUtc: DateTime.UtcNow,
+            DispatchedUnits: dispatchedUnits);
     }
 
     private static StandbyCandidateScoreDto ScoreCandidateUnit(
@@ -190,6 +299,151 @@ public class ClaudeAutoDispatchResponderStrategy(
     private static double DegreesToRadians(double deg) =>
         deg * (Math.PI / 180.0);
 
+    private static List<(DutyUnit Unit, StandbyCandidateScoreDto Score)> SelectTargetUnits(
+        List<DutyUnit> candidatePool,
+        List<StandbyCandidateScoreDto> scoredCandidates,
+        HashSet<Guid> requestedUnitIdSet,
+        List<ResponderUnitType> requestedAgencies)
+    {
+        List<(DutyUnit Unit, StandbyCandidateScoreDto Score)> selected = [];
+        HashSet<Guid> addedUnitIds = [];
+
+        DutyUnit? FindUnit(StandbyCandidateScoreDto candidate) =>
+            candidatePool.FirstOrDefault(u =>
+                (candidate.UnitId.HasValue && u.Id == candidate.UnitId.Value) ||
+                string.Equals(u.UnitCode, candidate.UnitCode, StringComparison.OrdinalIgnoreCase));
+
+        if (requestedUnitIdSet.Count > 0)
+        {
+            foreach (StandbyCandidateScoreDto candidate in scoredCandidates)
+            {
+                DutyUnit? unit = FindUnit(candidate);
+                if (unit != null && requestedUnitIdSet.Contains(unit.Id) && addedUnitIds.Add(unit.Id))
+                {
+                    selected.Add((unit, candidate));
+                }
+            }
+        }
+
+        foreach (ResponderUnitType agency in requestedAgencies)
+        {
+            if (selected.Any(s => MatchesAgencyEnum(s.Unit.Agency, agency)))
+            {
+                continue;
+            }
+
+            foreach (StandbyCandidateScoreDto candidate in scoredCandidates)
+            {
+                DutyUnit? unit = FindUnit(candidate);
+                if (unit != null && MatchesAgencyEnum(unit.Agency, agency) && addedUnitIds.Add(unit.Id))
+                {
+                    selected.Add((unit, candidate));
+                    break;
+                }
+            }
+        }
+
+        if (selected.Count == 0 && scoredCandidates.Count > 0)
+        {
+            DutyUnit? topUnit = FindUnit(scoredCandidates[0]);
+            if (topUnit != null)
+            {
+                selected.Add((topUnit, scoredCandidates[0]));
+            }
+        }
+
+        return selected
+            .OrderByDescending(p => p.Score.CompositeScore)
+            .ThenByDescending(p => p.Score.NeverChosenBefore)
+            .ThenBy(p => p.Score.DistanceKm)
+            .ToList();
+    }
+
+    private static List<ResponderUnitType> ParseRequestedAgencies(
+        IReadOnlyList<string>? requestedAgencies,
+        string? requiredAgencyType)
+    {
+        List<ResponderUnitType> agencies = [];
+
+        static void AddTokensFromText(List<ResponderUnitType> list, string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string upper = raw.Trim().ToUpperInvariant();
+
+            if (upper.Contains("RHU", StringComparison.Ordinal) ||
+                upper.Contains("MEDIC", StringComparison.Ordinal) ||
+                upper.Contains("EMS", StringComparison.Ordinal) ||
+                upper.Contains("HEALTH", StringComparison.Ordinal))
+            {
+                if (!list.Contains(ResponderUnitType.RHU)) list.Add(ResponderUnitType.RHU);
+            }
+
+            if (upper.Contains("FIRE", StringComparison.Ordinal) ||
+                upper.Contains("BFP", StringComparison.Ordinal))
+            {
+                if (!list.Contains(ResponderUnitType.FIRE)) list.Add(ResponderUnitType.FIRE);
+            }
+
+            if (upper.Contains("PNP", StringComparison.Ordinal) ||
+                upper.Contains("POLICE", StringComparison.Ordinal) ||
+                upper.Contains("SECURITY", StringComparison.Ordinal))
+            {
+                if (!list.Contains(ResponderUnitType.PNP)) list.Add(ResponderUnitType.PNP);
+            }
+
+            if (upper.Contains("LDRRMO", StringComparison.Ordinal) ||
+                upper.Contains("COMMAND", StringComparison.Ordinal))
+            {
+                if (!list.Contains(ResponderUnitType.LDRRMO)) list.Add(ResponderUnitType.LDRRMO);
+            }
+
+            if (list.Count == 0 && (upper.Contains("JOINT DISPATCH", StringComparison.Ordinal) || upper == "ALL"))
+            {
+                list.Add(ResponderUnitType.RHU);
+                list.Add(ResponderUnitType.FIRE);
+                list.Add(ResponderUnitType.PNP);
+            }
+        }
+
+        if (requestedAgencies is { Count: > 0 })
+        {
+            foreach (string raw in requestedAgencies)
+            {
+                AddTokensFromText(agencies, raw);
+            }
+        }
+
+        if (agencies.Count == 0 && !string.IsNullOrWhiteSpace(requiredAgencyType))
+        {
+            AddTokensFromText(agencies, requiredAgencyType);
+        }
+
+        return agencies;
+    }
+
+    private static bool MatchesAgencyEnum(ResponderUnitType unitAgency, ResponderUnitType requestedAgency) =>
+        requestedAgency == ResponderUnitType.PNP
+            ? unitAgency is ResponderUnitType.PNP or ResponderUnitType.Security
+            : unitAgency == requestedAgency;
+
+    private static string NormalizeCanonicalAgency(ResponderUnitType agency) =>
+        agency switch
+        {
+            ResponderUnitType.RHU => "RHU",
+            ResponderUnitType.FIRE => "FIRE",
+            ResponderUnitType.PNP or ResponderUnitType.Security => "PNP",
+            ResponderUnitType.LDRRMO => "LDRRMO",
+            _ => agency.ToString().ToUpperInvariant()
+        };
+
+    private static string TruncateField(string value, int maxLength) =>
+        value.Length <= maxLength ? value : value[..maxLength];
+
+    private static string? TruncateOptionalField(string? value, int maxLength) =>
+        string.IsNullOrWhiteSpace(value)
+            ? null
+            : (value.Length <= maxLength ? value : value[..maxLength]);
+
     private static List<DutyUnit> FilterByRequiredAgency(List<DutyUnit> units, string? requiredAgencyType) =>
         string.IsNullOrWhiteSpace(requiredAgencyType)
             ? units
@@ -239,6 +493,7 @@ public class ClaudeAutoDispatchResponderStrategy(
         Report targetReport,
         DutyUnit unitEntity,
         StandbyCandidateScoreDto selected,
+        IReadOnlyList<DutyUnit> allDispatchedUnits,
         CancellationToken ct)
     {
         const string action = "UNIT_ALLOCATED_AUTO_DISPATCH";
@@ -252,8 +507,11 @@ public class ClaudeAutoDispatchResponderStrategy(
             .FirstOrDefaultAsync(ct)
             ?? "0000000000000000000000000000000000000000000000000000000000000000";
 
+        string allUnitsSummary = allDispatchedUnits.Count > 1
+            ? string.Join(", ", allDispatchedUnits.Select(u => $"{u.UnitCode} ({u.Agency})"))
+            : $"{unitEntity.UnitCode} ({unitEntity.Agency})";
         string details =
-            $"ReportId: {targetReport.Id}, AllocatedTo: {unitEntity.UnitCode} ({unitEntity.Agency}), " +
+            $"ReportId: {targetReport.Id}, AllocatedTo: {allUnitsSummary}, " +
             $"Strategy: {StrategyKey}, CompositeScore: {selected.CompositeScore:F2}, " +
             $"ActorId: {actorUserId?.ToString() ?? "SYSTEM"}";
         string currentHash = AuditHelper.ComputeChainedHash(prevHash, now, actorUserId, action, details);

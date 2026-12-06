@@ -13,6 +13,8 @@ public interface IReportRepository
     Task<List<Report>> GetAllAsync(CancellationToken ct = default);
     Task<List<Report>> GetByReporterIdAsync(Guid reporterId, CancellationToken ct = default);
     Task<List<Report>> GetByUnitAgencyAsync(ResponderUnitType agency, CancellationToken ct = default);
+    Task<List<Report>> GetVisibleToResponderAsync(ResponderUnitType agency, CancellationToken ct = default);
+    Task<List<Report>> GetVisibleToCivilianAsync(Guid reporterId, CancellationToken ct = default);
     Task AddAsync(Report report, CancellationToken ct = default);
     Task UpdateAsync(Report report, CancellationToken ct = default);
 }

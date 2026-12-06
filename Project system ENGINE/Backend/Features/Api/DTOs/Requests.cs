@@ -112,7 +112,11 @@ public record CreateReportRequest(
     string? PointerIconType = null,
     List<Guid>? TaggedColleagueIds = null,
     string? RoboflowModelId = null,
-    string? CaptureSource = null
+    string? CaptureSource = null,
+    List<string>? RequestedResponderAgencies = null,
+    List<Guid>? RequestedResponderUnitIds = null,
+    bool? AutoSelectRespondersWithAi = null,
+    ResponderVisibilityScope? VisibilityScope = null
 );
 
 public record SubmitClosureEvidenceRequest(

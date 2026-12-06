@@ -25,7 +25,8 @@ import {
   Loader2,
   RefreshCw,
   Clock,
-  Wrench
+  Wrench,
+  User
 } from 'lucide-react';
 import { getMyReports, ReportItem } from '@/Endpoints/reportsApi';
 import {
@@ -39,7 +40,10 @@ import { AuthenticatedImage } from '@/Shared';
 import { SearchBar } from '@/Shared/SearchBar';
 import { TableCardToggle, useTableCardView } from '@/Shared/TableCardToggle';
 import { BarGraphChart, BarGraphItem, HeatmapChart } from '@/Shared';
-import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
+import {
+  normalizeIncidentSeverity,
+  resolveAccuratePointerIconKey
+} from '@/Shared/radarPointerCategories';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useSession } from '@/Hooks/useSession';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
@@ -70,9 +74,11 @@ const SEVERITY_PILL_MAP: Record<string, string> = {
 
 const renderPointerIconBadge = (input: {
   category?: string | null;
+  detectedCategory?: string | null;
   title?: string | null;
   description?: string | null;
   pointerIconType?: string | null;
+  aiVerificationStatus?: string | null;
 }): React.ReactNode => {
   const resolved = resolveAccuratePointerIconKey(input);
   switch (resolved) {
@@ -84,6 +90,8 @@ const renderPointerIconBadge = (input: {
       return <HeartPulse className="w-3.5 h-3.5 text-[#670626]" />;
     case 'crime':
       return <ShieldAlert className="w-3.5 h-3.5 text-[#670626]" />;
+    case 'non-incident':
+      return <User className="w-3.5 h-3.5 text-[#670626]" />;
   }
 };
 
@@ -430,7 +438,7 @@ export const MyReportsHistory: React.FC = () => {
                 My Incident &amp; Community Trend Analytics
               </h2>
               <p className="text-xs font-mono text-[#A83B4D]">
-                PHT (UTC+8) Severity, 7D × 4H Activity Density &amp; Lifecycle Progression
+                PHT Severity, 7D × 4H Density &amp; Progression
               </p>
             </div>
           </div>
@@ -443,7 +451,7 @@ export const MyReportsHistory: React.FC = () => {
         <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-mono font-bold uppercase tracking-wider text-[#670626]">
-              4-Stage Incident Progression Summary
+              4-Stage Incident Progression
             </span>
             {isRefreshingReports && (
               <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-bold text-[#670626]">
@@ -626,10 +634,10 @@ export const MyReportsHistory: React.FC = () => {
               <Loader2 className="w-6 h-6 animate-spin text-[#670626]" />
             </div>
             <h3 className="text-lg font-black text-[#670626]">
-              Loading your emergency reports...
+              Loading reports...
             </h3>
             <p className="text-xs font-mono text-[#A83B4D]">
-              Syncing live incident status progression and responder telemetry
+              Syncing status &amp; telemetry
             </p>
           </div>
           <div className="grid grid-cols-1 gap-3">
@@ -655,7 +663,7 @@ export const MyReportsHistory: React.FC = () => {
           </div>
           <h3 className="text-lg font-black text-[#670626]">No Reports Found</h3>
           <p className="text-sm text-[#A83B4D] max-w-sm">
-            {searchQuery ? `No reports matching "${searchQuery}".` : 'No reports in this category yet.'}
+            {searchQuery ? `No matches for "${searchQuery}".` : 'No reports in this filter.'}
           </p>
           <Link to="/civilian/report" className="mt-2">
             <CivilianButton variant="danger" size="sm" className="text-sm">
@@ -680,7 +688,8 @@ export const MyReportsHistory: React.FC = () => {
               isDispatched,
               isWorkingProgress
             } = getReportStatusProgression(r);
-            const sevClass = SEVERITY_PILL_MAP[r.severity] || SEVERITY_PILL_MAP.Low;
+            const canonicalSeverity = normalizeIncidentSeverity(r.severity);
+            const sevClass = SEVERITY_PILL_MAP[canonicalSeverity] || SEVERITY_PILL_MAP.Low;
             const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
             const closureBadge = normalizedStatus === 'Done' ? getClosureApprovalBadge(r) : null;
 
@@ -699,10 +708,12 @@ export const MyReportsHistory: React.FC = () => {
                       <span
                         className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold uppercase border ${sevClass}`}
                       >
-                        {r.severity}
+                        {canonicalSeverity}
                       </span>
                       <span className="text-xs font-mono text-[#A83B4D] font-semibold">
-                        {r.category || 'VehicularAccident'}
+                        {r.claudeIncidentCategory === 'NonIncident' || r.pointerIconType === 'non-incident'
+                          ? 'Non-Incident'
+                          : r.category || 'VehicularAccident'}
                       </span>
                     </div>
 
@@ -764,7 +775,7 @@ export const MyReportsHistory: React.FC = () => {
                 {/* Stepped Progression Bar */}
                 {normalizedStatus === 'Rejected' ? (
                   <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/25 text-xs font-mono font-bold text-[#670626]">
-                    Rejected during verification.
+                    Rejected during review.
                   </div>
                 ) : (
                   <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3">
@@ -891,37 +902,30 @@ export const MyReportsHistory: React.FC = () => {
                   </div>
                 )}
 
-                {/* Dual-AI Vision Summary Strip */}
-                {(r.roboflowPrediction || r.claudeSituationSummary || r.pointerIconType) && (
+                {/* AI Vision Summary Strip */}
+                {(r.claudeSituationSummary || r.claudeVisibleHazards || r.pointerIconType) && (
                   <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 flex flex-col gap-2 text-xs font-mono">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 font-black text-[#670626] uppercase">
                         <Sparkles className="w-3.5 h-3.5 text-[#670626]" />
-                        <span>
-                          Roboflow: {r.roboflowPrediction || 'incident'}
-                          {typeof r.roboflowConfidence === 'number'
-                            ? ` (${Math.round(r.roboflowConfidence * 100)}%)`
-                            : ''}
-                        </span>
+                        <span>AI Vision</span>
                       </span>
 
                       <div className="flex flex-wrap items-center gap-2">
                         {(r.pointerIconType || r.claudeIncidentCategory) && (() => {
-                          const resolvedIconKey = resolveAccuratePointerIconKey({
+                          const pointerInput = {
                             category: r.category || r.claudeIncidentCategory,
+                            detectedCategory: r.claudeIncidentCategory,
                             title: r.title,
-                            description: r.note,
-                            pointerIconType: r.pointerIconType
-                          });
+                            description: r.claudeSituationSummary || r.note,
+                            pointerIconType: r.pointerIconType,
+                            aiVerificationStatus: r.aiVerificationStatus
+                          };
+                          const resolvedIconKey = resolveAccuratePointerIconKey(pointerInput);
                           return (
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/25 text-[#670626] font-bold uppercase">
-                              {renderPointerIconBadge({
-                                category: r.category || r.claudeIncidentCategory,
-                                title: r.title,
-                                description: r.note,
-                                pointerIconType: r.pointerIconType
-                              })}
-                              <span>{resolvedIconKey}</span>
+                              {renderPointerIconBadge(pointerInput)}
+                              <span>{resolvedIconKey === 'non-incident' ? 'Non-Incident' : resolvedIconKey}</span>
                             </span>
                           );
                         })()}
@@ -1006,7 +1010,8 @@ export const MyReportsHistory: React.FC = () => {
                 {filteredReports.map((r) => {
                   const { normalizedStatus, pillLabel, badgeClass, dotClass } =
                     getReportStatusProgression(r);
-                  const sevClass = SEVERITY_PILL_MAP[r.severity] || SEVERITY_PILL_MAP.Low;
+                  const canonicalSeverity = normalizeIncidentSeverity(r.severity);
+                  const sevClass = SEVERITY_PILL_MAP[canonicalSeverity] || SEVERITY_PILL_MAP.Low;
                   const resolvedStreet = r.locationLabel || resolveStreetAddressSync(r.latitude, r.longitude);
 
                   return (
@@ -1023,13 +1028,15 @@ export const MyReportsHistory: React.FC = () => {
                         </span>
                       </td>
                       <td className="p-4 text-[#670626] whitespace-nowrap text-xs">
-                        {r.category}
+                        {r.claudeIncidentCategory === 'NonIncident' || r.pointerIconType === 'non-incident'
+                          ? 'Non-Incident'
+                          : r.category}
                       </td>
                       <td className="p-4 whitespace-nowrap">
                         <span
                           className={`px-2.5 py-1 rounded-lg text-xs font-bold uppercase border ${sevClass}`}
                         >
-                          {r.severity}
+                          {canonicalSeverity}
                         </span>
                       </td>
                       <td className="p-4 whitespace-nowrap">

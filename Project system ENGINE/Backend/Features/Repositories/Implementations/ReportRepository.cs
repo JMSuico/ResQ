@@ -2,6 +2,7 @@
 // Responsibility: Implements EF Core data access for emergency incident reports using Universal Lambdas (=>).
 // Zero emojis.
 
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
@@ -10,8 +11,17 @@ using Backend.Features.Repositories.Interfaces;
 
 namespace Backend.Features.Repositories.Implementations;
 
-public class ReportRepository(AppDbContext db) : IReportRepository
+public partial class ReportRepository(AppDbContext db) : IReportRepository
 {
+    [GeneratedRegex(@"(?<![A-Z])(RHU|MEDIC|MEDICAL|EMS|AMB|AMBULANCE|HEALTH)(?![A-Z])", RegexOptions.CultureInvariant)]
+    private static partial Regex MedicTokenRegex();
+
+    [GeneratedRegex(@"(?<![A-Z])(FIRE|BFP)(?![A-Z])", RegexOptions.CultureInvariant)]
+    private static partial Regex FireTokenRegex();
+
+    [GeneratedRegex(@"(?<![A-Z])(PNP|POLICE|SECURITY|PATROL)(?![A-Z])", RegexOptions.CultureInvariant)]
+    private static partial Regex PnpTokenRegex();
+
     public Task<Report?> GetByIdAsync(Guid id, CancellationToken ct = default) =>
         db.Reports.Include(r => r.AllocatedUnit).FirstOrDefaultAsync(r => r.Id == id, ct);
 
@@ -21,36 +31,42 @@ public class ReportRepository(AppDbContext db) : IReportRepository
     public Task<List<Report>> GetByReporterIdAsync(Guid reporterId, CancellationToken ct = default) =>
         db.Reports.AsNoTracking().Include(r => r.AllocatedUnit).Where(r => r.ReporterId == reporterId).OrderByDescending(r => r.CreatedAt).Take(500).ToListAsync(ct);
 
-    public Task<List<Report>> GetByUnitAgencyAsync(ResponderUnitType agency, CancellationToken ct = default)
+    public Task<List<Report>> GetByUnitAgencyAsync(ResponderUnitType agency, CancellationToken ct = default) =>
+        GetVisibleToResponderAsync(agency, ct);
+
+    public async Task<List<Report>> GetVisibleToResponderAsync(ResponderUnitType agency, CancellationToken ct = default)
     {
         if (agency == ResponderUnitType.None)
         {
-            return Task.FromResult(new List<Report>());
+            return [];
         }
 
-        string agencyUpper = agency.ToString().ToUpperInvariant();
-        return db.Reports
+        List<Report> candidates = await db.Reports
             .AsNoTracking()
             .Include(r => r.AllocatedUnit)
-            .Where(r => (r.AllocatedUnit != null && r.AllocatedUnit.Agency == agency) ||
-                        (r.AllocatedUnitId == null && r.RecommendedAgencyUnit != null &&
-                         (r.RecommendedAgencyUnit.ToUpper().Contains(agencyUpper) ||
-                          r.RecommendedAgencyUnit.ToUpper().Contains("JOINT DISPATCH") ||
-                          (agency == ResponderUnitType.RHU &&
-                           (r.RecommendedAgencyUnit.ToUpper().Contains("RHU") ||
-                            r.RecommendedAgencyUnit.ToUpper().Contains("MEDIC"))) ||
-                          (agency == ResponderUnitType.FIRE &&
-                           (r.RecommendedAgencyUnit.ToUpper().Contains("FIRE") ||
-                            r.RecommendedAgencyUnit.ToUpper().Contains("BFP"))) ||
-                          ((agency == ResponderUnitType.PNP || agency == ResponderUnitType.Security) &&
-                           (r.RecommendedAgencyUnit.ToUpper().Contains("PNP") ||
-                            r.RecommendedAgencyUnit.ToUpper().Contains("POLICE") ||
-                            r.RecommendedAgencyUnit.ToUpper().Contains("SECURITY"))) ||
-                          (agency == ResponderUnitType.LDRRMO &&
-                           r.RecommendedAgencyUnit.ToUpper().Contains("LDRRMO")))))
             .OrderByDescending(r => r.CreatedAt)
-            .Take(500)
+            .Take(2000)
             .ToListAsync(ct);
+
+        return candidates
+            .Where(r => IsVisibleToResponder(r, agency))
+            .Take(500)
+            .ToList();
+    }
+
+    public async Task<List<Report>> GetVisibleToCivilianAsync(Guid reporterId, CancellationToken ct = default)
+    {
+        List<Report> candidates = await db.Reports
+            .AsNoTracking()
+            .Include(r => r.AllocatedUnit)
+            .OrderByDescending(r => r.CreatedAt)
+            .Take(2000)
+            .ToListAsync(ct);
+
+        return candidates
+            .Where(r => IsVisibleToCivilian(r, reporterId))
+            .Take(500)
+            .ToList();
     }
 
     public async Task AddAsync(Report report, CancellationToken ct = default)
@@ -64,4 +80,268 @@ public class ReportRepository(AppDbContext db) : IReportRepository
         db.Reports.Update(report);
         await db.SaveChangesAsync(ct);
     }
+
+    internal static ResponderAgencyMask MapUnitTypeToMask(ResponderUnitType agency) =>
+        agency switch
+        {
+            ResponderUnitType.RHU => ResponderAgencyMask.Medic,
+            ResponderUnitType.FIRE => ResponderAgencyMask.Fire,
+            ResponderUnitType.PNP or ResponderUnitType.Security => ResponderAgencyMask.Pnp,
+            ResponderUnitType.LDRRMO => ResponderAgencyMask.All,
+            _ => ResponderAgencyMask.None
+        };
+
+    internal static bool IsNonIncidentLabel(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string upper = raw.Trim().ToUpperInvariant();
+        return upper.Contains("NON-INCIDENT", StringComparison.Ordinal) ||
+               upper.Contains("NONINCIDENT", StringComparison.Ordinal);
+    }
+
+    internal static ResponderAgencyMask ParseExplicitAgencyTokens(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return ResponderAgencyMask.None;
+        }
+
+        string upper = raw.Trim().ToUpperInvariant();
+        if (IsNonIncidentLabel(upper))
+        {
+            return ResponderAgencyMask.None;
+        }
+
+        ResponderAgencyMask mask = ResponderAgencyMask.None;
+        if (MedicTokenRegex().IsMatch(upper))
+        {
+            mask |= ResponderAgencyMask.Medic;
+        }
+        if (FireTokenRegex().IsMatch(upper))
+        {
+            mask |= ResponderAgencyMask.Fire;
+        }
+        if (PnpTokenRegex().IsMatch(upper))
+        {
+            mask |= ResponderAgencyMask.Pnp;
+        }
+
+        if (mask == ResponderAgencyMask.None &&
+            (upper.Contains("JOINT DISPATCH", StringComparison.Ordinal) ||
+             string.Equals(upper, "ALL", StringComparison.Ordinal)))
+        {
+            mask = ResponderAgencyMask.All;
+        }
+
+        return mask;
+    }
+
+    internal static ResponderVisibilityScope ResolveEffectiveVisibilityScope(Report report) =>
+        ResolveEffectiveVisibilityScope(
+            report.VisibilityScope,
+            report.AllocatedUnit?.Agency,
+            report.AllocatedUnitCode,
+            report.RecommendedAgencyUnit,
+            report.Category,
+            report.Title,
+            report.Note,
+            report.ReferenceCode);
+
+    internal static ResponderVisibilityScope ResolveEffectiveVisibilityScope(
+        ResponderVisibilityScope visibilityScope,
+        ResponderUnitType? allocatedAgency,
+        string? allocatedUnitCode,
+        string? recommendedAgencyUnit,
+        IncidentCategory category,
+        string? title,
+        string? note,
+        string? referenceCode)
+    {
+        if (visibilityScope != ResponderVisibilityScope.UnassignedOrAdminOnly)
+        {
+            int mask = (int)visibilityScope & (int)ResponderAgencyMask.All;
+            if (allocatedAgency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security)
+            {
+                mask |= (int)MapUnitTypeToMask(allocatedAgency.Value);
+            }
+            else if (!string.IsNullOrWhiteSpace(allocatedUnitCode))
+            {
+                mask |= (int)ParseExplicitAgencyTokens(allocatedUnitCode);
+            }
+            return (ResponderVisibilityScope)mask;
+        }
+
+        if (!string.IsNullOrWhiteSpace(referenceCode) &&
+            referenceCode.StartsWith("BRD-", StringComparison.OrdinalIgnoreCase))
+        {
+            return ResponderVisibilityScope.AllResponders;
+        }
+
+        if (IsNonIncidentLabel(recommendedAgencyUnit))
+        {
+            return ResponderVisibilityScope.UnassignedOrAdminOnly;
+        }
+
+        ResponderAgencyMask allocMask = ResponderAgencyMask.None;
+        if (allocatedAgency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security)
+        {
+            allocMask = MapUnitTypeToMask(allocatedAgency.Value);
+        }
+        else if (!string.IsNullOrWhiteSpace(allocatedUnitCode))
+        {
+            allocMask = ParseExplicitAgencyTokens(allocatedUnitCode);
+        }
+
+        if (allocMask != ResponderAgencyMask.None)
+        {
+            if (!string.IsNullOrWhiteSpace(recommendedAgencyUnit) &&
+                recommendedAgencyUnit.Contains("JOINT DISPATCH", StringComparison.OrdinalIgnoreCase))
+            {
+                allocMask |= ParseExplicitAgencyTokens(recommendedAgencyUnit);
+            }
+            return (ResponderVisibilityScope)((int)allocMask & (int)ResponderAgencyMask.All);
+        }
+
+        if (allocatedAgency == ResponderUnitType.LDRRMO ||
+            (!string.IsNullOrWhiteSpace(allocatedUnitCode) &&
+             allocatedUnitCode.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase)))
+        {
+            return ResponderVisibilityScope.UnassignedOrAdminOnly;
+        }
+
+        if (!string.IsNullOrWhiteSpace(recommendedAgencyUnit))
+        {
+            ResponderAgencyMask recMask = ParseExplicitAgencyTokens(recommendedAgencyUnit);
+            if (recMask != ResponderAgencyMask.None)
+            {
+                return (ResponderVisibilityScope)((int)recMask & (int)ResponderAgencyMask.All);
+            }
+            if (recommendedAgencyUnit.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase))
+            {
+                return ResponderVisibilityScope.UnassignedOrAdminOnly;
+            }
+        }
+
+        string text = $"{title} {note}".ToLowerInvariant();
+        if (category == IncidentCategory.StructuralFire ||
+            text.Contains("fire", StringComparison.Ordinal) ||
+            text.Contains("smoke", StringComparison.Ordinal) ||
+            text.Contains("hazmat", StringComparison.Ordinal) ||
+            text.Contains("explosion", StringComparison.Ordinal) ||
+            text.Contains("gas", StringComparison.Ordinal))
+        {
+            return ResponderVisibilityScope.FireOnly;
+        }
+
+        if (category == IncidentCategory.MedicalEmergency ||
+            text.Contains("medical", StringComparison.Ordinal) ||
+            text.Contains("injury", StringComparison.Ordinal) ||
+            text.Contains("unconscious", StringComparison.Ordinal) ||
+            text.Contains("casualty", StringComparison.Ordinal) ||
+            text.Contains("bleeding", StringComparison.Ordinal))
+        {
+            return ResponderVisibilityScope.MedicOnly;
+        }
+
+        if (category == IncidentCategory.VehicularAccident ||
+            text.Contains("collision", StringComparison.Ordinal) ||
+            text.Contains("crash", StringComparison.Ordinal) ||
+            text.Contains("vehicle", StringComparison.Ordinal) ||
+            text.Contains("motorcycle", StringComparison.Ordinal))
+        {
+            if (text.Contains("trapped", StringComparison.Ordinal) ||
+                text.Contains("fatal", StringComparison.Ordinal) ||
+                text.Contains("multiple", StringComparison.Ordinal))
+            {
+                return ResponderVisibilityScope.AllResponders;
+            }
+            return ResponderVisibilityScope.PnpAndMedic;
+        }
+
+        if (category == IncidentCategory.CrimeOrSecurity ||
+            text.Contains("fight", StringComparison.Ordinal) ||
+            text.Contains("assault", StringComparison.Ordinal) ||
+            text.Contains("robbery", StringComparison.Ordinal))
+        {
+            return ResponderVisibilityScope.PnpOnly;
+        }
+
+        return ResponderVisibilityScope.UnassignedOrAdminOnly;
+    }
+
+    internal static bool IsVisibleToResponder(Report report, ResponderUnitType agency) =>
+        IsVisibleToResponder(
+            report.VisibilityScope,
+            report.AllocatedUnit?.Agency,
+            report.AllocatedUnitCode,
+            report.RecommendedAgencyUnit,
+            report.Category,
+            report.Title,
+            report.Note,
+            report.ReferenceCode,
+            agency);
+
+    internal static bool IsVisibleToResponder(
+        ResponderVisibilityScope visibilityScope,
+        ResponderUnitType? allocatedAgency,
+        string? allocatedUnitCode,
+        string? recommendedAgencyUnit,
+        IncidentCategory category,
+        string? title,
+        string? note,
+        string? referenceCode,
+        ResponderUnitType agency)
+    {
+        if (agency == ResponderUnitType.None)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(referenceCode) &&
+            referenceCode.StartsWith("BRD-", StringComparison.OrdinalIgnoreCase))
+        {
+            return agency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security or ResponderUnitType.LDRRMO;
+        }
+
+        ResponderVisibilityScope effectiveScope = ResolveEffectiveVisibilityScope(
+            visibilityScope,
+            allocatedAgency,
+            allocatedUnitCode,
+            recommendedAgencyUnit,
+            category,
+            title,
+            note,
+            referenceCode);
+
+        ResponderAgencyMask callerMask = MapUnitTypeToMask(agency);
+        if (((int)effectiveScope & (int)callerMask) != 0)
+        {
+            return true;
+        }
+
+        if (agency == ResponderUnitType.LDRRMO)
+        {
+            if (allocatedAgency == ResponderUnitType.LDRRMO)
+            {
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(allocatedUnitCode) &&
+                allocatedUnitCode.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(recommendedAgencyUnit) &&
+                recommendedAgencyUnit.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase) &&
+                !IsNonIncidentLabel(recommendedAgencyUnit))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool IsVisibleToCivilian(Report report, Guid reporterId) =>
+        (reporterId != Guid.Empty && report.ReporterId == reporterId) ||
+        ResolveEffectiveVisibilityScope(report) == ResponderVisibilityScope.AllResponders;
 }

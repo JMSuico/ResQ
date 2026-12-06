@@ -19,7 +19,6 @@ import {
   ReportItem
 } from '@/Endpoints/reportsApi';
 import { resolveStreetAddressSync } from '@/Libs/Map/addressResolver';
-import { computeTwoMinFadeSecondsLeft } from '@/Endpoints/analyticsApi';
 import {
   ImageLightboxModal,
   AuthenticatedImage,
@@ -29,8 +28,12 @@ import {
   useTableCardView,
   DefaultFloatingModalCard,
   Dropdown,
+  isIncidentVisibleToViewer,
+  NON_INCIDENT_POINTER_META,
   resolvePointerCategory,
-  resolveIncidentBeaconVisual
+  resolveIncidentBeaconVisual,
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses
 } from '@/Shared';
 import { ResponderButton } from './Shared/ResponderButton';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
@@ -54,7 +57,6 @@ import {
   ChevronRight,
   ArrowUpDown,
   Video,
-  Sparkles,
   Timer
 } from 'lucide-react';
 
@@ -105,13 +107,6 @@ export const formatExactTimestampWithSeconds = (dateInput?: string | Date | null
   const minutesStr = String(validDate.getMinutes()).padStart(2, '0');
   const secondsStr = String(validDate.getSeconds()).padStart(2, '0');
   return `${year}-${month}-${day} ${hoursStr}:${minutesStr}:${secondsStr} ${ampm}`;
-};
-
-export const formatCountdownMmSs = (totalSeconds: number): string => {
-  const clamped = Math.max(0, Math.floor(totalSeconds));
-  const mins = String(Math.floor(clamped / 60)).padStart(2, '0');
-  const secs = String(clamped % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
 };
 
 const resolveUnitStatusBadge = (inc: ReportItem): {
@@ -217,12 +212,18 @@ const mapApiEvidenceToMediaItem = (
 const IncidentPointerBadge: React.FC<{
   incident: ReportItem;
 }> = ({ incident }) => {
-  const meta = resolvePointerCategory({
-    category: incident.category,
-    title: incident.title,
-    severity: incident.severity,
-    id: incident.id
-  });
+  const isNonIncidentHint =
+    (incident.pointerIconType || '').trim().toLowerCase() === 'non-incident';
+  const meta = isNonIncidentHint
+    ? NON_INCIDENT_POINTER_META
+    : resolvePointerCategory({
+        category: incident.category,
+        title: incident.title,
+        description: incident.note,
+        severity: incident.severity,
+        pointerIconType: incident.pointerIconType,
+        id: incident.id
+      });
   const beacon = resolveIncidentBeaconVisual(
     {
       category: incident.category,
@@ -234,30 +235,41 @@ const IncidentPointerBadge: React.FC<{
     meta,
     false
   );
+  const isNonIncident = meta.code === 'NON_INCIDENT' || isNonIncidentHint;
 
   return (
     <span
-      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-mono text-xs font-bold"
+      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg font-mono text-xs font-bold ${
+        isNonIncident
+          ? 'bg-slate-100 border border-slate-300 text-slate-700'
+          : 'bg-[#F7F1EA] border border-[#670626]/20 text-[#670626]'
+      }`}
       title={beacon.ariaLabel}
     >
       <span
         className="w-5 h-5 rounded-full flex items-center justify-center text-white flex-shrink-0 border border-[#F7F1EA] shadow-sm"
-        style={{ backgroundColor: beacon.bgColor }}
+        style={{ backgroundColor: isNonIncident ? NON_INCIDENT_POINTER_META.color : beacon.bgColor }}
       >
-        <svg
-          role="img"
-          aria-label={beacon.ariaLabel}
-          className="w-3 h-3"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2.2}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          dangerouslySetInnerHTML={{ __html: beacon.svgMarkup }}
-        />
+        {isNonIncident ? (
+          <User className="w-3 h-3" aria-label={beacon.ariaLabel} />
+        ) : (
+          <svg
+            role="img"
+            aria-label={beacon.ariaLabel}
+            className="w-3 h-3"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            dangerouslySetInnerHTML={{ __html: beacon.svgMarkup }}
+          />
+        )}
       </span>
-      <span className="truncate">{beacon.kindLabel}</span>
+      <span className="truncate">
+        {isNonIncident ? NON_INCIDENT_POINTER_META.shortLabel : beacon.kindLabel}
+      </span>
     </span>
   );
 };
@@ -319,7 +331,6 @@ export const UnitIncidentsFeed: React.FC = () => {
 
   const [incidents, setIncidents] = useState<ReportItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [filterMode, setFilterMode] = useState<FilterTabMode>('ALL');
   const [sortMode, setSortMode] = useState<SortMode>('CRITICAL_FIRST');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -406,20 +417,6 @@ export const UnitIncidentsFeed: React.FC = () => {
     void loadIncidents();
   }, [loadIncidents]);
 
-  // 1-second tick solely for live 2-minute Done fade countdown notice
-  useEffect(() => {
-    const hasActiveFade = incidents.some((inc) => {
-      const rem = computeTwoMinFadeSecondsLeft(inc.resolvedAt, inc.closedAt, inc.status, nowMs);
-      return rem !== null && rem > 0;
-    });
-    if (!hasActiveFade) return;
-
-    const interval = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [incidents, nowMs]);
-
   const agencyBadge = useMemo(() => {
     switch (activeAgencyUnit) {
       case 'FIRE':
@@ -436,9 +433,9 @@ export const UnitIncidentsFeed: React.FC = () => {
           label: 'PNP Dispatch',
           pageTitle: 'Dispatches',
           code: 'PNP-POL',
-          badgeClass: 'bg-indigo-100 text-indigo-900 border-indigo-700/35',
+          badgeClass: 'bg-blue-100 text-[#1D4ED8] border-blue-700/35',
           icon: Shield,
-          accent: 'border-l-indigo-600'
+          accent: 'border-l-blue-700'
         };
       case 'RHU':
       default:
@@ -455,16 +452,40 @@ export const UnitIncidentsFeed: React.FC = () => {
 
   const getEffectiveStatus = useCallback((inc: ReportItem): string => inc.status, []);
 
-  const allCount = incidents.length;
+  const scopedIncidents = useMemo(
+    () =>
+      incidents.filter((inc) =>
+        isIncidentVisibleToViewer(
+          {
+            id: inc.id,
+            visibilityScope: inc.visibilityScope,
+            involvedAgencies: inc.involvedAgencies,
+            recommendedAgency: inc.recommendedAgencyUnit,
+            category: inc.category,
+            title: inc.title,
+            description: inc.note,
+            allocatedUnitCode: inc.allocatedUnitCode
+          },
+          activeAgencyUnit
+        )
+      ),
+    [incidents, activeAgencyUnit]
+  );
+
+  const allCount = scopedIncidents.length;
 
   const criticalCount = useMemo(
-    () => incidents.filter((i) => i.severity === 'Critical' || i.severity === 'High').length,
-    [incidents]
+    () =>
+      scopedIncidents.filter((i) => {
+        const sev = normalizeIncidentSeverity(i.severity);
+        return sev === 'Critical' || sev === 'High';
+      }).length,
+    [scopedIncidents]
   );
 
   const activeCount = useMemo(
     () =>
-      incidents.filter((i) => {
+      scopedIncidents.filter((i) => {
         const st = getEffectiveStatus(i);
         return (
           st === 'Submitted' ||
@@ -478,28 +499,29 @@ export const UnitIncidentsFeed: React.FC = () => {
           isInProgressStatus(st)
         );
       }).length,
-    [incidents, getEffectiveStatus]
+    [scopedIncidents, getEffectiveStatus]
   );
 
   const inProgressCount = useMemo(
-    () => incidents.filter((i) => isInProgressStatus(getEffectiveStatus(i))).length,
-    [incidents, getEffectiveStatus]
+    () => scopedIncidents.filter((i) => isInProgressStatus(getEffectiveStatus(i))).length,
+    [scopedIncidents, getEffectiveStatus]
   );
 
   const resolvedCount = useMemo(
     () =>
-      incidents.filter((i) => {
+      scopedIncidents.filter((i) => {
         const st = getEffectiveStatus(i);
         return st === 'Resolved' || st === 'Closed' || Boolean(i.resolvedAt || i.closedAt);
       }).length,
-    [incidents, getEffectiveStatus]
+    [scopedIncidents, getEffectiveStatus]
   );
 
   const filteredAndSortedIncidents = useMemo(() => {
-    const filtered = incidents.filter((inc) => {
+    const filtered = scopedIncidents.filter((inc) => {
       const effectiveStatus = getEffectiveStatus(inc);
 
-      if (filterMode === 'CRITICAL' && inc.severity !== 'Critical' && inc.severity !== 'High') {
+      const normalizedSev = normalizeIncidentSeverity(inc.severity);
+      if (filterMode === 'CRITICAL' && normalizedSev !== 'Critical' && normalizedSev !== 'High') {
         return false;
       }
       if (
@@ -562,7 +584,9 @@ export const UnitIncidentsFeed: React.FC = () => {
 
     return [...filtered].sort((a, b) => {
       if (sortMode === 'CRITICAL_FIRST') {
-        const diff = (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0);
+        const diff =
+          (severityRank[normalizeIncidentSeverity(b.severity)] || 0) -
+          (severityRank[normalizeIncidentSeverity(a.severity)] || 0);
         if (diff !== 0) return diff;
         return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       }
@@ -579,7 +603,7 @@ export const UnitIncidentsFeed: React.FC = () => {
       }
       return 0;
     });
-  }, [incidents, filterMode, debouncedSearch, sortMode, getEffectiveStatus]);
+  }, [scopedIncidents, filterMode, debouncedSearch, sortMode, getEffectiveStatus]);
 
   const {
     currentPage,
@@ -788,47 +812,30 @@ export const UnitIncidentsFeed: React.FC = () => {
       ) : paginatedItems.length === 0 ? (
         <div className="clay-surface p-12 text-center bg-[#F7F1EA] border border-[#670626]/15 rounded-2xl">
           <Radio className="w-9 h-9 mx-auto mb-2.5 text-[#A83B4D]" />
-          <h3 className="text-lg font-black text-[#670626] font-mono">No dispatches</h3>
-          <p className="text-sm text-[#A83B4D] font-mono mt-1">
-            No {activeAgencyUnit} dispatches found in database.
-          </p>
+          <h3 className="text-lg font-black text-[#670626] font-mono">No dispatches.</h3>
         </div>
       ) : viewMode === 'card' ? (
         <div className="flex flex-col gap-4">
           {paginatedItems.map((inc) => {
             const effectiveStatus = getEffectiveStatus(inc);
             const isResponded = effectiveStatus === 'Responded';
-            const fadeSecondsLeft = computeTwoMinFadeSecondsLeft(
-              inc.resolvedAt,
-              inc.closedAt,
-              inc.status,
-              nowMs
-            );
             const incEvidences = evidenceMap[inc.id] || [];
             const resolvedStreet =
               inc.locationLabel || resolveStreetAddressSync(inc.latitude, inc.longitude);
 
-            const isCritical = inc.severity === 'Critical';
-            const isSevere = inc.severity === 'High';
-            const isModerate = inc.severity === 'Medium';
+            const normalizedSeverity = normalizeIncidentSeverity(inc.severity);
+            const isCritical = normalizedSeverity === 'Critical';
+            const isHigh = normalizedSeverity === 'High';
 
-            const severityBadge = isCritical ? (
-              <span className="px-3 py-0.5 rounded-lg bg-rose-100 text-rose-900 border border-rose-700/35 text-xs font-black font-mono tracking-wide flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-rose-600 animate-ping" />
-                <span>Critical</span>
-              </span>
-            ) : isSevere ? (
-              <span className="px-3 py-0.5 rounded-lg bg-orange-100 text-orange-900 border border-orange-700/35 text-xs font-extrabold font-mono tracking-wide flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-orange-700" />
-                <span>Severe</span>
-              </span>
-            ) : isModerate ? (
-              <span className="px-3 py-0.5 rounded-lg bg-amber-100 text-amber-900 border border-amber-700/35 text-xs font-bold font-mono tracking-wide">
-                Moderate
-              </span>
-            ) : (
-              <span className="px-3 py-0.5 rounded-lg bg-emerald-100 text-emerald-900 border border-emerald-700/35 text-xs font-bold font-mono tracking-wide">
-                Routine
+            const severityBadge = (
+              <span
+                className={`px-3 py-0.5 rounded-lg text-xs font-mono tracking-wide inline-flex items-center gap-1.5 ${
+                  isCritical ? 'font-black' : isHigh ? 'font-extrabold' : 'font-bold'
+                } ${resolveSeverityBadgeClasses(inc.severity)}`}
+              >
+                {isCritical && <span className="w-2 h-2 rounded-full bg-[#670626] animate-ping" />}
+                {isHigh && <AlertTriangle className="w-3.5 h-3.5 text-orange-700" />}
+                <span>{normalizedSeverity}</span>
               </span>
             );
 
@@ -905,13 +912,6 @@ export const UnitIncidentsFeed: React.FC = () => {
                         <span className={`w-2 h-2 rounded-full ${statusConfig.dot}`} />
                         <span>{statusConfig.label}</span>
                       </span>
-
-                      {fadeSecondsLeft !== null && fadeSecondsLeft > 0 && (
-                        <span className="px-3 py-0.5 rounded-lg bg-emerald-100 text-emerald-900 border border-emerald-700/35 text-xs font-mono font-black inline-flex items-center gap-1.5">
-                          <Timer className="w-3.5 h-3.5 text-emerald-700" />
-                          <span>Done · Map fade {formatCountdownMmSs(fadeSecondsLeft)}</span>
-                        </span>
-                      )}
                     </div>
 
                     <h2 className="text-lg sm:text-xl font-black text-[#2B010E] tracking-wide">
@@ -919,7 +919,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                     </h2>
 
                     <p className="text-sm text-[#5C313E] mt-1 max-w-2xl font-sans line-clamp-2">
-                      {inc.note || 'No field notes.'}
+                      {inc.note || 'No notes.'}
                     </p>
 
                     {(inc.closureApprovalMode || inc.closureSummary) && (
@@ -950,23 +950,15 @@ export const UnitIncidentsFeed: React.FC = () => {
                       </div>
                     )}
 
-                    {(inc.roboflowPrediction || inc.claudeSituationSummary || inc.claudeVisibleHazards) && (
+                    {(inc.claudeSituationSummary || inc.claudeVisibleHazards) && (
                       <div className="mt-2.5 p-2.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 text-xs font-mono text-[#670626] flex flex-col gap-1 max-w-2xl">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-black">
-                            AI Scene Verification · Roboflow ({inc.roboflowModelId || 'Vision'}):{' '}
-                            {inc.roboflowPrediction || 'incident'}
-                            {typeof inc.roboflowConfidence === 'number'
-                              ? ` (${Math.round(inc.roboflowConfidence * 100)}%)`
-                              : ''}
-                          </span>
+                          <span className="font-black">AI Scene</span>
                           <IncidentPointerBadge incident={inc} />
                         </div>
-                        {(inc.claudeVisibleHazards || inc.claudeSituationSummary) && (
-                          <p className="text-[#5C313E] font-sans text-xs line-clamp-2">
-                            Claude Haiku 4.5: {inc.claudeVisibleHazards || inc.claudeSituationSummary}
-                          </p>
-                        )}
+                        <p className="text-[#5C313E] font-sans text-xs line-clamp-2">
+                          {inc.claudeVisibleHazards || inc.claudeSituationSummary}
+                        </p>
                       </div>
                     )}
 
@@ -1068,15 +1060,11 @@ export const UnitIncidentsFeed: React.FC = () => {
                     </td>
                     <td className="p-4 whitespace-nowrap">
                       <span
-                        className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${
-                          inc.severity === 'Critical'
-                            ? 'bg-rose-100 text-rose-900 border-rose-700/35'
-                            : inc.severity === 'High'
-                            ? 'bg-orange-100 text-orange-900 border-orange-700/35'
-                            : 'bg-amber-100 text-amber-900 border-amber-700/35'
-                        }`}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold ${resolveSeverityBadgeClasses(
+                          inc.severity
+                        )}`}
                       >
-                        {inc.severity}
+                        {normalizeIncidentSeverity(inc.severity)}
                       </span>
                     </td>
                     <td className="p-4 text-[#2B010E] font-sans font-bold">
@@ -1191,12 +1179,6 @@ export const UnitIncidentsFeed: React.FC = () => {
           detailStatusLower === 'closed' ||
           detailStatusLower === 'completed' ||
           Boolean(selectedDetailIncident.resolvedAt || selectedDetailIncident.closedAt);
-        const detailFadeSecondsLeft = computeTwoMinFadeSecondsLeft(
-          selectedDetailIncident.resolvedAt,
-          selectedDetailIncident.closedAt,
-          selectedDetailIncident.status,
-          nowMs
-        );
         const detailStreet =
           selectedDetailIncident.locationLabel ||
           resolveStreetAddressSync(selectedDetailIncident.latitude, selectedDetailIncident.longitude);
@@ -1253,8 +1235,12 @@ export const UnitIncidentsFeed: React.FC = () => {
                 <div>
                   <span className="text-xs text-[#A83B4D] font-bold block">Severity &amp; Pointer</span>
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                    <span className="text-base font-black text-[#991B1B]">
-                      {selectedDetailIncident.severity}
+                    <span
+                      className={`px-2.5 py-0.5 rounded-lg text-xs font-black uppercase ${resolveSeverityBadgeClasses(
+                        selectedDetailIncident.severity
+                      )}`}
+                    >
+                      {normalizeIncidentSeverity(selectedDetailIncident.severity)}
                     </span>
                     <IncidentPointerBadge incident={selectedDetailIncident} />
                   </div>
@@ -1325,60 +1311,38 @@ export const UnitIncidentsFeed: React.FC = () => {
                   </div>
                 )}
 
-              {(selectedDetailIncident.roboflowPrediction ||
-                selectedDetailIncident.claudeSituationSummary ||
+              {(selectedDetailIncident.claudeSituationSummary ||
                 selectedDetailIncident.claudeVisibleHazards) && (
                 <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 space-y-2 text-xs font-mono text-[#670626]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-black uppercase">
-                      AI Scene Verification · Roboflow ({selectedDetailIncident.roboflowModelId || 'Vision'}):{' '}
-                      {selectedDetailIncident.roboflowPrediction || 'incident'}
-                      {typeof selectedDetailIncident.roboflowConfidence === 'number'
-                        ? ` (${Math.round(selectedDetailIncident.roboflowConfidence * 100)}%)`
-                        : ''}
-                    </span>
+                    <span className="font-black uppercase">AI Scene</span>
                     <IncidentPointerBadge incident={selectedDetailIncident} />
                   </div>
                   {selectedDetailIncident.claudeSituationSummary && (
                     <p className="font-sans text-[#2B010E]">
-                      <strong className="font-mono text-[#A83B4D] uppercase">Claude 4.5 Situation: </strong>
+                      <strong className="font-mono text-[#A83B4D] uppercase">Situation: </strong>
                       {selectedDetailIncident.claudeSituationSummary}
                     </p>
                   )}
                   {selectedDetailIncident.claudeVisibleHazards && (
                     <p className="font-sans text-[#2B010E]">
-                      <strong className="font-mono text-[#A83B4D] uppercase">Visible Hazards: </strong>
+                      <strong className="font-mono text-[#A83B4D] uppercase">Hazards: </strong>
                       {selectedDetailIncident.claudeVisibleHazards}
                     </p>
                   )}
                 </div>
               )}
 
-              {/* Case Closure / 2-Minute Done Fade Countdown Notice */}
               {(detailIsClosedOrResolved || isInProgressStatus(selectedDetailIncident.status)) && (
-                <div className="p-4 rounded-xl bg-emerald-100 border-2 border-emerald-700/35 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-black text-emerald-900 flex items-center gap-1.5">
-                      <Sparkles className="w-4 h-4 text-emerald-700" />
-                      <span>
-                        {detailIsClosedOrResolved
-                          ? 'Case Done — Map Pointer Lifecycle'
-                          : 'Working Progress (InProgress)'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-emerald-800 mt-1">
+                <div className="p-4 rounded-xl bg-emerald-100 border-2 border-emerald-700/35 flex items-center justify-between gap-3">
+                  <div className="text-sm font-black text-emerald-900 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                    <span>
                       {detailIsClosedOrResolved
-                        ? detailFadeSecondsLeft !== null && detailFadeSecondsLeft > 0
-                          ? `Resolved in PostgreSQL. Map pointer fades in ${formatCountdownMmSs(detailFadeSecondsLeft)}.`
-                          : 'Resolved & closed in PostgreSQL.'
-                        : 'Responder evidence under active remediation.'}
-                    </p>
-                  </div>
-                  {detailIsClosedOrResolved && detailFadeSecondsLeft !== null && (
-                    <span className="px-3.5 py-2 rounded-xl bg-[#F7F1EA] border border-emerald-700/35 text-xl font-black text-emerald-900">
-                      {formatCountdownMmSs(detailFadeSecondsLeft)}
+                        ? 'Done · Removed from map'
+                        : 'Working Progress'}
                     </span>
-                  )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1400,7 +1364,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                 <strong className="text-[#670626]">
                   {currentModalEvidences.length} / {MAX_EVIDENCE_SLOTS}
                 </strong>{' '}
-                stored in PostgreSQL · View-Only Gallery
+                · Read-Only
               </div>
               <ResponderButton
                 type="button"
@@ -1472,7 +1436,7 @@ export const UnitIncidentsFeed: React.FC = () => {
               </div>
             ) : (
               <div className="p-8 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 text-center font-mono text-sm text-[#5C313E]">
-                No evidence attached to this dispatch.
+                No evidence attached.
               </div>
             )}
 
@@ -1496,7 +1460,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                         title={`Empty Slot #${idx + 1}`}
                       >
                         <span className="font-bold">#{idx + 1}</span>
-                        <span className="text-[10px] opacity-80">Empty Slot</span>
+                        <span className="text-[10px] opacity-80">Empty</span>
                       </div>
                     );
                   }

@@ -5,6 +5,7 @@
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
+using Backend.Features.Repositories.Implementations;
 using Backend.Features.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 
@@ -23,7 +24,11 @@ public class AnalyticsService(AppDbContext db) : IAnalyticsService
         DateTime CreatedAt,
         ResponderUnitType? AllocatedAgency,
         string? AllocatedUnitCode,
-        string? RecommendedAgencyUnit);
+        string? RecommendedAgencyUnit,
+        ResponderVisibilityScope VisibilityScope,
+        string ReferenceCode,
+        string Title,
+        string Note);
 
     public async Task<AnalyticsSummaryResponse> GetSummaryAsync(CancellationToken ct = default) =>
         await ExecuteGetSummaryAsync(ct);
@@ -170,7 +175,11 @@ public class AnalyticsService(AppDbContext db) : IAnalyticsService
                 r.CreatedAt,
                 r.AllocatedUnit != null ? (ResponderUnitType?)r.AllocatedUnit.Agency : null,
                 r.AllocatedUnitCode,
-                r.RecommendedAgencyUnit))
+                r.RecommendedAgencyUnit,
+                r.VisibilityScope,
+                r.ReferenceCode,
+                r.Title,
+                r.Note))
             .ToListAsync(ct);
 
         return BuildAgencyWorkload(reports);
@@ -180,36 +189,34 @@ public class AnalyticsService(AppDbContext db) : IAnalyticsService
     {
         if (r.AllocatedAgency == ResponderUnitType.RHU) return "RHU";
         if (r.AllocatedAgency == ResponderUnitType.FIRE) return "FIRE";
-        if (r.AllocatedAgency == ResponderUnitType.PNP) return "PNP";
+        if (r.AllocatedAgency is ResponderUnitType.PNP or ResponderUnitType.Security) return "PNP";
         if (r.AllocatedAgency == ResponderUnitType.LDRRMO) return "LDRRMO";
 
         if (!string.IsNullOrWhiteSpace(r.AllocatedUnitCode))
         {
-            if (r.AllocatedUnitCode.Contains("RHU", StringComparison.OrdinalIgnoreCase) ||
-                r.AllocatedUnitCode.Contains("EMS", StringComparison.OrdinalIgnoreCase))
-                return "RHU";
-            if (r.AllocatedUnitCode.Contains("BFP", StringComparison.OrdinalIgnoreCase) ||
-                r.AllocatedUnitCode.Contains("FIRE", StringComparison.OrdinalIgnoreCase))
-                return "FIRE";
-            if (r.AllocatedUnitCode.Contains("PNP", StringComparison.OrdinalIgnoreCase))
-                return "PNP";
-            if (r.AllocatedUnitCode.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase))
-                return "LDRRMO";
+            ResponderAgencyMask codeMask = ReportRepository.ParseExplicitAgencyTokens(r.AllocatedUnitCode);
+            if ((codeMask & ResponderAgencyMask.Medic) != 0) return "RHU";
+            if ((codeMask & ResponderAgencyMask.Fire) != 0) return "FIRE";
+            if ((codeMask & ResponderAgencyMask.Pnp) != 0) return "PNP";
+            if (r.AllocatedUnitCode.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase)) return "LDRRMO";
+        }
+
+        if (r.VisibilityScope != ResponderVisibilityScope.UnassignedOrAdminOnly)
+        {
+            if (r.VisibilityScope == ResponderVisibilityScope.MedicOnly) return "RHU";
+            if (r.VisibilityScope == ResponderVisibilityScope.FireOnly) return "FIRE";
+            if (r.VisibilityScope == ResponderVisibilityScope.PnpOnly) return "PNP";
         }
 
         if (!string.IsNullOrWhiteSpace(r.RecommendedAgencyUnit))
         {
-            if (r.RecommendedAgencyUnit.Contains("RHU", StringComparison.OrdinalIgnoreCase) ||
-                r.RecommendedAgencyUnit.Contains("Medical", StringComparison.OrdinalIgnoreCase))
-                return "RHU";
-            if (r.RecommendedAgencyUnit.Contains("FIRE", StringComparison.OrdinalIgnoreCase) ||
-                r.RecommendedAgencyUnit.Contains("BFP", StringComparison.OrdinalIgnoreCase))
-                return "FIRE";
-            if (r.RecommendedAgencyUnit.Contains("PNP", StringComparison.OrdinalIgnoreCase) ||
-                r.RecommendedAgencyUnit.Contains("Police", StringComparison.OrdinalIgnoreCase))
-                return "PNP";
             if (r.RecommendedAgencyUnit.Contains("LDRRMO", StringComparison.OrdinalIgnoreCase))
                 return "LDRRMO";
+
+            ResponderAgencyMask recMask = ReportRepository.ParseExplicitAgencyTokens(r.RecommendedAgencyUnit);
+            if ((recMask & ResponderAgencyMask.Medic) != 0) return "RHU";
+            if ((recMask & ResponderAgencyMask.Fire) != 0) return "FIRE";
+            if ((recMask & ResponderAgencyMask.Pnp) != 0) return "PNP";
         }
 
         return r.Category switch
@@ -371,7 +378,11 @@ public class AnalyticsService(AppDbContext db) : IAnalyticsService
                 r.CreatedAt,
                 r.AllocatedUnit != null ? (ResponderUnitType?)r.AllocatedUnit.Agency : null,
                 r.AllocatedUnitCode,
-                r.RecommendedAgencyUnit))
+                r.RecommendedAgencyUnit,
+                r.VisibilityScope,
+                r.ReferenceCode,
+                r.Title,
+                r.Note))
             .ToListAsync(ct);
 
         List<ScopedReportProjection> scoped = role switch
@@ -379,11 +390,16 @@ public class AnalyticsService(AppDbContext db) : IAnalyticsService
             UserRole.LDRRMO_Admin => projected,
             UserRole.Civilian => projected,
             UserRole.Responder when callerUnit != ResponderUnitType.None => projected
-                .Where(r =>
-                    string.Equals(ClassifyAgency(r), callerUnit.ToString(), StringComparison.OrdinalIgnoreCase) ||
-                    (r.AllocatedAgency is null &&
-                     r.RecommendedAgencyUnit is not null &&
-                     r.RecommendedAgencyUnit.Contains("Joint Dispatch", StringComparison.OrdinalIgnoreCase)))
+                .Where(r => ReportRepository.IsVisibleToResponder(
+                    r.VisibilityScope,
+                    r.AllocatedAgency,
+                    r.AllocatedUnitCode,
+                    r.RecommendedAgencyUnit,
+                    r.Category,
+                    r.Title,
+                    r.Note,
+                    r.ReferenceCode,
+                    callerUnit))
                 .ToList(),
             _ => []
         };

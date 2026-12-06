@@ -25,7 +25,13 @@ import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanc
 import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
 import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
 import { CameraCaptureModal, CameraCaptureMetadata } from '@/Shared/CameraCaptureModal';
-import { createReport, getMyReports, CreateReportPayload, ReportItem } from '@/Endpoints/reportsApi';
+import {
+  createReport,
+  getMyReports,
+  CreateReportPayload,
+  ReportItem,
+  ResponderVisibilityScope
+} from '@/Endpoints/reportsApi';
 import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
@@ -59,6 +65,12 @@ const ACTIVE_INCIDENT_CATEGORIES = new Set<string>([
 type ExtendedReportItem = ReportItem & {
   aiAutoApproved?: boolean;
   aiVerificationStatus?: string | null;
+};
+
+type CivilianMapMarker = MapMarker & {
+  visibilityScope?: ResponderVisibilityScope;
+  involvedAgencies?: string[];
+  isOwnReport?: boolean;
 };
 
 interface CivilianCreateReportPayload extends CreateReportPayload {
@@ -203,8 +215,7 @@ export const CivilianDashboard: React.FC = () => {
     if (!isHardwareGeolocated && coords.isFallback) {
       refreshLocation();
       setGpsWarning(
-        gpsError ||
-          'Hardware GPS unavailable on this connection. Using municipal fallback coordinates (flagged for manual verification).'
+        gpsError || 'Fallback GPS active — flagged for review.'
       );
     } else {
       setGpsWarning(null);
@@ -218,17 +229,26 @@ export const CivilianDashboard: React.FC = () => {
     try {
       const trimmedContact = includeContactCheck ? reporterContactNumber.trim() : '';
       const aiPreview = meta?.aiPreview;
-      const isGenuine = aiPreview?.isGenuineIncident === true && aiPreview?.detectedCategory !== 'NonIncident';
+      const isAiNonIncident = Boolean(
+        aiPreview &&
+          (aiPreview.isGenuineIncident === false ||
+            aiPreview.detectedCategory === 'NonIncident' ||
+            aiPreview.pointerIconType === 'non-incident')
+      );
+      const isGenuine = Boolean(aiPreview) && !isAiNonIncident;
       const isFallbackGps = !isHardwareGeolocated || coords.isFallback;
       const resolvedCategory = resolveActiveCategory(
         isGenuine ? aiPreview?.detectedCategory : 'VehicularAccident'
       );
-      const resolvedNote = `One-Tap Incident Camera. ${currentStreetAddress}. GPS ±${Math.round(coords.accuracy)}m.`;
+      const resolvedTitle = isGenuine
+        ? 'Incident Reported via One-Tap Incident'
+        : 'Non-Incident Scene — One-Tap';
+      const resolvedNote = `One-Tap Camera. ${currentStreetAddress}. GPS ±${Math.round(coords.accuracy)}m.`;
       const payload: CivilianCreateReportPayload = {
-        title: 'Incident Reported via One-Tap Incident',
+        title: resolvedTitle,
         note: resolvedNote,
         category: resolvedCategory,
-        severity: isGenuine ? resolveValidSeverity(aiPreview?.recommendedSeverity) : 'Critical',
+        severity: isGenuine ? resolveValidSeverity(aiPreview?.recommendedSeverity) : 'Low',
         latitude: coords.latitude,
         longitude: coords.longitude,
         gpsAccuracyMeters: coords.accuracy,
@@ -244,16 +264,20 @@ export const CivilianDashboard: React.FC = () => {
           typeof aiPreview?.roboflowConfidence === 'number' ? aiPreview.roboflowConfidence : null,
         roboflowNeedsReview: aiPreview?.roboflowNeedsReview ?? false,
         claudeModelUsed: aiPreview?.claudeModelUsed ?? null,
-        claudeIncidentCategory: aiPreview?.detectedCategory ?? null,
+        claudeIncidentCategory: isGenuine
+          ? (aiPreview?.detectedCategory ?? null)
+          : 'NonIncident',
         claudeSituationSummary: aiPreview?.situationDescription ?? null,
         claudeVisibleHazards: aiPreview?.visibleHazards ?? null,
         claudeUncertaintyNotes: aiPreview?.uncertaintyNotes ?? null,
-        pointerIconType: resolveAccuratePointerIconKey({
-          category: resolvedCategory,
-          title: 'Incident Reported via One-Tap Incident',
-          description: aiPreview?.situationDescription || resolvedNote,
-          pointerIconType: aiPreview?.pointerIconType
-        })
+        pointerIconType: isGenuine
+          ? resolveAccuratePointerIconKey({
+              category: resolvedCategory,
+              title: aiPreview?.detectedCategory || resolvedTitle,
+              description: aiPreview?.situationDescription || resolvedNote,
+              pointerIconType: aiPreview?.pointerIconType
+            })
+          : 'non-incident'
       };
 
       const res = await createReport(payload);
@@ -288,17 +312,17 @@ export const CivilianDashboard: React.FC = () => {
             err.message.toLowerCase().includes('unauthorized') ||
             err.message.toLowerCase().includes('session expired')));
       const msg = isUnauthorized
-        ? 'Your session has expired (401 Unauthorized). Please sign in again to submit an incident report.'
+        ? 'Session expired (401). Sign in again.'
         : err instanceof Error
         ? err.message
-        : 'Failed to submit incident report.';
+        : 'Failed to submit report.';
       setReportErrorIs401(isUnauthorized);
       setReportError(msg);
       console.error('Failed to submit incident report:', err);
     }
   };
 
-  const markers: MapMarker[] = useMemo(
+  const markers: CivilianMapMarker[] = useMemo(
     () => [
       {
         id: 'citizen-gps',
@@ -316,6 +340,8 @@ export const CivilianDashboard: React.FC = () => {
         type: 'fixture' as const,
         category: f.category,
         agency: f.assignedUnitType,
+        severity: 'Low',
+        description: f.description || undefined,
         locationLabel: resolveStreetAddressSync(f.latitude, f.longitude)
       })),
       ...myReports.map((r) => {
@@ -333,6 +359,9 @@ export const CivilianDashboard: React.FC = () => {
           pointerIconType: r.pointerIconType ?? undefined,
           severity: r.severity,
           agency: r.recommendedAgencyUnit || undefined,
+          visibilityScope: r.visibilityScope,
+          involvedAgencies: r.involvedAgencies,
+          isOwnReport: true,
           locationLabel: resolvedStreet,
           description: r.note || resolvedStreet,
           reportedAt: r.createdAt || r.submittedAt || undefined,
@@ -363,7 +392,7 @@ export const CivilianDashboard: React.FC = () => {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-[#F7F1EA]/20 pb-4">
         <div>
           <span className="text-xs font-mono font-bold uppercase tracking-widest text-[#E9D9D0]">
-            Katipunan Resident Portal
+            Resident Portal
           </span>
           <h1 className="text-2xl sm:text-3xl font-black text-[#F7F1EA] tracking-tight mt-0.5">
             Civilian Safety Command
@@ -492,6 +521,8 @@ export const CivilianDashboard: React.FC = () => {
               centerLat={coords.latitude}
               centerLng={coords.longitude}
               roleFilter="Civilian"
+              isMinimap={true}
+              onExpandMap={() => navigate('/civilian/live-map')}
               className="h-full w-full"
             />
           </div>
@@ -585,7 +616,7 @@ export const CivilianDashboard: React.FC = () => {
                   One-Tap Incident
                 </span>
                 <span className="text-xs font-mono text-[#E9D9D0] mt-1">
-                  Live camera &amp; 1-BPM GPS beacon
+                  Live camera &amp; 1-BPM beacon
                 </span>
               </div>
             </button>
@@ -640,7 +671,7 @@ export const CivilianDashboard: React.FC = () => {
             ) : (
               <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/15 flex items-center gap-2.5 text-xs text-[#A83B4D]">
                 <ShieldCheck className="w-4 h-4 text-[#670626] flex-shrink-0" />
-                <span>No reports submitted yet.</span>
+                <span>No reports yet.</span>
               </div>
             )}
           </div>
@@ -653,7 +684,7 @@ export const CivilianDashboard: React.FC = () => {
         onClose={() => setIsCameraOpen(false)}
         onCapture={handleQuickReport}
         title="Reports Incident Camera"
-        instructionText="Take a live photo of the incident scene."
+        instructionText="Take a live scene photo."
       />
     </div>
   );

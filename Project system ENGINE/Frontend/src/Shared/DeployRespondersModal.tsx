@@ -360,7 +360,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         responderName: `${unitToDeploy.unitName} (${resolvedTargetUnit})`,
         direction: 'ADMIN_ORDER',
         status: 'TO BE DEPLOYED',
-        notes: `Dispatched via Map C2. Match: ${unitToDeploy.compositeScore}%, Dist: ${unitToDeploy.distanceKm}km.`
+        notes: `Dispatched via C2 (${unitToDeploy.compositeScore}%, ${unitToDeploy.distanceKm} km).`
       });
 
       setDispatchHistory((prev) => [createdOrder, ...prev]);
@@ -387,7 +387,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
       }
 
       setSuccessBanner(
-        `${unitToDeploy.unitCode} deployed to ${incTitle} (${unitToDeploy.compositeScore}% match).`
+        `${unitToDeploy.unitCode} -> ${incTitle} (${unitToDeploy.compositeScore}%)`
       );
 
       onDeploySuccess?.(unitToDeploy, incident);
@@ -416,8 +416,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     <DefaultFloatingModalCard
       isOpen={isOpen}
       onClose={onClose}
-      title="Tactical Responder Deployment & Workload Optimization Deck"
-      subtitle={`Deploy unit to ${incTitle}`}
+      title="Deploy Responders"
+      subtitle={incTitle}
       maxWidth="4xl"
       className="p-1"
     >
@@ -435,7 +435,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
           <div className="p-3.5 rounded-xl bg-emerald-50 border-2 border-emerald-400 text-emerald-900 text-sm flex items-center gap-3 animate-pulse">
             <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
             <div className="font-mono">
-              <strong className="text-emerald-950 block font-bold">DEPLOYMENT ORDER CONFIRMED:</strong>
+              <strong className="text-emerald-950 block font-bold">DEPLOYED:</strong>
               <span>{successBanner}</span>
             </div>
           </div>
@@ -483,7 +483,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               <Activity className="w-4 h-4" />
             </div>
             <div className="flex flex-col text-sm font-mono">
-              <span className="text-xs text-[#7A4E59] uppercase font-bold">Fleet Workload State</span>
+              <span className="text-xs text-[#7A4E59] uppercase font-bold">Fleet Workload</span>
               <span className="font-extrabold text-[#3B1722] text-sm mt-0.5">
                 <span className="text-emerald-700 font-bold">{unassignedCount} Fresh</span>
                 {highWorkloadCount > 0 && <span className="text-amber-800 ml-1.5">({highWorkloadCount} High Load)</span>}
@@ -497,7 +497,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               <Sparkles className="w-4 h-4" />
             </div>
             <div className="flex flex-col text-sm font-mono min-w-0">
-              <span className="text-xs text-emerald-800 uppercase font-bold">AI Balanced Recommendation</span>
+              <span className="text-xs text-emerald-800 uppercase font-bold">AI Recommendation</span>
               <span className="font-extrabold text-[#3B1722] text-sm truncate mt-0.5">
                 {optimalUnit ? (
                   <>
@@ -578,7 +578,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
           {filteredAndSortedUnits.length === 0 ? (
             <div className="p-8 text-center text-[#7A4E59] font-mono text-sm bg-[#E9D9D0]/45 rounded-xl border border-[#D8C1B5]">
-              No responder units match the specified agency or search criteria.
+              No matching units.
             </div>
           ) : (
             filteredAndSortedUnits.map((u) => {
@@ -645,7 +645,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                         <span>•</span>
                         <span>Status: <strong className="text-emerald-800">{u.status || 'OnDuty'}</strong></span>
                         <span>•</span>
-                        <span className="text-[#670626] font-bold">{u.distanceKm} km away</span>
+                        <span className="text-[#670626] font-bold">{u.distanceKm} km</span>
                       </div>
                     </div>
                   </div>
@@ -729,7 +729,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                 className="font-mono font-bold flex items-center gap-1.5"
               >
                 <Zap className="w-3.5 h-3.5 text-white" />
-                <span>AUTO-DEPLOY OPTIMAL UNIT</span>
+                <span>AUTO-DEPLOY</span>
               </Button>
             )}
 

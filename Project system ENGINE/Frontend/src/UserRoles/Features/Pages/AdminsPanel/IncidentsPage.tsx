@@ -26,7 +26,9 @@ import {
   X,
   Navigation,
   Zap,
-  XCircle
+  XCircle,
+  User,
+  ShieldCheck
 } from 'lucide-react';
 import { getAllReports, updateReportSeverity, ReportItem } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
@@ -40,7 +42,12 @@ import {
   DispatchRequestRecord
 } from '@/Endpoints/responderOpsApi';
 import { verifyReport, allocateReportUnit } from '@/Endpoints/adminGovernanceApi';
-import { formatDateTimeWithSecondsAmPm } from '@/Shared/radarPointerCategories';
+import {
+  formatDateTimeWithSecondsAmPm,
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses,
+  resolveIncidentInvolvedAgencies
+} from '@/Shared/radarPointerCategories';
 import {
   SearchBar,
   Dropdown,
@@ -72,6 +79,41 @@ export interface ExtendedReportItem extends ReportItem {
 }
 
 export type ExtendedDutyUnit = DutyUnit;
+
+const isResponderSubmitted = (r: { reporterRole?: string | null }): boolean =>
+  (r.reporterRole || '').trim().toLowerCase() === 'responder';
+
+const isNonIncidentReport = (r: {
+  pointerIconType?: string | null;
+  category?: string | null;
+  aiVerificationStatus?: string | null;
+}): boolean =>
+  r.pointerIconType === 'non-incident' ||
+  (r.category || '').replace(/[\s_-]+/g, '').toLowerCase() === 'nonincident' ||
+  (r.aiVerificationStatus || '').toUpperCase() === 'AI_NON_INCIDENT_FLAGGED';
+
+const AGENCY_PILL_CLASSES: Record<string, string> = {
+  PNP: 'bg-blue-100 text-blue-900 border border-blue-700/30',
+  RHU: 'bg-sky-100 text-sky-900 border border-sky-700/30',
+  FIRE: 'bg-orange-100 text-orange-900 border border-orange-700/30',
+  ALL: 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/30'
+};
+
+const getAgencyVisibilityTokens = (inc: ExtendedReportItem): string[] => {
+  if (isNonIncidentReport(inc)) return [];
+  const agencies = resolveIncidentInvolvedAgencies({
+    visibilityScope: inc.visibilityScope,
+    involvedAgencies: inc.involvedAgencies,
+    recommendedAgencyUnit: inc.recommendedAgencyUnit,
+    category: inc.category,
+    title: inc.title,
+    description: inc.note,
+    severity: inc.severity,
+    allocatedUnitCode: inc.allocatedUnitCode
+  });
+  if (agencies.length === 0) return [];
+  return agencies.length === 3 ? ['ALL'] : agencies;
+};
 
 export const IncidentsPage: FC = () => {
   const [reports, setReports] = useState<ExtendedReportItem[]>([]);
@@ -137,7 +179,7 @@ export const IncidentsPage: FC = () => {
       const custom = e as CustomEvent;
       if (custom.detail?.type === 'REQUEST_DISPATCH_DEPLOY' || custom.detail?.category === 'REQUEST_DISPATCH_DEPLOY') {
         void getDispatchRequests().then((res) => setDispatchRequests(res || []));
-        showToast('New Responder Dispatch Request Received!');
+        showToast('New dispatch request.');
       }
     };
     const handleReport = () => {
@@ -215,7 +257,7 @@ export const IncidentsPage: FC = () => {
 
     const target = reports.find((r) => r.id === incidentId);
     if (!target) return;
-    const nextSeverity = escalationOrder[target.severity] || 'High';
+    const nextSeverity = escalationOrder[normalizeIncidentSeverity(target.severity)] || 'High';
 
     try {
       try {
@@ -232,7 +274,7 @@ export const IncidentsPage: FC = () => {
       setReports((prev) =>
         prev.map((r) => (r.id === incidentId ? { ...r, severity: nextSeverity } : r))
       );
-      showToast(`Severity escalated to ${nextSeverity} for ${target.referenceCode || target.title}.`);
+      showToast(`Severity: ${nextSeverity} (${target.referenceCode || target.title})`);
       await loadData();
     } catch (backendErr: unknown) {
       const errMsg =
@@ -256,7 +298,7 @@ export const IncidentsPage: FC = () => {
     try {
       await verifyReport(incident.id, status, note);
       setErrorBanner(null);
-      showToast(`Incident "${incident.referenceCode || incident.title}" updated to ${status}.`);
+      showToast(`${incident.referenceCode || incident.title}: ${status}`);
       window.dispatchEvent(
         new CustomEvent('resqtrack:report', {
           detail: {
@@ -311,7 +353,7 @@ export const IncidentsPage: FC = () => {
           plan.selectedUnit;
 
         if (!chosen) {
-          const noUnitMsg = 'No available units in GPS range for auto-dispatch.';
+          const noUnitMsg = 'No units in range.';
           setErrorBanner(noUnitMsg);
           showToast(noUnitMsg);
           return false;
@@ -327,7 +369,7 @@ export const IncidentsPage: FC = () => {
 
         if (!chosen) {
           const noUnitMsg =
-            plan.tacticalAiReasoning || 'No available units in GPS range for auto-dispatch.';
+            plan.tacticalAiReasoning || 'No units in range.';
           setErrorBanner(noUnitMsg);
           showToast(noUnitMsg);
           return false;
@@ -361,7 +403,7 @@ export const IncidentsPage: FC = () => {
         })
       );
       showToast(
-        `Auto-Dispatched ${chosen.unit.unitCode} (${chosen.distanceKm} km, ~${chosen.etaMinutes}m ETA) to ${incident.referenceCode || incident.title}.`
+        `Dispatched ${chosen.unit.unitCode} (${chosen.distanceKm} km, ~${chosen.etaMinutes}m)`
       );
       await loadData();
       return true;
@@ -391,7 +433,7 @@ export const IncidentsPage: FC = () => {
     try {
       await allocateReportUnit(activeDispatchIncident.id, unitTargetId);
       setErrorBanner(null);
-      showToast(`Unit "${chosen?.unitName || chosen?.unitCode || unitTargetId}" allocated to ${activeDispatchIncident.title}.`);
+      showToast(`Allocated ${chosen?.unitCode || unitTargetId} to ${activeDispatchIncident.referenceCode || activeDispatchIncident.title}.`);
       window.dispatchEvent(
         new CustomEvent('resqtrack:report', {
           detail: {
@@ -450,7 +492,7 @@ export const IncidentsPage: FC = () => {
         if (selectedCategory !== 'ALL' && (inc.category || '').toLowerCase() !== selectedCategory.toLowerCase()) {
           return false;
         }
-        if (selectedSeverity !== 'ALL' && (inc.severity || '').toLowerCase() !== selectedSeverity.toLowerCase()) {
+        if (selectedSeverity !== 'ALL' && normalizeIncidentSeverity(inc.severity) !== selectedSeverity) {
           return false;
         }
         if (statusFilter !== 'ALL') {
@@ -496,7 +538,7 @@ export const IncidentsPage: FC = () => {
     [reports]
   );
   const criticalCount = useMemo(
-    () => reports.filter((r) => r.severity === 'Critical' || r.severity === 'Severe').length,
+    () => reports.filter((r) => normalizeIncidentSeverity(r.severity) === 'Critical').length,
     [reports]
   );
 
@@ -528,7 +570,7 @@ export const IncidentsPage: FC = () => {
       if (updated) {
         setErrorBanner(null);
         setDispatchRequests((prev) => prev.map((item) => (item.id === req.id ? updated : item)));
-        showToast(`Approved dispatch request for ${req.responderName}. Target: ${req.incidentCode}.`);
+        showToast(`Approved: ${req.responderName} (${req.incidentCode})`);
       }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Error approving dispatch request.';
@@ -547,7 +589,7 @@ export const IncidentsPage: FC = () => {
       if (updated) {
         setErrorBanner(null);
         setDispatchRequests((prev) => prev.map((item) => (item.id === req.id ? updated : item)));
-        showToast(`Declined dispatch request from ${req.responderName}.`);
+        showToast(`Declined: ${req.responderName}`);
       }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Error declining dispatch request.';
@@ -635,9 +677,6 @@ export const IncidentsPage: FC = () => {
             <Radio className="w-6 h-6 text-[#A83B4D] animate-pulse" />
             Dispatch Manager
           </h1>
-          <p className="text-sm text-[#A83B4D] font-mono mt-0.5">
-            Triage, verification &amp; unit dispatch
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -646,7 +685,7 @@ export const IncidentsPage: FC = () => {
             size="sm"
             onClick={() => setIsDispatchRequestsModalOpen(true)}
             className="text-xs sm:text-sm font-mono font-bold flex items-center gap-2"
-            title="Inspect active responder dispatch requests awaiting authorization"
+            title="View dispatch requests"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Dispatch Requests</span>
@@ -786,8 +825,8 @@ export const IncidentsPage: FC = () => {
           {(!autoDispatchOutput || autoDispatchOutput.rankedUnits.length === 0) && (
             <div className={`col-span-full ${CLAY_WELL} p-4 text-center text-xs font-mono text-[#A83B4D]`}>
               {roster.length === 0
-                ? 'No responder units registered.'
-                : 'No active incidents available for unit ranking.'}
+                ? 'No units in range.'
+                : 'No active incidents.'}
             </div>
           )}
         </div>
@@ -799,7 +838,7 @@ export const IncidentsPage: FC = () => {
           <SearchBar
             value={searchRaw}
             onChange={setSearchRaw}
-            placeholder="Search incident ID, keyword, location, or unit…"
+            placeholder="Search incidents, location, unit…"
           />
         </div>
 
@@ -891,6 +930,9 @@ export const IncidentsPage: FC = () => {
                   );
                   const canTriageVerify = canVerifyOrReject(inc);
                   const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
+                  const isNonIncident = isNonIncidentReport(inc);
+                  const agencyTokens = getAgencyVisibilityTokens(inc);
+                  const isResponder = isResponderSubmitted(inc);
 
                   return (
                     <tr key={inc.id || i} className="hover:bg-[#F7F1EA]/70 transition-colors">
@@ -913,42 +955,56 @@ export const IncidentsPage: FC = () => {
                       </td>
 
                       <td className="py-3.5 px-4">
-                        <span className="font-mono text-xs text-[#A83B4D] font-bold block">
-                          {inc.referenceCode || inc.id || `INC-${2026}-${i + 101}`}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-xs text-[#A83B4D] font-bold">
+                            {inc.referenceCode || inc.id || `INC-${2026}-${i + 101}`}
+                          </span>
+                          {isNonIncident && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-mono font-bold">
+                              <User className="w-3 h-3" />
+                              Non-Incident
+                            </span>
+                          )}
+                          {agencyTokens.map((tok) => (
+                            <span
+                              key={tok}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                                AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                              }`}
+                            >
+                              {tok}
+                            </span>
+                          ))}
+                        </div>
                         <span className="font-bold text-[#670626] text-sm truncate max-w-[210px] block mt-0.5">
                           {inc.title || 'Emergency Telemetry'}
                         </span>
-                        {(inc.roboflowPrediction || inc.claudeSituationSummary) && (
+                        {(inc.claudeVisibleHazards || inc.claudeSituationSummary) && (
                           <div className="mt-1 px-2 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/20 text-[11px] font-mono text-[#670626] max-w-[230px]">
                             <span className="font-black block truncate">
-                              Roboflow ({inc.roboflowModelId || 'accident-and-non-accident-label-image-dataset/14'}):{' '}
-                              {inc.roboflowPrediction || 'incident'}
-                              {typeof inc.roboflowConfidence === 'number'
-                                ? ` ${Math.round(inc.roboflowConfidence * 100)}%`
-                                : ''}
-                              {inc.pointerIconType ? ` · [${inc.pointerIconType}]` : ''}
+                              AI Vision
+                              {inc.pointerIconType && !isNonIncident ? ` · [${inc.pointerIconType}]` : ''}
                             </span>
-                            {(inc.claudeVisibleHazards || inc.claudeSituationSummary) && (
-                              <span className="text-[#A83B4D] block truncate">
-                                Claude 4.5: {inc.claudeVisibleHazards || inc.claudeSituationSummary}
-                              </span>
-                            )}
+                            <span className="text-[#A83B4D] block truncate">
+                              {inc.claudeVisibleHazards || inc.claudeSituationSummary}
+                            </span>
                           </div>
                         )}
                       </td>
 
                       <td className="py-3.5 px-4">
                         <div className="flex flex-col gap-1">
-                          <span className="font-mono text-xs text-[#670626] font-bold">
-                            {inc.category || 'MedicalEmergency'}
-                          </span>
+                          {isNonIncident ? (
+                            <span className="inline-flex items-center gap-1 self-start px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-mono text-xs font-bold">
+                              <User className="w-3 h-3" />
+                              Non-Incident
+                            </span>
+                          ) : (
+                            <span className="font-mono text-xs text-[#670626] font-bold">
+                              {inc.category || 'MedicalEmergency'}
+                            </span>
+                          )}
                           <div className="flex items-center gap-2 flex-wrap">
-                            {typeof inc.roboflowConfidence === 'number' && (
-                              <span className="text-xs font-mono text-emerald-800 font-bold">
-                                AI: {Math.round(inc.roboflowConfidence * 100)}%
-                              </span>
-                            )}
                             <span className="text-xs font-mono px-2 py-0.5 rounded font-bold bg-[#F7F1EA] text-[#670626] border border-[#670626]/20">
                               {inc.isHardwareGeolocated ? 'Hardware GPS' : 'Sector GPS'}
                             </span>
@@ -975,17 +1031,13 @@ export const IncidentsPage: FC = () => {
                       <td className="py-3.5 px-4">
                         <div className="flex items-center gap-1.5">
                           <span
-                            className={`inline-block px-2.5 py-1 rounded-md font-mono text-xs font-bold uppercase ${
-                              inc.severity === 'Critical' || inc.severity === 'Severe'
-                                ? 'bg-[#670626] text-[#F7F1EA]'
-                                : inc.severity === 'High'
-                                ? 'bg-[#A83B4D] text-[#F7F1EA]'
-                                : 'bg-[#F7F1EA] text-[#670626] border border-[#670626]/25'
-                            }`}
+                            className={`inline-block px-2.5 py-1 rounded-md font-mono text-xs font-bold uppercase ${resolveSeverityBadgeClasses(
+                              inc.severity
+                            )}`}
                           >
-                            {inc.severity || 'Medium'}
+                            {normalizeIncidentSeverity(inc.severity)}
                           </span>
-                          {inc.severity !== 'Critical' && (
+                          {normalizeIncidentSeverity(inc.severity) !== 'Critical' && (
                             <button
                               type="button"
                               onClick={() => void handleEscalateSeverity(inc.id)}
@@ -1011,6 +1063,12 @@ export const IncidentsPage: FC = () => {
 
                       <td className="py-3.5 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          {canTriageVerify && isResponder && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                              <ShieldCheck className="w-3 h-3" />
+                              Admin Manual Approval
+                            </span>
+                          )}
                           {canTriageVerify && (
                             <>
                               <AdminButton
@@ -1069,7 +1127,7 @@ export const IncidentsPage: FC = () => {
                 {paginatedItems.length === 0 && (
                   <tr>
                     <td colSpan={7} className="text-center py-8 text-sm text-[#A83B4D] font-mono">
-                      No matching incidents.
+                      No active incidents.
                     </td>
                   </tr>
                 )}
@@ -1090,6 +1148,9 @@ export const IncidentsPage: FC = () => {
             );
             const canTriageVerify = canVerifyOrReject(inc);
             const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
+            const isNonIncident = isNonIncidentReport(inc);
+            const agencyTokens = getAgencyVisibilityTokens(inc);
+            const isResponder = isResponderSubmitted(inc);
 
             return (
               <div
@@ -1098,22 +1159,32 @@ export const IncidentsPage: FC = () => {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <span className="text-xs font-mono font-bold text-[#A83B4D]">
-                      {inc.referenceCode || inc.id || `INC-${2026}-${i + 101}`}
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-mono font-bold text-[#A83B4D]">
+                        {inc.referenceCode || inc.id || `INC-${2026}-${i + 101}`}
+                      </span>
+                      {agencyTokens.map((tok) => (
+                        <span
+                          key={tok}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                            AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                          }`}
+                        >
+                          {tok}
+                        </span>
+                      ))}
+                    </div>
                     <h3 className="font-bold text-[#670626] text-base mt-0.5">{inc.title || 'Incident Event'}</h3>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span
-                      className={`px-2.5 py-0.5 rounded-md font-mono text-xs font-bold uppercase ${
-                        inc.severity === 'Critical' || inc.severity === 'Severe'
-                          ? 'bg-[#670626] text-[#F7F1EA]'
-                          : 'bg-[#A83B4D] text-[#F7F1EA]'
-                      }`}
+                      className={`px-2.5 py-0.5 rounded-md font-mono text-xs font-bold uppercase ${resolveSeverityBadgeClasses(
+                        inc.severity
+                      )}`}
                     >
-                      {inc.severity || 'Medium'}
+                      {normalizeIncidentSeverity(inc.severity)}
                     </span>
-                    {inc.severity !== 'Critical' && (
+                    {normalizeIncidentSeverity(inc.severity) !== 'Critical' && (
                       <button
                         type="button"
                         onClick={() => void handleEscalateSeverity(inc.id)}
@@ -1138,7 +1209,14 @@ export const IncidentsPage: FC = () => {
                     )}
                   </div>
                   <div className="flex flex-col text-sm text-[#670626] space-y-0.5 min-w-0">
-                    <span className="font-bold">{inc.category || 'MedicalEmergency'}</span>
+                    {isNonIncident ? (
+                      <span className="inline-flex items-center gap-1 self-start px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-mono text-xs font-bold">
+                        <User className="w-3 h-3" />
+                        Non-Incident
+                      </span>
+                    ) : (
+                      <span className="font-bold">{inc.category || 'MedicalEmergency'}</span>
+                    )}
                     <span className="text-xs text-[#A83B4D] truncate flex items-center gap-1">
                       <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
                       {!isRawCoordinateLabel(inc.locationLabel)
@@ -1149,34 +1227,30 @@ export const IncidentsPage: FC = () => {
                     </span>
                     <div className="flex items-center gap-2 text-xs font-mono text-[#670626]/80">
                       <span>IP: {inc.submittedIpAddress || 'Unavailable'}</span>
-                      {typeof inc.roboflowConfidence === 'number' && (
-                        <span className="font-bold text-[#670626]">AI: {Math.round(inc.roboflowConfidence * 100)}%</span>
-                      )}
                     </div>
                   </div>
                 </div>
 
-                {(inc.roboflowPrediction || inc.claudeSituationSummary) && (
+                {(inc.claudeVisibleHazards || inc.claudeSituationSummary) && (
                   <div className={`${CLAY_WELL} p-2.5 text-xs font-mono text-[#670626] flex flex-col gap-1`}>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-black">
-                        Roboflow ({inc.roboflowModelId || 'accident-and-non-accident-label-image-dataset/14'}):{' '}
-                        {inc.roboflowPrediction || 'incident'}
-                        {typeof inc.roboflowConfidence === 'number'
-                          ? ` (${Math.round(inc.roboflowConfidence * 100)}%)`
-                          : ''}
-                      </span>
-                      {inc.pointerIconType && (
-                        <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold uppercase">
-                          {inc.pointerIconType}
+                      <span className="font-black">AI Vision</span>
+                      {isNonIncident ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-bold">
+                          <User className="w-3 h-3" />
+                          Non-Incident
                         </span>
+                      ) : (
+                        inc.pointerIconType && (
+                          <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold uppercase">
+                            {inc.pointerIconType}
+                          </span>
+                        )
                       )}
                     </div>
-                    {(inc.claudeVisibleHazards || inc.claudeSituationSummary) && (
-                      <p className="text-[#A83B4D] font-sans text-xs line-clamp-2">
-                        Claude Haiku 4.5: {inc.claudeVisibleHazards || inc.claudeSituationSummary}
-                      </p>
-                    )}
+                    <p className="text-[#A83B4D] font-sans text-xs line-clamp-2">
+                      {inc.claudeVisibleHazards || inc.claudeSituationSummary}
+                    </p>
                   </div>
                 )}
 
@@ -1185,6 +1259,12 @@ export const IncidentsPage: FC = () => {
                     {statusBadge.label}
                   </span>
                   <div className="flex items-center gap-1.5 flex-wrap">
+                    {canTriageVerify && isResponder && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                        <ShieldCheck className="w-3 h-3" />
+                        Admin Manual Approval
+                      </span>
+                    )}
                     {canTriageVerify && (
                       <>
                         <AdminButton
@@ -1392,7 +1472,6 @@ export const IncidentsPage: FC = () => {
           isOpen={isDispatchRequestsModalOpen}
           onClose={() => setIsDispatchRequestsModalOpen(false)}
           title={`Dispatch Requests (${pendingDispatchRequestsCount})`}
-          subtitle="Field unit dispatch requests"
           className="max-w-4xl max-h-[90vh] overflow-y-auto"
         >
           <div className="space-y-4 text-sm text-[#670626]">
@@ -1507,7 +1586,7 @@ export const IncidentsPage: FC = () => {
                         <div>
                           <span className="text-[#A83B4D] block">Category & Severity:</span>
                           <span className="text-[#670626] font-sans text-sm font-semibold">{req.category}</span> ·{' '}
-                          <span className="text-[#670626] font-bold">{req.severity}</span>
+                          <span className="text-[#670626] font-bold">{normalizeIncidentSeverity(req.severity)}</span>
                         </div>
                         <div>
                           <span className="text-[#A83B4D] block">Location:</span>

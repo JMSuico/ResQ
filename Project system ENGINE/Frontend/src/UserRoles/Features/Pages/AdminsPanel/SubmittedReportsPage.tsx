@@ -24,7 +24,8 @@ import {
   Sparkles,
   Loader2,
   Users,
-  ShieldCheck
+  ShieldCheck,
+  User
 } from 'lucide-react';
 import {
   getAllReports,
@@ -32,7 +33,8 @@ import {
   autoApproveReportWithAi,
   approveReportClosure,
   ReportItem,
-  TaggedColleagueItem
+  TaggedColleagueItem,
+  ResponderVisibilityScope
 } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
@@ -47,7 +49,12 @@ import {
   LightboxMediaItem
 } from '@/Shared';
 import { usePagination, useDebounce, useValueRefreshAuto } from '@/Hooks';
-import { formatDateTimeWithSecondsAmPm } from '@/Shared/radarPointerCategories';
+import {
+  formatDateTimeWithSecondsAmPm,
+  normalizeIncidentSeverity,
+  resolveSeverityBadgeClasses,
+  resolveIncidentInvolvedAgencies
+} from '@/Shared/radarPointerCategories';
 import { KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
 import { resolveStreetAddressSync, isRawCoordinateLabel } from '@/Libs/Map/addressResolver';
 import { AdminButton } from './Shared/AdminButton';
@@ -120,8 +127,12 @@ export interface SubmittedReportRecord {
   latitude: number;
   longitude: number;
   ipAddress: string;
+  reporterRole?: string;
   responderName: string;
   responderUnit: string;
+  recommendedAgencyUnit?: string | null;
+  visibilityScope?: ResponderVisibilityScope;
+  involvedAgencies?: string[];
   submittedAt: string;
   isVerified: boolean;
   verifiedAt: string | null;
@@ -147,6 +158,41 @@ export interface SubmittedReportRecord {
   closureApprovalMode?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
 }
+
+const isResponderSubmitted = (r: { reporterRole?: string | null }): boolean =>
+  (r.reporterRole || '').trim().toLowerCase() === 'responder';
+
+const isNonIncidentReport = (r: {
+  pointerIconType?: string | null;
+  category?: string | null;
+  aiVerificationStatus?: string | null;
+}): boolean =>
+  r.pointerIconType === 'non-incident' ||
+  (r.category || '').replace(/[\s_-]+/g, '').toLowerCase() === 'nonincident' ||
+  (r.aiVerificationStatus || '').toUpperCase() === 'AI_NON_INCIDENT_FLAGGED';
+
+const AGENCY_PILL_CLASSES: Record<string, string> = {
+  PNP: 'bg-blue-100 text-blue-900 border border-blue-700/30',
+  RHU: 'bg-sky-100 text-sky-900 border border-sky-700/30',
+  FIRE: 'bg-orange-100 text-orange-900 border border-orange-700/30',
+  ALL: 'bg-[#E9D9D0] text-[#670626] border border-[#670626]/30'
+};
+
+const getAgencyVisibilityTokens = (r: SubmittedReportRecord): string[] => {
+  if (isNonIncidentReport(r)) return [];
+  const agencies = resolveIncidentInvolvedAgencies({
+    visibilityScope: r.visibilityScope,
+    involvedAgencies: r.involvedAgencies,
+    recommendedAgencyUnit: r.recommendedAgencyUnit,
+    category: r.category,
+    title: r.title,
+    description: r.notes,
+    severity: r.severity,
+    allocatedUnitCode: r.allocatedUnitCode
+  });
+  if (agencies.length === 0) return [];
+  return agencies.length === 3 ? ['ALL'] : agencies;
+};
 
 export const SubmittedReportsPage: FC = () => {
   const [reports, setReports] = useState<SubmittedReportRecord[]>([]);
@@ -217,8 +263,12 @@ export const SubmittedReportsPage: FC = () => {
             latitude: lat,
             longitude: lng,
             ipAddress: rep.submittedIpAddress || 'Unavailable',
+            reporterRole: rep.reporterRole || undefined,
             responderName: rep.reporterName || 'Unknown Reporter',
             responderUnit: rep.allocatedUnitCode || rep.recommendedAgencyUnit || 'UNASSIGNED',
+            recommendedAgencyUnit: rep.recommendedAgencyUnit ?? null,
+            visibilityScope: rep.visibilityScope,
+            involvedAgencies: Array.isArray(rep.involvedAgencies) ? rep.involvedAgencies : undefined,
             submittedAt: rep.createdAt || new Date().toISOString(),
             isVerified,
             verifiedAt: rep.verifiedAt || null,
@@ -391,8 +441,8 @@ export const SubmittedReportsPage: FC = () => {
         );
         setToastMessage(
           nextStatus === 'Verified'
-            ? 'Report manually approved and marked Verified.'
-            : 'Report marked as Rejected.'
+            ? 'Report verified.'
+            : 'Report rejected.'
         );
         setTimeout(() => setToastMessage(null), 4000);
         await loadSubmittedReports();
@@ -442,7 +492,7 @@ export const SubmittedReportsPage: FC = () => {
             }
           })
         );
-        setToastMessage('Incident successfully finalized and closed.');
+        setToastMessage('Incident closed.');
         setTimeout(() => setToastMessage(null), 4000);
         await loadSubmittedReports();
       } catch (err: unknown) {
@@ -503,8 +553,8 @@ export const SubmittedReportsPage: FC = () => {
         setToastMessage(
           res.message ||
             (useAi
-              ? 'AI closure verification completed.'
-              : 'Closure manually approved as Done.')
+              ? 'Closure verified.'
+              : 'Closure approved.')
         );
         await loadSubmittedReports();
       } catch (err: unknown) {
@@ -521,9 +571,14 @@ export const SubmittedReportsPage: FC = () => {
 
   const handleAiAutoApprove = useCallback(
     async (reportId: string): Promise<void> => {
+      const targetReport = reports.find((r) => r.id === reportId);
+      if (targetReport && isResponderSubmitted(targetReport)) {
+        setToastMessage('Responder reports require manual admin approval.');
+        setTimeout(() => setToastMessage(null), 4000);
+        return;
+      }
       setAiProcessingId(reportId);
       const actionTimestamp = new Date().toISOString();
-      const targetReport = reports.find((r) => r.id === reportId);
       try {
         const res = await autoApproveReportWithAi(reportId);
         setErrorBanner(null);
@@ -540,7 +595,7 @@ export const SubmittedReportsPage: FC = () => {
               isVerified: approved ? true : r.isVerified,
               status: nextStatus,
               verifiedAt: approved ? (res.report?.verifiedAt || actionTimestamp) : r.verifiedAt,
-              verifiedBy: approved ? 'AI Auto-Approve (Roboflow + Claude 4.5)' : r.verifiedBy,
+              verifiedBy: approved ? 'AI Auto-Approve (Claude AI Vision)' : r.verifiedBy,
               aiAutoApproved: approved,
               aiVerificationStatus: nextAiStatus,
               roboflowPrediction: res.report?.roboflowPrediction ?? r.roboflowPrediction,
@@ -569,8 +624,8 @@ export const SubmittedReportsPage: FC = () => {
         setToastMessage(
           res.message ||
             (approved
-              ? 'AI Auto-Approved photo report.'
-              : 'AI flagged report for manual review.')
+              ? 'AI approved.'
+              : 'Flagged for review.')
         );
         await loadSubmittedReports();
       } catch (err: unknown) {
@@ -618,21 +673,21 @@ export const SubmittedReportsPage: FC = () => {
         </span>
       );
     }
-    if (aiStatus === 'PENDING_MANUAL_REVIEW' || aiStatus === 'MANUAL_REVIEW' || r.roboflowNeedsReview) {
+    if (aiStatus === 'PENDING_MANUAL_REVIEW' || aiStatus === 'MANUAL_REVIEW') {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-700/30">
-          Pending Manual Review
+          Pending Review
         </span>
       );
     }
     if (aiStatus === 'AWAITING_MANUAL_REVIEW') {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
-          Awaiting Manual Review
+          Pending Review
         </span>
       );
     }
-    if (r.roboflowPrediction || r.claudeSituationSummary) {
+    if (r.claudeSituationSummary || r.claudeVisibleHazards) {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/20">
           <Sparkles className="w-3 h-3" />
@@ -748,9 +803,6 @@ export const SubmittedReportsPage: FC = () => {
             <FileCheck className="w-6 h-6 text-[#A83B4D]" />
             Submitted Reports
           </h1>
-          <p className="text-sm text-[#A83B4D] font-mono mt-0.5">
-            Upload verification &amp; PCR dossiers
-          </p>
         </div>
 
         <div className="flex items-center gap-2.5">
@@ -806,7 +858,7 @@ export const SubmittedReportsPage: FC = () => {
             <FileText className="w-4 h-4 text-[#670626]" />
           </div>
           <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{totalSubmitted}</h3>
-          <span className="text-xs text-[#A83B4D] font-mono mt-0.5">All submitted dossiers</span>
+          <span className="text-xs text-[#A83B4D] font-mono mt-0.5">All reports</span>
         </div>
 
         <div className={`tactical-card ${CLAY_SURFACE} p-4 border-l-4 border-l-[#A83B4D] flex flex-col justify-between`}>
@@ -815,7 +867,7 @@ export const SubmittedReportsPage: FC = () => {
             <Sparkles className="w-4 h-4 text-[#670626]" />
           </div>
           <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{aiAutoApprovedCount}</h3>
-          <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Roboflow + Claude verified</span>
+          <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Vision verified</span>
         </div>
 
         <div className={`tactical-card ${CLAY_SURFACE} p-4 border-l-4 border-l-amber-600 flex flex-col justify-between`}>
@@ -825,7 +877,7 @@ export const SubmittedReportsPage: FC = () => {
           </div>
           <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{manualReviewCount}</h3>
           <span className="text-xs text-[#A83B4D] font-mono mt-0.5">
-            {awaitingClosureCount} awaiting closure approval
+            {awaitingClosureCount} awaiting closure
           </span>
         </div>
 
@@ -835,7 +887,7 @@ export const SubmittedReportsPage: FC = () => {
             <CheckCircle2 className="w-4 h-4 text-emerald-700" />
           </div>
           <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{closedCount}</h3>
-          <span className="text-xs text-emerald-800 font-mono font-bold mt-0.5">Finalized &amp; resolved</span>
+          <span className="text-xs text-emerald-800 font-mono font-bold mt-0.5">Resolved</span>
         </div>
       </div>
 
@@ -884,10 +936,7 @@ export const SubmittedReportsPage: FC = () => {
       {paginatedItems.length === 0 ? (
         <div className={`${CLAY_SURFACE} p-12 text-center`}>
           <FileCheck className="w-10 h-10 text-[#A83B4D] mx-auto mb-3" />
-          <h3 className="text-base font-bold text-[#670626]">No Submitted Reports</h3>
-          <p className="text-xs text-[#A83B4D] font-mono mt-1">
-            Submitted dossiers appear here.
-          </p>
+          <h3 className="text-base font-bold text-[#670626]">No submitted reports.</h3>
         </div>
       ) : viewMode === 'table' ? (
         <div className={`${CLAY_SURFACE} p-4`}>
@@ -919,6 +968,9 @@ export const SubmittedReportsPage: FC = () => {
                       statusBadge.label === 'Working Progress' ||
                       (r.status || '').toLowerCase() === 'inprogress');
                   const colleagues = r.taggedColleagues || [];
+                  const isResponder = isResponderSubmitted(r);
+                  const isNonIncident = isNonIncidentReport(r);
+                  const agencyTokens = getAgencyVisibilityTokens(r);
 
                   return (
                     <tr
@@ -927,19 +979,31 @@ export const SubmittedReportsPage: FC = () => {
                       className="hover:bg-[#F7F1EA]/70 transition-colors cursor-pointer"
                     >
                       <td className="py-4 px-4">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-bold text-[#A83B4D] text-xs">{r.referenceCode}</span>
                           <span
-                            className={`px-2 py-0.5 rounded text-xs uppercase font-bold ${
-                              r.severity === 'Critical'
-                                ? 'bg-[#670626] text-[#F7F1EA]'
-                                : r.severity === 'High'
-                                ? 'bg-[#A83B4D] text-[#F7F1EA]'
-                                : 'bg-[#F7F1EA] text-[#670626] border border-[#670626]/20'
-                            }`}
+                            className={`px-2 py-0.5 rounded text-xs uppercase font-bold ${resolveSeverityBadgeClasses(
+                              r.severity
+                            )}`}
                           >
-                            {r.severity}
+                            {normalizeIncidentSeverity(r.severity)}
                           </span>
+                          {isNonIncident && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-mono font-bold">
+                              <User className="w-3 h-3" />
+                              Non-Incident
+                            </span>
+                          )}
+                          {agencyTokens.map((tok) => (
+                            <span
+                              key={tok}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                                AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                              }`}
+                            >
+                              {tok}
+                            </span>
+                          ))}
                         </div>
                         <p className="text-[#670626] text-sm font-bold font-sans mt-1">{r.title}</p>
                         <p className="text-xs text-[#A83B4D] flex items-center gap-1 mt-0.5 truncate max-w-xs">
@@ -959,21 +1023,15 @@ export const SubmittedReportsPage: FC = () => {
                             ))}
                           </div>
                         )}
-                        {(r.roboflowPrediction || r.claudeSituationSummary) && (
+                        {(r.claudeVisibleHazards || r.claudeSituationSummary) && (
                           <div className="mt-1.5 px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/20 text-[11px] font-mono text-[#670626] max-w-xs">
                             <span className="font-black block truncate">
-                              Roboflow ({r.roboflowModelId || 'accident-and-non-accident-label-image-dataset/14'}):{' '}
-                              {r.roboflowPrediction || 'incident'}
-                              {typeof r.roboflowConfidence === 'number'
-                                ? ` ${Math.round(r.roboflowConfidence * 100)}%`
-                                : ''}
-                              {r.pointerIconType ? ` · [${r.pointerIconType}]` : ''}
+                              AI Vision
+                              {r.pointerIconType && !isNonIncident ? ` · [${r.pointerIconType}]` : ''}
                             </span>
-                            {(r.claudeVisibleHazards || r.claudeSituationSummary) && (
-                              <span className="text-[#A83B4D] block truncate">
-                                Claude 4.5: {r.claudeVisibleHazards || r.claudeSituationSummary}
-                              </span>
-                            )}
+                            <span className="text-[#A83B4D] block truncate">
+                              {r.claudeVisibleHazards || r.claudeSituationSummary}
+                            </span>
                           </div>
                         )}
                       </td>
@@ -1031,7 +1089,7 @@ export const SubmittedReportsPage: FC = () => {
                           {r.closureApprovalMode && !r.isClosed && (
                             <div className="text-[11px] text-[#A83B4D] font-bold">
                               {r.closureApprovalMode === 'AWAITING_MANUAL_APPROVE'
-                                ? 'Closure evidence awaiting approval'
+                                ? 'Awaiting closure'
                                 : r.closureApprovalMode}
                             </div>
                           )}
@@ -1045,22 +1103,30 @@ export const SubmittedReportsPage: FC = () => {
 
                       <td className="py-4 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
-                          {isVerifyEligible && r.evidencePhotos.length > 0 && (
-                            <AdminButton
-                              variant="primary"
-                              size="xs"
-                              disabled={aiProcessingId === r.id}
-                              onClick={() => void handleAiAutoApprove(r.id)}
-                              icon={
-                                aiProcessingId === r.id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <Sparkles className="w-3.5 h-3.5" />
-                                )
-                              }
-                            >
-                              {aiProcessingId === r.id ? 'AI Processing Photo...' : 'AI Auto-Approve'}
-                            </AdminButton>
+                          {isVerifyEligible && isResponder ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                              <ShieldCheck className="w-3 h-3" />
+                              Admin Manual Approval
+                            </span>
+                          ) : (
+                            isVerifyEligible &&
+                            r.evidencePhotos.length > 0 && (
+                              <AdminButton
+                                variant="primary"
+                                size="xs"
+                                disabled={aiProcessingId === r.id}
+                                onClick={() => void handleAiAutoApprove(r.id)}
+                                icon={
+                                  aiProcessingId === r.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Sparkles className="w-3.5 h-3.5" />
+                                  )
+                                }
+                              >
+                                {aiProcessingId === r.id ? 'Processing…' : 'AI Auto-Approve'}
+                              </AdminButton>
+                            )
                           )}
                           {isVerifyEligible && (
                             <>
@@ -1083,32 +1149,15 @@ export const SubmittedReportsPage: FC = () => {
                             </>
                           )}
                           {hasClosureEvidencePending && (
-                            <>
-                              <AdminButton
-                                variant="success"
-                                size="xs"
-                                disabled={closureProcessingId === r.id}
-                                onClick={() => void handleApproveClosure(r.id, false)}
-                                icon={<ShieldCheck className="w-3.5 h-3.5" />}
-                              >
-                                Manual Approve Done
-                              </AdminButton>
-                              <AdminButton
-                                variant="primary"
-                                size="xs"
-                                disabled={closureProcessingId === r.id}
-                                onClick={() => void handleApproveClosure(r.id, true)}
-                                icon={
-                                  closureProcessingId === r.id ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Sparkles className="w-3.5 h-3.5" />
-                                  )
-                                }
-                              >
-                                AI Auto-Approve Closure
-                              </AdminButton>
-                            </>
+                            <AdminButton
+                              variant="success"
+                              size="xs"
+                              disabled={closureProcessingId === r.id}
+                              onClick={() => void handleApproveClosure(r.id, false)}
+                              icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                            >
+                              Approve Done
+                            </AdminButton>
                           )}
                           {!r.isClosed && !r.isRejected && (
                             <AdminButton
@@ -1152,6 +1201,9 @@ export const SubmittedReportsPage: FC = () => {
                 statusBadge.label === 'Working Progress' ||
                 (r.status || '').toLowerCase() === 'inprogress');
             const colleagues = r.taggedColleagues || [];
+            const isResponder = isResponderSubmitted(r);
+            const isNonIncident = isNonIncidentReport(r);
+            const agencyTokens = getAgencyVisibilityTokens(r);
 
             return (
               <div
@@ -1162,16 +1214,30 @@ export const SubmittedReportsPage: FC = () => {
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
                     <span className="font-bold text-[#A83B4D] text-xs font-mono">{r.referenceCode}</span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       {renderAiStatusPill(r)}
+                      {isNonIncident && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-mono font-bold">
+                          <User className="w-3 h-3" />
+                          Non-Incident
+                        </span>
+                      )}
+                      {agencyTokens.map((tok) => (
+                        <span
+                          key={tok}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                            AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                          }`}
+                        >
+                          {tok}
+                        </span>
+                      ))}
                       <span
-                        className={`px-2 py-0.5 rounded text-xs uppercase font-bold font-mono ${
-                          r.severity === 'Critical'
-                            ? 'bg-[#670626] text-[#F7F1EA]'
-                            : 'bg-[#A83B4D] text-[#F7F1EA]'
-                        }`}
+                        className={`px-2 py-0.5 rounded text-xs uppercase font-bold font-mono ${resolveSeverityBadgeClasses(
+                          r.severity
+                        )}`}
                       >
-                        {r.severity}
+                        {normalizeIncidentSeverity(r.severity)}
                       </span>
                     </div>
                   </div>
@@ -1216,27 +1282,19 @@ export const SubmittedReportsPage: FC = () => {
                     </div>
                   )}
 
-                  {(r.roboflowPrediction || r.claudeSituationSummary) && (
+                  {(r.claudeVisibleHazards || r.claudeSituationSummary) && (
                     <div className={`${CLAY_WELL} mt-2.5 p-2.5 text-xs font-mono text-[#670626] flex flex-col gap-1`}>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-black">
-                          Roboflow ({r.roboflowModelId || 'accident-and-non-accident-label-image-dataset/14'}):{' '}
-                          {r.roboflowPrediction || 'incident'}
-                          {typeof r.roboflowConfidence === 'number'
-                            ? ` (${Math.round(r.roboflowConfidence * 100)}%)`
-                            : ''}
-                        </span>
-                        {r.pointerIconType && (
+                        <span className="font-black">AI Vision</span>
+                        {r.pointerIconType && !isNonIncident && (
                           <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold uppercase">
                             {r.pointerIconType}
                           </span>
                         )}
                       </div>
-                      {(r.claudeVisibleHazards || r.claudeSituationSummary) && (
-                        <p className="text-[#A83B4D] font-sans text-xs line-clamp-2">
-                          Claude Haiku 4.5: {r.claudeVisibleHazards || r.claudeSituationSummary}
-                        </p>
-                      )}
+                      <p className="text-[#A83B4D] font-sans text-xs line-clamp-2">
+                        {r.claudeVisibleHazards || r.claudeSituationSummary}
+                      </p>
                     </div>
                   )}
 
@@ -1259,22 +1317,30 @@ export const SubmittedReportsPage: FC = () => {
                   </span>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {isVerifyEligible && r.evidencePhotos.length > 0 && (
-                      <AdminButton
-                        variant="primary"
-                        size="xs"
-                        disabled={aiProcessingId === r.id}
-                        onClick={() => void handleAiAutoApprove(r.id)}
-                        icon={
-                          aiProcessingId === r.id ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Sparkles className="w-3 h-3" />
-                          )
-                        }
-                      >
-                        {aiProcessingId === r.id ? 'AI Processing Photo...' : 'AI Auto-Approve'}
-                      </AdminButton>
+                    {isVerifyEligible && isResponder ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                        <ShieldCheck className="w-3 h-3" />
+                        Admin Manual Approval
+                      </span>
+                    ) : (
+                      isVerifyEligible &&
+                      r.evidencePhotos.length > 0 && (
+                        <AdminButton
+                          variant="primary"
+                          size="xs"
+                          disabled={aiProcessingId === r.id}
+                          onClick={() => void handleAiAutoApprove(r.id)}
+                          icon={
+                            aiProcessingId === r.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3 h-3" />
+                            )
+                          }
+                        >
+                          {aiProcessingId === r.id ? 'Processing…' : 'AI Auto-Approve'}
+                        </AdminButton>
+                      )
                     )}
                     {isVerifyEligible && (
                       <>
@@ -1295,26 +1361,15 @@ export const SubmittedReportsPage: FC = () => {
                       </>
                     )}
                     {hasClosureEvidencePending && (
-                      <>
-                        <AdminButton
-                          variant="success"
-                          size="xs"
-                          disabled={closureProcessingId === r.id}
-                          onClick={() => void handleApproveClosure(r.id, false)}
-                          icon={<ShieldCheck className="w-3 h-3" />}
-                        >
-                          Manual Approve Done
-                        </AdminButton>
-                        <AdminButton
-                          variant="primary"
-                          size="xs"
-                          disabled={closureProcessingId === r.id}
-                          onClick={() => void handleApproveClosure(r.id, true)}
-                          icon={<Sparkles className="w-3 h-3" />}
-                        >
-                          AI Auto-Approve Closure
-                        </AdminButton>
-                      </>
+                      <AdminButton
+                        variant="success"
+                        size="xs"
+                        disabled={closureProcessingId === r.id}
+                        onClick={() => void handleApproveClosure(r.id, false)}
+                        icon={<ShieldCheck className="w-3 h-3" />}
+                      >
+                        Approve Done
+                      </AdminButton>
                     )}
                     {!r.isClosed && !r.isRejected && (
                       <AdminButton
@@ -1375,7 +1430,9 @@ export const SubmittedReportsPage: FC = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
               <div className={`${CLAY_WELL} p-3.5`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Severity</span>
-                <p className="text-base font-black text-[#670626] mt-1">{selectedReport.severity}</p>
+                <p className="text-base font-black text-[#670626] mt-1">
+                  {normalizeIncidentSeverity(selectedReport.severity)}
+                </p>
               </div>
               <div className={`${CLAY_WELL} p-3.5`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Status</span>
@@ -1414,11 +1471,11 @@ export const SubmittedReportsPage: FC = () => {
               {isLoadingDossier && selectedReport.evidencePhotos.length === 0 ? (
                 <div className={`${CLAY_WELL} p-6 text-center text-[#A83B4D] font-mono text-sm flex items-center justify-center gap-2`}>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Loading evidence media from PostgreSQL…</span>
+                  <span>Loading media…</span>
                 </div>
               ) : selectedReport.evidencePhotos.length === 0 ? (
                 <div className={`${CLAY_WELL} p-6 text-center text-[#A83B4D] font-mono text-sm`}>
-                  No photographic evidence attached to this dossier.
+                  No photos attached.
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -1448,11 +1505,11 @@ export const SubmittedReportsPage: FC = () => {
               {isLoadingDossier && selectedReport.casualties.length === 0 ? (
                 <div className={`${CLAY_WELL} p-6 text-center text-[#A83B4D] font-mono text-sm flex items-center justify-center gap-2`}>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Loading Patient Care Records from PostgreSQL…</span>
+                  <span>Loading PCRs…</span>
                 </div>
               ) : selectedReport.casualties.length === 0 ? (
                 <div className={`${CLAY_WELL} p-6 text-center text-[#A83B4D] font-mono text-sm`}>
-                  No individual patient care records recorded for this incident.
+                  No PCRs recorded.
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1512,34 +1569,44 @@ export const SubmittedReportsPage: FC = () => {
             {aiProcessingId === selectedReport.id && (
               <div className="p-3.5 rounded-xl bg-[#670626] text-[#F7F1EA] font-mono text-xs font-bold flex items-center gap-2">
                 <Loader2 className="w-4 h-4 animate-spin flex-shrink-0" />
-                <span>AI Processing Photo... Evaluating Roboflow + Claude Haiku 4.5</span>
+                <span>Processing AI vision…</span>
               </div>
             )}
 
-            {(selectedReport.roboflowPrediction ||
-              selectedReport.claudeSituationSummary ||
+            {(selectedReport.claudeSituationSummary ||
+              selectedReport.claudeVisibleHazards ||
               selectedReport.aiAutoApproved ||
-              selectedReport.aiVerificationStatus) && (
+              selectedReport.aiVerificationStatus ||
+              isNonIncidentReport(selectedReport) ||
+              getAgencyVisibilityTokens(selectedReport).length > 0) && (
               <div className={`${CLAY_WELL} p-4 space-y-2`}>
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs font-mono font-black uppercase tracking-wider text-[#670626] flex items-center gap-1.5">
                     <Sparkles className="w-4 h-4 text-[#A83B4D]" />
-                    Roboflow + Claude Haiku 4.5 Triage
+                    AI Vision
                   </span>
-                  {renderAiStatusPill(selectedReport)}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {isNonIncidentReport(selectedReport) && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-mono font-bold">
+                        <User className="w-3 h-3" />
+                        Non-Incident
+                      </span>
+                    )}
+                    {getAgencyVisibilityTokens(selectedReport).map((tok) => (
+                      <span
+                        key={tok}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                          AGENCY_PILL_CLASSES[tok] || AGENCY_PILL_CLASSES.ALL
+                        }`}
+                      >
+                        {tok}
+                      </span>
+                    ))}
+                    {renderAiStatusPill(selectedReport)}
+                  </div>
                 </div>
-                {selectedReport.roboflowPrediction && (
-                  <p className="text-xs font-mono text-[#670626]">
-                    <strong>Roboflow:</strong> {selectedReport.roboflowPrediction}
-                    {typeof selectedReport.roboflowConfidence === 'number'
-                      ? ` (${Math.round(selectedReport.roboflowConfidence * 100)}%)`
-                      : ''}
-                    {selectedReport.pointerIconType ? ` · [${selectedReport.pointerIconType}]` : ''}
-                  </p>
-                )}
                 {(selectedReport.claudeVisibleHazards || selectedReport.claudeSituationSummary) && (
                   <p className="text-xs text-[#670626]">
-                    <strong>Claude Haiku 4.5:</strong>{' '}
                     {selectedReport.claudeVisibleHazards || selectedReport.claudeSituationSummary}
                   </p>
                 )}
@@ -1574,103 +1641,90 @@ export const SubmittedReportsPage: FC = () => {
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#670626]/15">
-              <span className="text-xs font-mono text-[#A83B4D]">
-                Updates live map &amp; alert bell
-              </span>
-
-              <div className="flex items-center gap-2 flex-wrap">
-                {canVerifyOrReject(selectedReport) &&
-                  selectedReport.evidencePhotos.length > 0 && (
-                    <AdminButton
-                      variant="primary"
-                      size="sm"
-                      disabled={aiProcessingId === selectedReport.id}
-                      onClick={() => void handleAiAutoApprove(selectedReport.id)}
-                      icon={
-                        aiProcessingId === selectedReport.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="w-3.5 h-3.5" />
-                        )
-                      }
-                    >
-                      {aiProcessingId === selectedReport.id ? 'AI Processing Photo...' : 'AI Auto-Approve'}
-                    </AdminButton>
-                  )}
-                {canVerifyOrReject(selectedReport) && (
-                  <>
-                    <AdminButton
-                      variant="success"
-                      size="sm"
-                      onClick={() => {
-                        void handleVerifyOrRejectReport(selectedReport.id, 'Verified');
-                        setIsDetailModalOpen(false);
-                      }}
-                      icon={<Check className="w-3.5 h-3.5" />}
-                    >
-                      Verify Report
-                    </AdminButton>
-                    <AdminButton
-                      variant="danger"
-                      size="sm"
-                      onClick={() => {
-                        void handleVerifyOrRejectReport(selectedReport.id, 'Rejected');
-                        setIsDetailModalOpen(false);
-                      }}
-                      icon={<XCircle className="w-3.5 h-3.5" />}
-                    >
-                      Reject Report
-                    </AdminButton>
-                  </>
-                )}
-                {!selectedReport.isClosed &&
-                  !selectedReport.isRejected &&
-                  ((selectedReport.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
-                    (selectedReport.status || '').toLowerCase() === 'inprogress') && (
-                    <>
-                      <AdminButton
-                        variant="success"
-                        size="sm"
-                        disabled={closureProcessingId === selectedReport.id}
-                        onClick={() => {
-                          void handleApproveClosure(selectedReport.id, false);
-                          setIsDetailModalOpen(false);
-                        }}
-                        icon={<ShieldCheck className="w-3.5 h-3.5" />}
-                      >
-                        Manual Approve Done
-                      </AdminButton>
-                      <AdminButton
-                        variant="primary"
-                        size="sm"
-                        disabled={closureProcessingId === selectedReport.id}
-                        onClick={() => {
-                          void handleApproveClosure(selectedReport.id, true);
-                          setIsDetailModalOpen(false);
-                        }}
-                        icon={<Sparkles className="w-3.5 h-3.5" />}
-                      >
-                        AI Auto-Approve Closure
-                      </AdminButton>
-                    </>
-                  )}
-                {!selectedReport.isClosed && !selectedReport.isRejected && (
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-4 border-t border-[#670626]/15">
+              {canVerifyOrReject(selectedReport) && isResponderSubmitted(selectedReport) ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Admin Manual Approval
+                </span>
+              ) : (
+                canVerifyOrReject(selectedReport) &&
+                selectedReport.evidencePhotos.length > 0 && (
                   <AdminButton
-                    variant="outline"
+                    variant="primary"
+                    size="sm"
+                    disabled={aiProcessingId === selectedReport.id}
+                    onClick={() => void handleAiAutoApprove(selectedReport.id)}
+                    icon={
+                      aiProcessingId === selectedReport.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )
+                    }
+                  >
+                    {aiProcessingId === selectedReport.id ? 'Processing…' : 'AI Auto-Approve'}
+                  </AdminButton>
+                )
+              )}
+              {canVerifyOrReject(selectedReport) && (
+                <>
+                  <AdminButton
+                    variant="success"
                     size="sm"
                     onClick={() => {
-                      void handleManualClose(selectedReport.id);
+                      void handleVerifyOrRejectReport(selectedReport.id, 'Verified');
                       setIsDetailModalOpen(false);
                     }}
+                    icon={<Check className="w-3.5 h-3.5" />}
                   >
-                    Close Case
+                    Verify
+                  </AdminButton>
+                  <AdminButton
+                    variant="danger"
+                    size="sm"
+                    onClick={() => {
+                      void handleVerifyOrRejectReport(selectedReport.id, 'Rejected');
+                      setIsDetailModalOpen(false);
+                    }}
+                    icon={<XCircle className="w-3.5 h-3.5" />}
+                  >
+                    Reject
+                  </AdminButton>
+                </>
+              )}
+              {!selectedReport.isClosed &&
+                !selectedReport.isRejected &&
+                ((selectedReport.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
+                  (selectedReport.status || '').toLowerCase() === 'inprogress') && (
+                  <AdminButton
+                    variant="success"
+                    size="sm"
+                    disabled={closureProcessingId === selectedReport.id}
+                    onClick={() => {
+                      void handleApproveClosure(selectedReport.id, false);
+                      setIsDetailModalOpen(false);
+                    }}
+                    icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                  >
+                    Approve Done
                   </AdminButton>
                 )}
-                <AdminButton variant="outline" size="sm" onClick={() => setIsDetailModalOpen(false)}>
-                  Dismiss
+              {!selectedReport.isClosed && !selectedReport.isRejected && (
+                <AdminButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    void handleManualClose(selectedReport.id);
+                    setIsDetailModalOpen(false);
+                  }}
+                >
+                  Close
                 </AdminButton>
-              </div>
+              )}
+              <AdminButton variant="outline" size="sm" onClick={() => setIsDetailModalOpen(false)}>
+                Dismiss
+              </AdminButton>
             </div>
           </div>
         </AdminModalCard>

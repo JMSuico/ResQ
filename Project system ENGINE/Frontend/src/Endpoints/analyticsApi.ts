@@ -7,6 +7,11 @@ import { requestJson } from './apiClient';
 import { getAllReports, ReportItem } from './reportsApi';
 import { getDutyRoster, DutyUnit } from './responderOpsApi';
 import { getUsers, UserSummary } from './userEndpoints';
+import {
+  AGENCY_BRAND_COLORS,
+  normalizeIncidentSeverity,
+  resolveSeverityColorHex
+} from '../Shared/radarPointerCategories';
 
 export interface AnalyticsSummaryDto {
   totalIncidents: number;
@@ -85,21 +90,16 @@ export const toManilaParts = (raw?: string | null): { dayIndex: number; hour: nu
   return { dayIndex, hour: pht.getUTCHours() };
 };
 
+/**
+ * @deprecated Retained temporarily for Wave 2B callers until fade-out countdown UI is removed.
+ * Returns 0 so resolved/closed markers do not run a 2-minute fade timer.
+ */
 export const computeTwoMinFadeSecondsLeft = (
-  resolvedAt?: string | null,
-  closedAt?: string | null,
-  status?: string | null,
-  nowMs: number = Date.now()
-): number | null => {
-  const s = (status || '').trim().toLowerCase();
-  const isDone = s === 'resolved' || s === 'closed' || s === 'completed' || Boolean(resolvedAt || closedAt);
-  if (!isDone) return null;
-  const doneIso = closedAt || resolvedAt;
-  if (!doneIso) return 0;
-  const parsed = parseUtcTimestamp(doneIso);
-  if (!parsed) return 0;
-  return Math.max(0, Math.floor((parsed.getTime() + 120 * 1000 - nowMs) / 1000));
-};
+  _resolvedAt?: string | null,
+  _closedAt?: string | null,
+  _status?: string | null,
+  _nowMs: number = Date.now()
+): number | null => 0;
 
 // ==========================================
 // Fallback Aggregation Algorithms
@@ -186,19 +186,16 @@ const computeVolume24hFallback = async (): Promise<TelemetryDataPoint[]> => {
 
 const computeSeverityBreakdownFallback = async (): Promise<SeverityBreakdownItem[]> => {
   const reports: ReportItem[] = await getAllReports().catch(() => [] as ReportItem[]);
-  const low = reports.filter((r) => (r.severity || '').toLowerCase() === 'low').length;
-  const med = reports.filter((r) => (r.severity || '').toLowerCase() === 'medium').length;
-  const high = reports.filter((r) => (r.severity || '').toLowerCase() === 'high').length;
-  const crit = reports.filter((r) => {
-    const s = (r.severity || '').toLowerCase();
-    return s === 'critical' || s === 'severe';
-  }).length;
+  const low = reports.filter((r) => normalizeIncidentSeverity(r.severity) === 'Low').length;
+  const med = reports.filter((r) => normalizeIncidentSeverity(r.severity) === 'Medium').length;
+  const high = reports.filter((r) => normalizeIncidentSeverity(r.severity) === 'High').length;
+  const crit = reports.filter((r) => normalizeIncidentSeverity(r.severity) === 'Critical').length;
 
   return [
-    { label: 'Low Severity', value: low, color: '#10b981' },
-    { label: 'Medium Tier', value: med, color: '#f59e0b' },
-    { label: 'High Priority', value: high, color: '#ea580c' },
-    { label: 'Critical Alert', value: crit, color: '#ef4444' }
+    { label: 'Low Severity', value: low, color: resolveSeverityColorHex('Low') },
+    { label: 'Medium Tier', value: med, color: resolveSeverityColorHex('Medium') },
+    { label: 'High Priority', value: high, color: resolveSeverityColorHex('High') },
+    { label: 'Critical Alert', value: crit, color: resolveSeverityColorHex('Critical') }
   ];
 };
 
@@ -239,25 +236,25 @@ export const buildAgencyWorkloadFromReports = (reports: ReportItem[]): AgencyWor
     {
       label: 'RHU Medical',
       value: rhuCount,
-      color: '#0284c7',
+      color: AGENCY_BRAND_COLORS.RHU,
       percentage: total > 0 ? Math.round((rhuCount / total) * 1000) / 10 : 0
     },
     {
       label: 'BFP Fire Rescue',
       value: fireCount,
-      color: '#ea580c',
+      color: AGENCY_BRAND_COLORS.FIRE,
       percentage: total > 0 ? Math.round((fireCount / total) * 1000) / 10 : 0
     },
     {
       label: 'PNP Police Force',
       value: pnpCount,
-      color: '#3b82f6',
+      color: AGENCY_BRAND_COLORS.PNP,
       percentage: total > 0 ? Math.round((pnpCount / total) * 1000) / 10 : 0
     },
     {
       label: 'LDRRMO Command',
       value: ldrrmoCount,
-      color: '#670626',
+      color: AGENCY_BRAND_COLORS.LDRRMO,
       percentage: total > 0 ? Math.round((ldrrmoCount / total) * 1000) / 10 : 0
     }
   ];

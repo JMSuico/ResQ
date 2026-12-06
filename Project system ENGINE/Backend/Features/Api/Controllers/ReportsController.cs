@@ -56,15 +56,23 @@ public class ReportsController(
         Ok(await reportService.AnalyzeIncidentImageAsync(request, ct));
 
     [HttpGet]
-    public async Task<IActionResult> GetAllReportsAsync(CancellationToken ct) =>
-        HttpContext?.Items["UserRole"] switch
+    public async Task<IActionResult> GetAllReportsAsync(CancellationToken ct)
+    {
+        switch (HttpContext?.Items["UserRole"])
         {
-            UserRole.Civilian => HttpContext.Items["UserId"] is Guid uid && uid != Guid.Empty
-                ? Ok(await reportService.GetMyReportsAsync(uid, ct))
-                : Unauthorized(),
-            UserRole.Responder or UserRole.LDRRMO_Admin => Ok(await reportService.GetAllReportsAsync(ct)),
-            _ => Unauthorized()
-        };
+            case UserRole.LDRRMO_Admin:
+                return Ok(await reportService.GetAllReportsAsync(ct));
+            case UserRole.Responder:
+                var (callerUnit, _) = await ResolveCallerIdentityAsync(ct);
+                return Ok(await reportService.GetScopedReportsForResponderAsync(callerUnit, ct));
+            case UserRole.Civilian:
+                return HttpContext.Items["UserId"] is Guid uid && uid != Guid.Empty
+                    ? Ok(await reportService.GetReportsForCivilianAsync(uid, ct))
+                    : Unauthorized();
+            default:
+                return Unauthorized();
+        }
+    }
 
     [HttpGet("mine")]
     public async Task<IActionResult> GetMyReportsAsync(CancellationToken ct) =>
@@ -160,7 +168,7 @@ public class ReportsController(
         if (CurrentUserId == Guid.Empty)
             return Unauthorized(new { message = "Authentication required to submit feedback." });
 
-        if (!await CallerMayAccessReportAsync(id, ct))
+        if (!await CallerMayAccessReportAsync(id, ct, requireOwnReportForCivilian: true))
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only submit feedback on your own reports." });
 
         return await reportService.SubmitReportFeedbackAsync(id, CurrentUserId, request, ct) switch
@@ -177,7 +185,7 @@ public class ReportsController(
         if (CurrentUserId == Guid.Empty)
             return Unauthorized(new { message = "Authentication session required." });
 
-        if (!await CallerMayAccessReportAsync(id, ct))
+        if (!await CallerMayAccessReportAsync(id, ct, requireOwnReportForCivilian: true))
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for your own reports." });
 
         return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
@@ -289,19 +297,28 @@ public class ReportsController(
         return (unit, name);
     }
 
-    private async Task<bool> CallerMayAccessReportAsync(Guid reportId, CancellationToken ct)
+    private async Task<bool> CallerMayAccessReportAsync(Guid reportId, CancellationToken ct, bool requireOwnReportForCivilian = false)
     {
         if (HttpContext?.Items["UserRole"] is not UserRole role)
             return false;
 
-        if (role == UserRole.LDRRMO_Admin || role == UserRole.Responder)
+        if (role == UserRole.LDRRMO_Admin)
             return true;
+
+        if (role == UserRole.Responder)
+        {
+            var (callerUnit, _) = await ResolveCallerIdentityAsync(ct);
+            List<ReportResponse> scoped = await reportService.GetScopedReportsForResponderAsync(callerUnit, ct);
+            return scoped.Any(r => r.Id == reportId);
+        }
 
         if (role != UserRole.Civilian || CurrentUserId == Guid.Empty)
             return false;
 
-        List<ReportResponse> mine = await reportService.GetMyReportsAsync(CurrentUserId, ct);
-        return mine.Any(r => r.Id == reportId);
+        List<ReportResponse> visible = requireOwnReportForCivilian
+            ? await reportService.GetMyReportsAsync(CurrentUserId, ct)
+            : await reportService.GetReportsForCivilianAsync(CurrentUserId, ct);
+        return visible.Any(r => r.Id == reportId);
     }
 
     private bool IsAuthorizedAgencyOrAdmin(ResponderUnitType agency) =>

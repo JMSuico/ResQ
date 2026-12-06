@@ -38,7 +38,12 @@ import {
   useTableCardView,
   Dropdown
 } from '@/Shared';
-import { resolveAccuratePointerIconKey } from '@/Shared/radarPointerCategories';
+import {
+  CanonicalSeverity,
+  normalizeIncidentSeverity,
+  resolveAccuratePointerIconKey,
+  resolveSeverityBadgeClasses
+} from '@/Shared/radarPointerCategories';
 import {
   useDebounce,
   usePagination,
@@ -69,11 +74,10 @@ type FilterTabKey = 'ALL' | 'UNIT_REQUESTS' | 'ADMIN_ORDERS';
 
 type SortOptionKey = 'NEWEST' | 'OLDEST' | 'SEVERITY_HIGH' | 'STATUS';
 
-const SEVERITY_WEIGHT: Record<string, number> = {
+const SEVERITY_WEIGHT: Record<CanonicalSeverity, number> = {
   Critical: 4,
   High: 3,
   Medium: 2,
-  Moderate: 2,
   Low: 1
 };
 
@@ -266,7 +270,7 @@ export const RequestDeployPage: FC = () => {
 
   const [formTitle, setFormTitle] = useState<string>('');
   const [formIncidentCode, setFormIncidentCode] = useState<string>('');
-  const [formSeverity, setFormSeverity] = useState<string>('Critical');
+  const [formSeverity, setFormSeverity] = useState<CanonicalSeverity>('Critical');
   const [formLocation, setFormLocation] = useState<string>('');
   const [formCoordinates, setFormCoordinates] = useState<string>('');
   const [formEvidenceUrl, setFormEvidenceUrl] = useState<string>('');
@@ -332,18 +336,18 @@ export const RequestDeployPage: FC = () => {
           setHighlightedId(existing.id);
           setSelectedRecord(existing);
           addToast(
-            `Focused ${activeAgency} dispatch record ${existing.incidentCode} (${existing.status}).`,
+            `Focused ${activeAgency} dispatch ${existing.incidentCode}.`,
             'info'
           );
         } else {
           const titleParam =
             searchParams.get('title') ||
-            `${agencyMeta.label} Field Dispatch (${incidentIdParam.toUpperCase()})`;
-          const locationParam = searchParams.get('location') || 'Reported Field Location';
+            `${agencyMeta.label} Dispatch (${incidentIdParam.toUpperCase()})`;
+          const locationParam = searchParams.get('location') || 'Field Location';
           const coordsParam =
             searchParams.get('coordinates') ||
             `${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`;
-          const severityParam = searchParams.get('severity') || 'Critical';
+          const severityParam = normalizeIncidentSeverity(searchParams.get('severity') || 'Critical');
           const resolvedCode = incidentIdParam.toUpperCase().startsWith(agencyMeta.codePrefix)
             ? incidentIdParam.toUpperCase()
             : `${agencyMeta.codePrefix}-${incidentIdParam.slice(0, 6).toUpperCase()}`;
@@ -354,17 +358,17 @@ export const RequestDeployPage: FC = () => {
           setFormCoordinates(coordsParam);
           setFormSeverity(severityParam);
           setFormNotes(
-            `Initiated from ${agencyMeta.label} Radar Pointer (${resolvedCode}) — review & submit to request LDRRMO Admin clearance.`
+            `Radar pointer ${resolvedCode} — routes to LDRRMO Admin.`
           );
           setIsCreateModalOpen(true);
           addToast(
-            `Pre-filled dispatch request for ${resolvedCode}. Confirm & submit when ready.`,
+            `Pre-filled ${resolvedCode} for Admin approval.`,
             'info'
           );
         }
       } catch {
         handledDeepLinkRef.current = null;
-        addToast('Failed to process deep-linked incident dispatch.', 'warning');
+        addToast('Deep-link lookup failed.', 'warning');
       } finally {
         const nextParams = new URLSearchParams(searchParams);
         nextParams.delete('incidentId');
@@ -400,7 +404,7 @@ export const RequestDeployPage: FC = () => {
   const handleCreateUnitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formTitle.trim() || !formLocation.trim()) {
-      addToast('Please provide both Incident Title and Physical Location.', 'warning');
+      addToast('Provide title and location.', 'warning');
       return;
     }
 
@@ -414,7 +418,7 @@ export const RequestDeployPage: FC = () => {
         incidentCode: code,
         incidentTitle: formTitle.trim(),
         category: agencyMeta.defaultCategory,
-        severity: formSeverity,
+        severity: normalizeIncidentSeverity(formSeverity),
         location: formLocation.trim(),
         coordinates: formCoordinates.trim() || fallbackCoords,
         evidenceUrl: formEvidenceUrl.trim() || undefined,
@@ -425,7 +429,7 @@ export const RequestDeployPage: FC = () => {
         responderName: session?.fullName || agencyMeta.defaultResponderName,
         notes:
           formNotes.trim() ||
-          `${agencyMeta.label} responder initiated dispatch request; awaiting Admin approval.`
+          `${agencyMeta.label} request; pending Admin approval.`
       });
 
       await loadRequests();
@@ -438,11 +442,11 @@ export const RequestDeployPage: FC = () => {
       setFormEvidenceUrl('');
       setFormNotes('');
       addToast(
-        `Request ${created.incidentCode} submitted for LDRRMO Admin approval.`,
+        `Submitted ${created.incidentCode} for Admin approval.`,
         'success'
       );
     } catch {
-      addToast('Failed to submit dispatch request to server.', 'warning');
+      addToast('Failed to submit request.', 'warning');
     } finally {
       setIsSubmitting(false);
     }
@@ -450,7 +454,7 @@ export const RequestDeployPage: FC = () => {
 
   const handleSimulateAdminApprove = async (record: DispatchRequestRecord) => {
     if (!isLdrrmoAdmin) {
-      addToast('Only LDRRMO Administrators may approve outgoing dispatch requests.', 'warning');
+      addToast('Only LDRRMO Admin can approve.', 'warning');
       return;
     }
     try {
@@ -460,14 +464,14 @@ export const RequestDeployPage: FC = () => {
         setSelectedRecord(updated);
         setHighlightedId(updated.id);
         addToast(
-          `Admin Approved! Request ${updated.incidentCode} transitioned from Submitted to DEPLOY.`,
+          `Approved ${updated.incidentCode} -> DEPLOY.`,
           'success'
         );
       } else {
-        addToast('Failed to approve request on server.', 'warning');
+        addToast('Approval failed.', 'warning');
       }
     } catch {
-      addToast('Failed to approve request on server.', 'warning');
+      addToast('Approval failed.', 'warning');
     }
   };
 
@@ -485,15 +489,15 @@ export const RequestDeployPage: FC = () => {
         setHighlightedId(updated.id);
         addToast(
           decision === 'ACCEPT'
-            ? `Accepted Admin Deploy Order for ${updated.incidentCode}. Status is now DEPLOY.`
-            : `Declined Admin Deploy Order for ${updated.incidentCode}. Status marked DECLINED.`,
+            ? `Accepted ${updated.incidentCode} -> DEPLOY.`
+            : `Declined ${updated.incidentCode}.`,
           decision === 'ACCEPT' ? 'success' : 'warning'
         );
       } else {
-        addToast('Failed to update dispatch order status on server.', 'warning');
+        addToast('Order update failed.', 'warning');
       }
     } catch {
-      addToast('Failed to update dispatch order status on server.', 'warning');
+      addToast('Order update failed.', 'warning');
     }
   };
 
@@ -529,7 +533,10 @@ export const RequestDeployPage: FC = () => {
         return new Date(a.requestedAt).getTime() - new Date(b.requestedAt).getTime();
       }
       if (sortBy === 'SEVERITY_HIGH') {
-        return (SEVERITY_WEIGHT[b.severity] || 0) - (SEVERITY_WEIGHT[a.severity] || 0);
+        return (
+          SEVERITY_WEIGHT[normalizeIncidentSeverity(b.severity)] -
+          SEVERITY_WEIGHT[normalizeIncidentSeverity(a.severity)]
+        );
       }
       if (sortBy === 'STATUS') {
         return a.status.localeCompare(b.status);
@@ -668,7 +675,7 @@ export const RequestDeployPage: FC = () => {
             Request &amp; Deploy
           </h1>
           <p className="text-sm text-[#5B2A35] font-medium">
-            {agencyMeta.shortUnit} dispatch queue
+            {agencyMeta.shortUnit}
           </p>
         </div>
 
@@ -819,7 +826,7 @@ export const RequestDeployPage: FC = () => {
       {/* Main Content: Table View vs Card Grid View */}
       {isLoading ? (
         <div className="clay-surface bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 rounded-2xl p-12 text-center font-mono font-bold animate-pulse">
-          Loading {activeAgency} dispatch requests...
+          Loading dispatches...
         </div>
       ) : isTable ? (
         <div className="clay-surface bg-[#F7F1EA] text-[#2B010E] border border-[#670626]/15 rounded-2xl overflow-hidden">
@@ -828,18 +835,18 @@ export const RequestDeployPage: FC = () => {
               <thead>
                 <tr className="bg-[#E9D9D0] border-b border-[#670626]/15 text-xs font-mono uppercase tracking-wider text-[#670626]">
                   <th className="py-4 px-4">Evidence / Code</th>
-                  <th className="py-4 px-4">Workflow Channel</th>
+                  <th className="py-4 px-4">Channel</th>
                   <th className="py-4 px-4">Incident &amp; Location</th>
-                  <th className="py-4 px-4">Telemetry (GPS &amp; IP)</th>
-                  <th className="py-4 px-4">Current State</th>
-                  <th className="py-4 px-4 text-right">Tactical Action</th>
+                  <th className="py-4 px-4">GPS &amp; IP</th>
+                  <th className="py-4 px-4">Status</th>
+                  <th className="py-4 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#670626]/10 text-sm bg-[#FAF5EE]">
                 {paginatedItems.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-12 text-center text-[#5B2A35]">
-                      No dispatch requests found for {activeAgency}.
+                      No matching units.
                     </td>
                   </tr>
                 ) : (
@@ -975,7 +982,7 @@ export const RequestDeployPage: FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {paginatedItems.length === 0 ? (
             <div className="col-span-full clay-surface bg-[#F7F1EA] text-[#5B2A35] border border-[#670626]/15 rounded-2xl p-12 text-center text-sm">
-              No dispatch requests found for {activeAgency}.
+              No matching units.
             </div>
           ) : (
             paginatedItems.map((item) => {
@@ -1015,8 +1022,12 @@ export const RequestDeployPage: FC = () => {
                         <span className="font-mono text-sm font-bold text-[#F7F1EA]">
                           {item.incidentCode}
                         </span>
-                        <span className="font-mono text-xs px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] text-[#670626] font-bold">
-                          {item.severity}
+                        <span
+                          className={`font-mono text-xs px-2.5 py-0.5 rounded-lg font-bold ${resolveSeverityBadgeClasses(
+                            item.severity
+                          )}`}
+                        >
+                          {normalizeIncidentSeverity(item.severity)}
                         </span>
                       </div>
                     </div>
@@ -1085,7 +1096,7 @@ export const RequestDeployPage: FC = () => {
                           </ResponderButton>
                         ) : (
                           <span className="text-xs font-mono font-bold text-[#A83B4D]">
-                            Awaiting Admin Approval
+                            Awaiting Admin
                           </span>
                         )}
                         <ResponderButton
@@ -1211,7 +1222,7 @@ export const RequestDeployPage: FC = () => {
                 )}
                 {selectedRecord.status === 'PENDING' && !isLdrrmoAdmin && (
                   <span className="text-xs font-mono font-bold text-[#A83B4D]">
-                    Awaiting LDRRMO Admin Approval
+                    Awaiting Admin
                   </span>
                 )}
                 {selectedRecord.status === 'TO BE DEPLOYED' && (
@@ -1258,14 +1269,18 @@ export const RequestDeployPage: FC = () => {
               ) : (
                 <div className="flex flex-col items-center gap-2 text-[#E9D9D0]/70 font-mono text-xs">
                   <ImageIcon className="w-10 h-10" />
-                  <span>No evidence image attached</span>
+                  <span>No image attached.</span>
                 </div>
               )}
               <div className="absolute inset-0 bg-gradient-to-t from-[#2B010E]/85 via-[#2B010E]/20 to-transparent" />
               <div className="absolute top-3 left-3 flex items-center gap-2">
                 {renderDirectionBadge(selectedRecord.direction)}
-                <span className="px-2.5 py-1 rounded-lg bg-[#F7F1EA] text-[#670626] font-mono text-xs font-bold">
-                  Severity: {selectedRecord.severity}
+                <span
+                  className={`px-2.5 py-1 rounded-lg font-mono text-xs font-bold ${resolveSeverityBadgeClasses(
+                    selectedRecord.severity
+                  )}`}
+                >
+                  Severity: {normalizeIncidentSeverity(selectedRecord.severity)}
                 </span>
               </div>
               <div className="absolute top-3 right-3">
@@ -1369,7 +1384,7 @@ export const RequestDeployPage: FC = () => {
         isOpen={isCreateModalOpen}
         onClose={() => setIsCreateModalOpen(false)}
         title={`Request Deploy (${agencyMeta.label})`}
-        subtitle="Submits a dispatch request for LDRRMO Admin approval."
+        subtitle="Routes to LDRRMO Admin for approval."
         size="xl"
       >
         <form onSubmit={handleCreateUnitRequest} className="space-y-4 text-sm text-[#2B010E]">
@@ -1430,13 +1445,13 @@ export const RequestDeployPage: FC = () => {
               <select
                 value={formSeverity}
                 onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-                  setFormSeverity(e.target.value)
+                  setFormSeverity(normalizeIncidentSeverity(e.target.value))
                 }
                 className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#2B010E] font-semibold focus:outline-none focus:border-[#670626]"
               >
                 <option value="Critical">Critical</option>
                 <option value="High">High</option>
-                <option value="Moderate">Moderate</option>
+                <option value="Medium">Medium</option>
                 <option value="Low">Low</option>
               </select>
             </div>
@@ -1444,7 +1459,7 @@ export const RequestDeployPage: FC = () => {
 
           <div>
             <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
-              GPS Coordinates (Optional — defaults to device GPS)
+              GPS Coordinates (Optional)
             </label>
             <input
               type="text"

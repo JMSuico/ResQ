@@ -4,7 +4,17 @@
 
 import { requestJson } from './apiClient';
 
-export type IncidentPointerIconType = 'car-crash' | 'fire' | 'medical' | 'crime';
+export type IncidentPointerIconType = 'car-crash' | 'fire' | 'medical' | 'crime' | 'non-incident';
+
+export type ResponderVisibilityScope =
+  | 'UnassignedOrAdminOnly'
+  | 'MedicOnly'
+  | 'FireOnly'
+  | 'FireAndMedic'
+  | 'PnpOnly'
+  | 'PnpAndMedic'
+  | 'FireAndPnp'
+  | 'AllResponders';
 
 export interface TaggedColleagueItem {
   userId: string;
@@ -69,7 +79,11 @@ export interface CreateReportPayload {
   claudeVisibleHazards?: string | null;
   claudeUncertaintyNotes?: string | null;
   pointerIconType?: string | null;
+  visibilityScope?: ResponderVisibilityScope;
   taggedColleagueIds?: string[];
+  requestedResponderAgencies?: string[];
+  requestedResponderUnitIds?: string[];
+  autoSelectRespondersWithAi?: boolean;
 }
 
 export interface IncidentEvidenceItem {
@@ -140,6 +154,8 @@ export interface ReportItem {
   isBlurry: boolean;
   requiresManualVerification: boolean;
   recommendedAgencyUnit?: string | null;
+  visibilityScope?: ResponderVisibilityScope;
+  involvedAgencies?: string[];
   evidences?: IncidentEvidenceItem[];
   evidencePhotos?: string[];
   pcrRecords?: unknown[];
