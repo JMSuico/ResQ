@@ -14,6 +14,7 @@ using Backend.Features.Data.Enums;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Services.Implementations;
 using Backend.Features.Services.Interfaces;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -87,22 +88,29 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
     private const double ConfidenceReviewThreshold = 0.70;
 
     private static readonly Lazy<HttpClient> FallbackHttpClient = new(() => new HttpClient());
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(15);
 
     private readonly HttpClient _httpClient;
     private readonly IConfiguration? _configuration;
     private readonly ILogger<RoboflowServerlessAccidentDetectionStrategy> _logger;
+    private readonly IMemoryCache? _memoryCache;
+    private readonly IDistributedCache? _distributedCache;
     private readonly bool _useCustomHttpClient;
 
     public RoboflowServerlessAccidentDetectionStrategy(
         HttpClient? httpClient = null,
         IConfiguration? configuration = null,
         ILogger<RoboflowServerlessAccidentDetectionStrategy>? logger = null,
-        IHttpClientFactory? httpClientFactory = null)
+        IHttpClientFactory? httpClientFactory = null,
+        IMemoryCache? memoryCache = null,
+        IDistributedCache? distributedCache = null)
     {
         _useCustomHttpClient = httpClient is not null;
         _httpClient = httpClient ?? httpClientFactory?.CreateClient("RoboflowServerless") ?? FallbackHttpClient.Value;
         _configuration = configuration;
         _logger = logger ?? NullLogger<RoboflowServerlessAccidentDetectionStrategy>.Instance;
+        _memoryCache = memoryCache;
+        _distributedCache = distributedCache;
     }
 
     public async Task<RoboflowAccidentDetectionResult> DetectAccidentAsync(
@@ -118,6 +126,12 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
 
         if (imageBytes.Length > 0 && !string.IsNullOrWhiteSpace(apiKey))
         {
+            string cacheKey = BuildAccidentCacheKey(modelId, imageBytes);
+            if (TryGetCachedAccidentResult(cacheKey, out RoboflowAccidentDetectionResult? cached) && cached is not null)
+            {
+                return cached;
+            }
+
             if (!_useCustomHttpClient && ResolveUsePythonInferenceSdk())
             {
                 RoboflowAccidentDetectionResult? pythonResult = await TryExecuteAccidentModelViaPythonSdkAsync(
@@ -128,6 +142,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
                     ct);
                 if (pythonResult is not null)
                 {
+                    await StoreAccidentResultInCacheAsync(cacheKey, pythonResult, ct);
                     return pythonResult;
                 }
             }
@@ -148,6 +163,7 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
 
                 if (parsed is not null)
                 {
+                    await StoreAccidentResultInCacheAsync(cacheKey, parsed, ct);
                     return parsed;
                 }
 
@@ -173,6 +189,79 @@ public class RoboflowServerlessAccidentDetectionStrategy : IRoboflowAccidentDete
 
         return BuildDeterministicFallback(imageBytes, modelId, input.TitleHint, input.NoteHint, input.CategoryHint, "LOCAL_FALLBACK_NO_API_KEY");
     }
+
+    private static string BuildAccidentCacheKey(string modelId, byte[] imageBytes) =>
+        $"resqtrack:rf_incident:{modelId}:{Convert.ToHexString(SHA256.HashData(imageBytes))}";
+
+    private bool TryGetCachedAccidentResult(string cacheKey, out RoboflowAccidentDetectionResult? cached)
+    {
+        if (_memoryCache is not null &&
+            _memoryCache.TryGetValue(cacheKey, out RoboflowAccidentDetectionResult? mem) &&
+            IsCacheableAccidentResult(mem))
+        {
+            cached = mem;
+            return true;
+        }
+
+        if (_distributedCache is not null)
+        {
+            try
+            {
+                string? json = _distributedCache.GetString(cacheKey);
+                if (!string.IsNullOrWhiteSpace(json))
+                {
+                    cached = JsonSerializer.Deserialize<RoboflowAccidentDetectionResult>(json);
+                    if (IsCacheableAccidentResult(cached))
+                    {
+                        _memoryCache?.Set(cacheKey, cached!, CacheTtl);
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore transient distributed cache errors.
+            }
+        }
+
+        cached = null;
+        return false;
+    }
+
+    private async Task StoreAccidentResultInCacheAsync(
+        string cacheKey,
+        RoboflowAccidentDetectionResult result,
+        CancellationToken ct)
+    {
+        if (!IsCacheableAccidentResult(result))
+        {
+            return;
+        }
+
+        _memoryCache?.Set(cacheKey, result, CacheTtl);
+
+        if (_distributedCache is not null)
+        {
+            try
+            {
+                await _distributedCache.SetStringAsync(
+                    cacheKey,
+                    JsonSerializer.Serialize(result),
+                    new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = CacheTtl },
+                    ct);
+            }
+            catch
+            {
+                // Ignore transient distributed cache errors.
+            }
+        }
+    }
+
+    // Cache Poisoning Guard: only persist authentic online detections, never deterministic fallbacks.
+    private static bool IsCacheableAccidentResult(RoboflowAccidentDetectionResult? result) =>
+        result is not null &&
+        !string.IsNullOrWhiteSpace(result.Prediction) &&
+        !result.AuthTransport.Contains("LOCAL_FALLBACK", StringComparison.OrdinalIgnoreCase);
 
     private async Task<(RoboflowAccidentDetectionResult? Result, int StatusCode)> TrySendRoboflowHttpAttemptAsync(
         string endpointUrl,
