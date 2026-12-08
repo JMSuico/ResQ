@@ -331,6 +331,35 @@ public class MultiLayerBiometricLoginStrategy(
                 .Where(IsUsableEnrollment)
                 .ToList();
 
+            if (candidateEnrollments.Count == 0 && (claudeHybridReady || string.IsNullOrWhiteSpace(layer3FailureReason)))
+            {
+                List<User> legacyCandidates = await db.Users
+                    .AsNoTracking()
+                    .Where(u =>
+                        !u.IsDeleted &&
+                        u.Status == AccountStatus.Verified &&
+                        u.FaceCapturePath != null &&
+                        u.FaceCapturePath != "")
+                    .OrderByDescending(u => u.UpdatedAt)
+                    .Take(50)
+                    .ToListAsync(ct);
+
+                foreach (User legacyCandidate in legacyCandidates)
+                {
+                    if (!IsPortalOriginAllowed(legacyCandidate.Role, context.PortalOrigin))
+                    {
+                        continue;
+                    }
+
+                    BiometricEnrollment? fallbackEnrollment =
+                        await TryBuildFallbackEnrollmentFromUserFacePathAsync(legacyCandidate, ct);
+                    if (fallbackEnrollment != null && IsUsableEnrollment(fallbackEnrollment))
+                    {
+                        candidateEnrollments.Add(fallbackEnrollment);
+                    }
+                }
+            }
+
             if (candidateEnrollments.Count == 0)
             {
                 layer3FailureReason = metadataEnrollments.Count > 0 && portalFiltered.Count == 0
@@ -496,12 +525,7 @@ public class MultiLayerBiometricLoginStrategy(
                     roboflowSuffix);
             }
 
-            if (claudeResult.IsLiveHuman &&
-                !IsExplicitSpoofVerdict(claudeResult) &&
-                claudeResult.Similarity >= 0.45 &&
-                liveVector is { Length: > 0 } &&
-                target.Enrollment.EncryptedTemplateData is { Length: > 0 } &&
-                target.LocalCosine >= StrongCosineFallbackThreshold)
+            if (ShouldUseStrongCosineFallback(claudeResult, target.LocalCosine, liveVector, target.Enrollment))
             {
                 double cosineScore = Math.Round(Math.Clamp(target.LocalCosine, 0.0, 1.0), 4);
                 return new Layer4VerificationOutcome(
@@ -560,6 +584,7 @@ public class MultiLayerBiometricLoginStrategy(
             await Task.WhenAll(evaluationTasks);
 
         (RankedCandidate Candidate, ClaudeBiometricIdentityResult Result)? bestMatch = null;
+        (RankedCandidate Candidate, ClaudeBiometricIdentityResult Result)? bestCosineFallbackMatch = null;
         foreach (var entry in evaluations)
         {
             ClaudeBiometricIdentityResult claudeResult = entry.Result;
@@ -591,6 +616,11 @@ public class MultiLayerBiometricLoginStrategy(
             {
                 bestMatch = entry;
             }
+            else if (ShouldUseStrongCosineFallback(claudeResult, entry.Candidate.LocalCosine, liveVector, entry.Candidate.Enrollment) &&
+                     (bestCosineFallbackMatch == null || entry.Candidate.LocalCosine > bestCosineFallbackMatch.Value.Candidate.LocalCosine))
+            {
+                bestCosineFallbackMatch = entry;
+            }
         }
 
         if (bestMatch is { } winningMatch)
@@ -606,6 +636,18 @@ public class MultiLayerBiometricLoginStrategy(
                 EffectiveThreshold: claudeThreshold,
                 MatchedEnrollment: winningMatch.Candidate.Enrollment,
                 Detail: $"{BuildHybridSuccessDetail(winningMatch.Result, winningMatch.Candidate.LocalCosine, hybridScore, claudeThreshold)}{roboflowSuffix}");
+        }
+
+        if (!spoofDetected && bestCosineFallbackMatch is { } cosineFallbackWinner)
+        {
+            double cosineScore = Math.Round(Math.Clamp(cosineFallbackWinner.Candidate.LocalCosine, 0.0, 1.0), 4);
+            return new Layer4VerificationOutcome(
+                Passed: true,
+                UsedHybridMode: true,
+                FinalScore: cosineScore,
+                EffectiveThreshold: StrongCosineFallbackThreshold,
+                MatchedEnrollment: cosineFallbackWinner.Candidate.Enrollment,
+                Detail: $"128-D Cosine strong fallback verified ({cosineScore:F4} >= {StrongCosineFallbackThreshold:F2}) after borderline Claude lighting/pose check ({cosineFallbackWinner.Result.Similarity:F2}).{roboflowSuffix}");
         }
 
         if (!spoofDetected && providerUnavailable && liveVector is { Length: > 0 })
@@ -843,6 +885,19 @@ public class MultiLayerBiometricLoginStrategy(
 
         return centerSlice;
     }
+
+    private static bool ShouldUseStrongCosineFallback(
+        ClaudeBiometricIdentityResult? claudeResult,
+        double localCosine,
+        float[]? liveVector,
+        BiometricEnrollment enrollment) =>
+        claudeResult is not null &&
+        claudeResult.IsLiveHuman &&
+        !IsExplicitSpoofVerdict(claudeResult) &&
+        claudeResult.Similarity >= 0.45 &&
+        liveVector is { Length: > 0 } &&
+        enrollment.EncryptedTemplateData is { Length: > 0 } &&
+        localCosine >= StrongCosineFallbackThreshold;
 
     private static bool IsExplicitSpoofVerdict(ClaudeBiometricIdentityResult? result) =>
         result is not null &&

@@ -356,7 +356,11 @@ public class AuthService(
         }
 
         DateTime now = DateTime.UtcNow;
-        int trainedFrameCount = BiometricTrainingBackgroundService.CountPoseFrames(request.PoseFramesJson);
+        string? effectivePoseFramesJson = ResolveEffectivePoseFramesJson(
+            request.PoseFramesJson,
+            request.FaceCaptureDataUrl,
+            allowFaceFallbackPackaging: decision.ShouldAutoApprove);
+        int trainedFrameCount = BiometricTrainingBackgroundService.CountPoseFrames(effectivePoseFramesJson);
         DateTime readyTarget = now.AddSeconds(60);
         Guid? queuedEnrollmentId = null;
         bool enrollmentReadyImmediately = false;
@@ -388,7 +392,7 @@ public class AuthService(
 
             if (templateBytes is { Length: > 0 }
                 || !string.IsNullOrWhiteSpace(request.GeometricSignatureJson)
-                || !string.IsNullOrWhiteSpace(request.PoseFramesJson))
+                || !string.IsNullOrWhiteSpace(effectivePoseFramesJson))
             {
                 byte[] encryptedTemplateBytes = templateBytes is { Length: > 0 }
                     ? CaptureStorageHelper.EncryptBiometricTemplateBytes(templateBytes)
@@ -402,7 +406,7 @@ public class AuthService(
                     UserId = user.Id,
                     EncryptedTemplateData = encryptedTemplateBytes,
                     GeometricSignatureJson = string.IsNullOrWhiteSpace(request.GeometricSignatureJson) ? null : request.GeometricSignatureJson,
-                    PoseFramesJson = string.IsNullOrWhiteSpace(request.PoseFramesJson) ? null : request.PoseFramesJson,
+                    PoseFramesJson = string.IsNullOrWhiteSpace(effectivePoseFramesJson) ? null : effectivePoseFramesJson,
                     TemplateFormat = "128D_FLOAT32_NORMALIZED",
                     ModelName = !string.IsNullOrWhiteSpace(request.GeometricSignatureJson)
                         ? "ClaudeVision-128D-MultiPose-v2"
@@ -1165,5 +1169,35 @@ public class AuthService(
         {
             return [];
         }
+    }
+
+    private static string? ResolveEffectivePoseFramesJson(
+        string? poseFramesJson,
+        string? faceCaptureDataUrl,
+        bool allowFaceFallbackPackaging)
+    {
+        if (!string.IsNullOrWhiteSpace(poseFramesJson))
+        {
+            return poseFramesJson;
+        }
+
+        if (!allowFaceFallbackPackaging || string.IsNullOrWhiteSpace(faceCaptureDataUrl))
+        {
+            return null;
+        }
+
+        string trimmed = faceCaptureDataUrl.Trim();
+        if (!trimmed.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            poses = new
+            {
+                CENTER = trimmed
+            }
+        });
     }
 }
