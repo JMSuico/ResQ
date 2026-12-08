@@ -1490,10 +1490,10 @@ export const ResponderDashboard: React.FC = () => {
             <ResponderButton
               variant="primary"
               size="xs"
-              onClick={() => setIsExpandMapOpen(true)}
+              onClick={handleToggleMapExpand}
               icon={<Maximize2 className="w-3.5 h-3.5" />}
             >
-              Expand Map
+              {isExpandMapOpen ? 'Minimize Map' : 'Expand Map'}
             </ResponderButton>
           </div>
         </div>
@@ -1519,18 +1519,20 @@ export const ResponderDashboard: React.FC = () => {
                 className="h-full w-full"
               />
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleToggleMapExpand();
-                }}
-                className="absolute top-3 right-3 z-[450] px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] border border-[#F7F1EA]/30 font-mono text-xs font-bold flex items-center gap-1.5 shadow-lg transition-all cursor-pointer"
-                title="Expand Map"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span>Expand</span>
-              </button>
+              {!isExpandMapOpen && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleToggleMapExpand();
+                  }}
+                  className="absolute top-3 right-3 z-[450] px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] border border-[#F7F1EA]/30 font-mono text-xs font-bold flex items-center gap-1.5 shadow-lg transition-all cursor-pointer"
+                  title="Expand Map"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Expand</span>
+                </button>
+              )}
 
               <div className="absolute bottom-4 left-4 z-[450] pointer-events-none px-3 py-1.5 rounded-lg bg-[#F7F1EA]/95 border border-[#670626]/25 font-mono text-xs font-bold text-[#670626] shadow-md">
                 {formatGpsCoord(effectiveMapCenterLat, effectiveMapCenterLng)}
