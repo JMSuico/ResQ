@@ -174,7 +174,7 @@ export const RegisterPage: React.FC = () => {
   const [age, setAge] = useState<string>('');
   const [phoneNumber, setPhoneNumber] = useState<string>('');
   const [province, setProvince] = useState<string>('Zamboanga del Norte');
-  const [cityOrMunicipality, setCityOrMunicipality] = useState<string>('Katipunan');
+  const [cityOrMunicipality, setCityOrMunicipality] = useState<string>('');
   const [barangay, setBarangay] = useState<string>('');
   const [streetOrPurok, setStreetOrPurok] = useState<string>('');
   const [weight, setWeight] = useState<string>('');
@@ -658,11 +658,13 @@ export const RegisterPage: React.FC = () => {
 
     if (!trimmedNext) {
       setIdType('');
+      setCityOrMunicipality('');
       clearUploadedIdAssets();
       return;
     }
 
     setIdType(trimmedNext);
+    setCityOrMunicipality('');
     idVerification.clearStandbyToken();
     clearStandbyRegistrationTokens();
     resetStaleFacialTokenOnIdMutation();

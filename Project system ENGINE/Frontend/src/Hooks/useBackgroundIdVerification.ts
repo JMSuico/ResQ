@@ -51,6 +51,7 @@ export interface VisibleExtractedAutoFillFields {
   readonly dob: string;
   readonly age: string;
   readonly licenseNumber: string;
+  readonly address: string;
   readonly barangay: string;
   readonly streetPurok: string;
   readonly cityOrMunicipality: string;
@@ -345,6 +346,83 @@ const getDualSidePreflightHelper = (): RunDualSideRegistrationPreflightFn | null
   return typeof candidate === 'function' ? (candidate as RunDualSideRegistrationPreflightFn) : null;
 };
 
+export const parsePhilippineAddressFallback = (
+  rawAddress: string
+): {
+  streetPurok: string;
+  barangay: string;
+  cityOrMunicipality: string;
+  province: string;
+} => {
+  const emptyResult = {
+    streetPurok: '',
+    barangay: '',
+    cityOrMunicipality: '',
+    province: ''
+  };
+
+  const trimmed = rawAddress.trim();
+  if (!trimmed) {
+    return emptyResult;
+  }
+
+  const withoutTrailingZip = trimmed.replace(/(?:,|\s)+\b\d{4}\b\s*$/, '').trim();
+  if (!withoutTrailingZip) {
+    return emptyResult;
+  }
+
+  const segments = withoutTrailingZip
+    .split(',')
+    .map((part: string): string =>
+      part
+        .trim()
+        .replace(/\s+\b\d{4}\b\s*$/, '')
+        .trim()
+    )
+    .filter(
+      (part: string): boolean =>
+        part.length > 0 && !/^-+$/.test(part) && !/^\d{4}$/.test(part)
+    );
+
+  if (segments.length === 0) {
+    return emptyResult;
+  }
+
+  if (segments.length === 1) {
+    return {
+      streetPurok: '',
+      barangay: '',
+      cityOrMunicipality: segments[0],
+      province: ''
+    };
+  }
+
+  if (segments.length === 2) {
+    return {
+      streetPurok: '',
+      barangay: '',
+      cityOrMunicipality: segments[0],
+      province: segments[1]
+    };
+  }
+
+  if (segments.length === 3) {
+    return {
+      streetPurok: '',
+      barangay: segments[0],
+      cityOrMunicipality: segments[1],
+      province: segments[2]
+    };
+  }
+
+  return {
+    streetPurok: segments.slice(0, segments.length - 3).join(', '),
+    barangay: segments[segments.length - 3],
+    cityOrMunicipality: segments[segments.length - 2],
+    province: segments[segments.length - 1]
+  };
+};
+
 const buildVisibleAutoFillPayload = (
   result: DualSideOcrDiagnostics
 ): VisibleExtractedAutoFillFields => {
@@ -357,6 +435,7 @@ const buildVisibleAutoFillPayload = (
     dob: result.dob,
     age: result.age,
     licenseNumber: result.licenseNumber || result.idNumber,
+    address: result.address,
     barangay: result.barangay,
     streetPurok: result.streetPurok,
     cityOrMunicipality: result.cityOrMunicipality,
@@ -367,6 +446,11 @@ const buildVisibleAutoFillPayload = (
   };
 
   const { fields: sanitized } = sanitizeVisibleOcrFields(rawCandidate, result.rawText);
+  const cleanAddress = sanitized.address ?? '';
+  const parsedFallback = cleanAddress
+    ? parsePhilippineAddressFallback(cleanAddress)
+    : { streetPurok: '', barangay: '', cityOrMunicipality: '', province: '' };
+
   const rawDob = sanitized.dob ?? '';
   const cleanDob = normalizeFlexibleDobToIso(rawDob) || rawDob;
   const cleanAge =
@@ -385,10 +469,11 @@ const buildVisibleAutoFillPayload = (
     dob: cleanDob,
     age: cleanAge,
     licenseNumber: sanitized.licenseNumber ?? sanitized.idNumber ?? '',
-    barangay: sanitized.barangay ?? '',
-    streetPurok: sanitized.streetPurok ?? '',
-    cityOrMunicipality: sanitized.cityOrMunicipality ?? '',
-    province: sanitized.province ?? '',
+    address: cleanAddress,
+    barangay: sanitized.barangay || parsedFallback.barangay,
+    streetPurok: sanitized.streetPurok || parsedFallback.streetPurok,
+    cityOrMunicipality: sanitized.cityOrMunicipality || parsedFallback.cityOrMunicipality,
+    province: sanitized.province || parsedFallback.province,
     weight: sanitized.weight ?? '',
     height: sanitized.height ?? '',
     phoneNumber: sanitized.phoneNumber ?? ''

@@ -1,0 +1,80 @@
+# ResQTrack Database Reset & Empty Guide (`EMPTYDB.md`)
+
+Reference commands for emptying `ResQTrackDb` in **Docker (PostgreSQL)** or **Local SQL Server (`localhost\SQLEXPRESS01`)**.
+
+> **Note on Auto-Seeding:** `DatabaseSeeder.SeedAsync` runs automatically whenever `resqtrack-backend` starts up. To keep the database empty (or keep only the default Admin), run the SQL/truncate commands below **while the backend container is already running**, rather than restarting it afterward.
+
+---
+
+## 1. Docker (PostgreSQL `resqtrack-postgres-primary` + Redis)
+
+Make sure Docker Desktop is running and the containers are up (`docker compose up -d`).
+
+### Option A: Empty Everything **Except the Default Admin** (`ldrrmo.admin@resqtrack.gov.ph`)
+Wipes all reports, dispatches, duty units, biometric enrollments, alert read states, tokens, audit logs, and all non-admin users while keeping `ldrrmo.admin@resqtrack.gov.ph` (`Role = 1`):
+
+```powershell
+@'
+DO $$
+DECLARE r RECORD;
+BEGIN
+  FOR r IN (
+    SELECT tablename FROM pg_tables
+    WHERE schemaname = 'public'
+      AND tablename NOT IN ('__EFMigrationsHistory', 'Users', 'Settings')
+  ) LOOP
+    EXECUTE 'TRUNCATE TABLE "' || r.tablename || '" RESTART IDENTITY CASCADE;';
+  END LOOP;
+END $$;
+
+DELETE FROM "Users" WHERE "Email" <> 'ldrrmo.admin@resqtrack.gov.ph' OR "Role" <> 1;
+'@ | docker exec -i resqtrack-postgres-primary psql -U postgres -d ResQTrackDb
+
+docker exec resqtrack-redis-cache redis-cli FLUSHALL
+```
+
+Verify only the default Admin remains:
+
+```powershell
+docker exec -i resqtrack-postgres-primary psql -U postgres -d ResQTrackDb -c 'SELECT "Email", "Role", "Status" FROM "Users";'
+```
+
+### Option B: Empty **100% of All Tables** (0 Rows Everywhere)
+```powershell
+@'
+DO $$
+DECLARE r RECORD;
+BEGIN
+  FOR r IN (
+    SELECT tablename FROM pg_tables
+    WHERE schemaname = 'public'
+      AND tablename <> '__EFMigrationsHistory'
+  ) LOOP
+    EXECUTE 'TRUNCATE TABLE "' || r.tablename || '" RESTART IDENTITY CASCADE;';
+  END LOOP;
+END $$;
+'@ | docker exec -i resqtrack-postgres-primary psql -U postgres -d ResQTrackDb
+
+docker exec resqtrack-redis-cache redis-cli FLUSHALL
+```
+
+### Option C: Full Docker Volume Wipe (Rebuilds & Re-Seeds Defaults on Boot)
+```powershell
+docker compose down -v
+docker compose up -d --build
+```
+
+### Option D: Delete Users Interactively via Backend CLI
+```powershell
+docker compose exec -it resqtrack-backend dotnet Backend.dll userdelete
+```
+
+---
+
+## 2. Local SQL Server (`localhost\SQLEXPRESS01` / `ResQTrackDb`)
+
+If running without Docker against local SQL Server Express:
+
+```powershell
+sqlcmd -S "localhost\SQLEXPRESS01" -E -Q "IF DB_ID('ResQTrackDb') IS NOT NULL BEGIN ALTER DATABASE [ResQTrackDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [ResQTrackDb]; END; CREATE DATABASE [ResQTrackDb];"
+```
