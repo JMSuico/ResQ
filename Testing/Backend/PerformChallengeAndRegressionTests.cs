@@ -15,6 +15,7 @@ using Backend.Features.Repositories.Implementations;
 using Backend.Features.Services.Implementations;
 using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
+using Backend.Features.Services.Verification;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -1723,6 +1724,34 @@ public class PerformChallengeAndRegressionTests
 
         List<ReportResponse> mapReports = await CreateReportService(db).GetAllReportsAsync(CancellationToken.None);
         Assert.DoesNotContain(mapReports, r => r.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void SharedGovIdForensicsEvaluator_ApplyPhilippineAddressFallback_ParsesRoxasDriverLicenseAddressWithoutKatipunanOrManukanFallback()
+    {
+        var (street1, brgy1, city1, prov1) = SharedGovIdForensicsEvaluator.ApplyPhilippineAddressFallback(
+            address: "PUROK 4, LOWER IRINGAN, ROXAS, ZAMBOANGA DEL NORTE, 7102",
+            street: null,
+            barangay: null,
+            cityOrMunicipality: null,
+            province: null);
+
+        Assert.Equal("PUROK 4", street1);
+        Assert.Equal("LOWER IRINGAN", brgy1);
+        Assert.Equal("ROXAS", city1);
+        Assert.Equal("ZAMBOANGA DEL NORTE", prov1);
+
+        var (street2, brgy2, city2, prov2) = SharedGovIdForensicsEvaluator.ApplyPhilippineAddressFallback(
+            address: "-, -, POBLACION, ROXAS, ZAMBOANGA DEL NORTE",
+            street: null,
+            barangay: null,
+            cityOrMunicipality: null,
+            province: null);
+
+        Assert.Null(street2);
+        Assert.Equal("POBLACION", brgy2);
+        Assert.Equal("ROXAS", city2);
+        Assert.Equal("ZAMBOANGA DEL NORTE", prov2);
     }
 
     private sealed class FlamingCarMultiAgencyVisionStrategy : IIncidentSceneAiAnalysisStrategy

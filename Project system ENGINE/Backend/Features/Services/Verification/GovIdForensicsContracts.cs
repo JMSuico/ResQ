@@ -587,7 +587,7 @@ public class SharedGovIdForensicsEvaluator(
         (hasBackBytes ? "Image 2 MUST be BACK (backSlotDetectedSide: \"FRONT\"|\"BACK\"|\"UNKNOWN\"). " : string.Empty) +
         "Set areSidesIdentical=true if both slots depict the same image.\n" +
         "3. Category & Bounding Box: Set detectedIdType to canonical key (drivers, philsys, passport, prc, umid, postal, voters, senior_citizen, pwd, sss, tin, philhealth, pagibig, gsis, owwa, solo_parent, barangay, fire, police, rhu, unknown) and detectedIdLabel. Optionally include \"bbox\":{\"x\":500,\"y\":500,\"width\":840,\"height\":540} in 0..1000 image scale locating the Front ID card. Set matchesSelectedIdType=false if the ID differs from the selected category.\n" +
-        "4. Visible-only OCR: Transcribe ONLY characters literally visible in pixels. Set any unseen, absent, cropped, or illegible field to null. NEVER guess, compute, or fabricate names, dates, sexes, weights, heights, addresses, phone numbers, or ID numbers.\n" +
+        "4. Visible-only OCR: Transcribe ONLY characters literally visible in pixels. Set any unseen, absent, cropped, or illegible field to null. NEVER guess, compute, or fabricate names, dates, sexes, weights, heights, addresses, phone numbers, or ID numbers. For comma-separated Philippine Government ID / LTO Driver's License addresses (Street/Purok, Barangay, City/Municipality, Province, ZIP), transcribe Street, Barangay, CityOrMunicipality, Province, and Address accurately from visible pixels—never guess or substitute a default municipality (e.g., distinguish ROXAS, MANUKAN, KATIPUNAN, DIPOLOG carefully).\n" +
         "5. Blank/unreadable: If blank, solid color, too blurry, or lacking readable ID text, set unreadable=true and errorCode=\"UNREADABLE_OR_BLANK_IMAGE\".\n" +
         "6. Output ONLY one minified single-line JSON object (no newlines, no pretty indentation, no markdown fences, no prose; keep authenticityReason concise <= 12 words; use flat scalar strings/numbers inside \"fields\" and omit any key in \"fields\" whose value is unseen or null):\n" +
         "{\"unreadable\":false,\"isGenuineId\":true,\"authenticityVerdict\":\"GENUINE_PHYSICAL_ID\",\"authenticityReason\":null," +
@@ -1093,6 +1093,23 @@ public class SharedGovIdForensicsEvaluator(
                                          RoboflowPretrainedDatasets.AreEquivalentIdClasses(selectedIdType, detectedIdType) ||
                                          !IsCanonicalIdTypeConflict(selectedIdType, detectedIdType ?? parsedIdType);
 
+            string? street = GetVisible("Street");
+            string? barangay = GetVisible("Barangay");
+            string? cityOrMunicipality = GetVisible("CityOrMunicipality");
+            string? province = GetVisible("Province");
+            string? address = GetVisible("Address");
+
+            if (!string.IsNullOrWhiteSpace(address) &&
+                (street is null || barangay is null || cityOrMunicipality is null || province is null))
+            {
+                (street, barangay, cityOrMunicipality, province) = ApplyPhilippineAddressFallback(
+                    address,
+                    street,
+                    barangay,
+                    cityOrMunicipality,
+                    province);
+            }
+
             var fieldsDto = new AiOcrFieldsDto
             {
                 IdType = parsedIdType is not null
@@ -1111,11 +1128,11 @@ public class SharedGovIdForensicsEvaluator(
                 Sex = NormalizeVisibleSex(GetVisible("Sex")),
                 LicenseNumber = GetVisible("LicenseNumber"),
                 IdNumber = GetVisible("IdNumber"),
-                Barangay = GetVisible("Barangay"),
-                Street = GetVisible("Street"),
-                CityOrMunicipality = GetVisible("CityOrMunicipality"),
-                Province = GetVisible("Province"),
-                Address = GetVisible("Address"),
+                Barangay = barangay,
+                Street = street,
+                CityOrMunicipality = cityOrMunicipality,
+                Province = province,
+                Address = address,
                 Weight = GetVisible("Weight"),
                 Height = GetVisible("Height"),
                 PhoneNumber = GetVisible("PhoneNumber"),
@@ -1714,6 +1731,85 @@ public class SharedGovIdForensicsEvaluator(
             JsonValueKind.False => "false",
             _ => null
         };
+
+    internal static (string? Street, string? Barangay, string? CityOrMunicipality, string? Province) ApplyPhilippineAddressFallback(
+        string? address,
+        string? street,
+        string? barangay,
+        string? cityOrMunicipality,
+        string? province)
+    {
+        if (string.IsNullOrWhiteSpace(address) ||
+            (street is not null && barangay is not null && cityOrMunicipality is not null && province is not null))
+        {
+            return (street, barangay, cityOrMunicipality, province);
+        }
+
+        List<string?> segments = [.. address
+            .Split(',', StringSplitOptions.TrimEntries)
+            .Select(CleanSentinelText)];
+
+        if (segments.Count > 0 && IsFourDigitPostalCode(segments[^1]))
+        {
+            segments.RemoveAt(segments.Count - 1);
+        }
+
+        if (segments.Count == 0)
+        {
+            return (street, barangay, cityOrMunicipality, province);
+        }
+
+        bool lastLooksLikeProvince = segments[^1] is { } lastSegment && IsProvinceLike(lastSegment);
+        bool hasProvinceSegment = lastLooksLikeProvince || (segments.Count >= 2 && province is null);
+
+        int cityIndex;
+        if (hasProvinceSegment)
+        {
+            int provinceIndex = segments.Count - 1;
+            province ??= segments[provinceIndex];
+            cityIndex = provinceIndex - 1;
+        }
+        else
+        {
+            cityIndex = segments.Count - 1;
+        }
+
+        if (cityIndex >= 0)
+        {
+            cityOrMunicipality ??= segments[cityIndex];
+        }
+
+        int barangayIndex = cityIndex - 1;
+        if (barangayIndex >= 0)
+        {
+            barangay ??= segments[barangayIndex];
+        }
+
+        if (street is null && barangayIndex > 0)
+        {
+            string[] streetParts = [.. segments
+                .Take(barangayIndex)
+                .Where(static segment => !string.IsNullOrWhiteSpace(segment))
+                .Select(static segment => segment!)];
+
+            if (streetParts.Length > 0)
+            {
+                street = string.Join(", ", streetParts);
+            }
+        }
+
+        return (street, barangay, cityOrMunicipality, province);
+    }
+
+    private static bool IsFourDigitPostalCode(string? segment) =>
+        segment is { Length: 4 } && segment.All(char.IsAsciiDigit);
+
+    private static bool IsProvinceLike(string segment) =>
+        segment.Contains("ZAMBOANGA", StringComparison.OrdinalIgnoreCase) ||
+        segment.Contains("PROVINCE", StringComparison.OrdinalIgnoreCase) ||
+        segment.Contains("DEL NORTE", StringComparison.OrdinalIgnoreCase) ||
+        segment.Contains("DEL SUR", StringComparison.OrdinalIgnoreCase) ||
+        segment.Contains("SIBUGAY", StringComparison.OrdinalIgnoreCase);
 
     private static string? CleanSentinelText(string? raw)
     {
