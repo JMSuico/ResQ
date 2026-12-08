@@ -178,16 +178,19 @@ export const formatEvidenceTimestampExact = (input?: string | number | Date | nu
   return `${yyyy}-${mm}-${dd} ${hh12}:${min}:${sec} ${ampm}`;
 };
 
+const isLogNonIncident = (log: IncidentLogEntry): boolean =>
+  (log.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+  (log.aiVerificationStatus || '').trim().toLowerCase() === 'ai_non_incident_flagged' ||
+  resolvePointerCategory({
+    category: log.category,
+    title: log.title,
+    description: log.note,
+    pointerIconType: log.pointerIconType,
+    aiVerificationStatus: log.aiVerificationStatus
+  }).code === 'NON_INCIDENT';
+
 const renderNonIncidentBadge = (log: IncidentLogEntry): React.ReactNode => {
-  const isNonIncident =
-    (log.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
-    resolvePointerCategory({
-      category: log.category,
-      title: log.title,
-      description: log.note,
-      pointerIconType: log.pointerIconType
-    }).code === 'NON_INCIDENT';
-  if (!isNonIncident) return null;
+  if (!isLogNonIncident(log)) return null;
   return (
     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 text-xs font-mono font-bold">
       <User className="w-3.5 h-3.5" />
@@ -506,7 +509,8 @@ export const MyReportsPage: React.FC = () => {
               category: r.category,
               title: r.title,
               description: r.note,
-              allocatedUnitCode: r.allocatedUnitCode
+              allocatedUnitCode: r.allocatedUnitCode,
+              dispatchedUnits: r.dispatchedUnits
             },
             activeAgencyUnit
           )
@@ -1186,6 +1190,7 @@ export const MyReportsPage: React.FC = () => {
                   Boolean(log.resolvedAt || log.closedAt))
             );
             const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
+            const isNonIncident = isLogNonIncident(log);
 
             return (
               <div
@@ -1292,7 +1297,7 @@ export const MyReportsPage: React.FC = () => {
                             : 'Approved · Ready for closure'}
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {log.rawReport && (
+                          {log.rawReport && !isNonIncident && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1313,7 +1318,7 @@ export const MyReportsPage: React.FC = () => {
                           {awaitingVerification ? 'Pending Admin Review' : 'Pending Review'}
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {!awaitingVerification && log.rawReport && (
+                          {!awaitingVerification && log.rawReport && !isNonIncident && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1378,6 +1383,7 @@ export const MyReportsPage: React.FC = () => {
                 const isRejected = log.status === 'Rejected';
                 const isWorkingProgress = isWorkingProgressStatus(log.status);
                 const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
+                const isNonIncident = isLogNonIncident(log);
                 const effectivelyClosed = Boolean(
                   !isRejected &&
                     (log.isClosed ||
@@ -1452,6 +1458,8 @@ export const MyReportsPage: React.FC = () => {
                         <span className="text-xs text-emerald-800 font-bold">Done</span>
                       ) : awaitingVerification ? (
                         <span className="text-xs text-amber-900 font-bold">Pending Admin Review</span>
+                      ) : isNonIncident ? (
+                        <span className="text-xs text-slate-600 font-bold">Non-Incident</span>
                       ) : (
                         <div className="inline-flex items-center gap-1.5">
                           {log.rawReport && (
@@ -1528,6 +1536,7 @@ export const MyReportsPage: React.FC = () => {
       {selectedLog && (() => {
         const modalRejected = selectedLog.status === 'Rejected';
         const modalIsPcrOnly = isSyntheticPcrLogId(selectedLog.id) || !selectedLog.rawReport;
+        const modalIsNonIncident = isLogNonIncident(selectedLog);
         const modalIsWorkingProgress = isWorkingProgressStatus(selectedLog.status);
         const modalClosed = Boolean(
           !modalRejected &&
@@ -1826,16 +1835,20 @@ export const MyReportsPage: React.FC = () => {
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2 border-t border-[#670626]/15">
-                {!selectedLog.isClosed && !isAwaitingVerificationStatus(selectedLog.status) && selectedLog.rawReport && (
-                  <Button
-                    variant="action-green"
-                    size="sm"
-                    onClick={() => setClosureTargetReport(selectedLog.rawReport ?? null)}
-                  >
-                    <CheckCircle2 className="w-4 h-4 inline mr-1.5" />
-                    <span>Close / Evidence</span>
-                  </Button>
-                )}
+                {!modalClosed &&
+                  !modalRejected &&
+                  !modalIsNonIncident &&
+                  !isAwaitingVerificationStatus(selectedLog.status) &&
+                  selectedLog.rawReport && (
+                    <Button
+                      variant="action-green"
+                      size="sm"
+                      onClick={() => setClosureTargetReport(selectedLog.rawReport ?? null)}
+                    >
+                      <CheckCircle2 className="w-4 h-4 inline mr-1.5" />
+                      <span>Close / Evidence</span>
+                    </Button>
+                  )}
                 <Button variant="outline" size="sm" onClick={() => setSelectedLogId(null)}>
                   Close
                 </Button>

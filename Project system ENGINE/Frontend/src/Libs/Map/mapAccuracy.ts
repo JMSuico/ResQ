@@ -255,6 +255,14 @@ export const KATIPUNAN_BARANGAYS: BarangayReference[] = [
   }
 ];
 
+// Katipunan, Zamboanga del Norte Municipal Bounding Box
+export const KATIPUNAN_MUNICIPAL_BOUNDS = {
+  minLat: 8.435,
+  maxLat: 8.575,
+  minLng: 123.160,
+  maxLng: 123.360
+} as const;
+
 // Canonical Katipunan barangay disambiguation bounding boxes (administrative barangay boundaries only)
 export const KATIPUNAN_BARANGAY_ZONES: KatipunanBarangayZone[] = [
   {
@@ -262,22 +270,22 @@ export const KATIPUNAN_BARANGAY_ZONES: KatipunanBarangayZone[] = [
     minLat: 8.5100,
     maxLat: 8.5192,
     minLng: 123.2792,
-    maxLng: 123.2852,
+    maxLng: 123.2836,
     centerLat: 8.5142,
     centerLng: 123.2815
   },
   {
     barangay: 'Barangay Dos (Poblacion)',
-    minLat: 8.5105,
+    minLat: 8.5110,
     maxLat: 8.5160,
-    minLng: 123.2830,
+    minLng: 123.2836,
     maxLng: 123.2895,
     centerLat: 8.5132,
     centerLng: 123.2855
   },
   {
     barangay: 'Barangay San Antonio',
-    minLat: 8.5165,
+    minLat: 8.515001,
     maxLat: 8.5235,
     minLng: 123.2920,
     maxLng: 123.3040,
@@ -287,7 +295,7 @@ export const KATIPUNAN_BARANGAY_ZONES: KatipunanBarangayZone[] = [
   {
     barangay: 'Barangay Daanglungsod',
     minLat: 8.5050,
-    maxLat: 8.5140,
+    maxLat: 8.5150,
     minLng: 123.3010,
     maxLng: 123.3120,
     centerLat: 8.5092,
@@ -314,31 +322,31 @@ export const KATIPUNAN_BARANGAY_ZONES: KatipunanBarangayZone[] = [
 ];
 
 /**
- * Calculates great-circle Haversine distance in kilometers between two GPS points.
- * Earth radius R = 6371 km. Output formatted to 2 decimal places.
+ * Calculates raw unrounded great-circle Haversine distance in kilometers between two GPS points.
+ * Earth radius R = 6371 km. Used internally for exact zone and barangay tie-breaking.
  */
-export const calculateHaversineDistanceKm = (
+export const calculateExactHaversineDistanceKm = (
   lat1: number,
-  lon1: number,
+  lng1: number,
   lat2: number,
-  lon2: number
+  lng2: number
 ): number => {
   if (
     typeof lat1 !== 'number' ||
-    typeof lon1 !== 'number' ||
+    typeof lng1 !== 'number' ||
     typeof lat2 !== 'number' ||
-    typeof lon2 !== 'number' ||
-    isNaN(lat1) ||
-    isNaN(lon1) ||
-    isNaN(lat2) ||
-    isNaN(lon2)
+    typeof lng2 !== 'number' ||
+    Number.isNaN(lat1) ||
+    Number.isNaN(lng1) ||
+    Number.isNaN(lat2) ||
+    Number.isNaN(lng2)
   ) {
     return 0;
   }
 
   const R = 6371; // Earth radius in km
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const dLon = ((lng2 - lng1) * Math.PI) / 180;
   const a =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos((lat1 * Math.PI) / 180) *
@@ -346,8 +354,19 @@ export const calculateHaversineDistanceKm = (
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Number((R * c).toFixed(2));
+  return R * c;
 };
+
+/**
+ * Calculates great-circle Haversine distance in kilometers between two GPS points.
+ * Earth radius R = 6371 km. Output formatted to 2 decimal places for display callers.
+ */
+export const calculateHaversineDistanceKm = (
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number => Number(calculateExactHaversineDistanceKm(lat1, lon1, lat2, lon2).toFixed(2));
 
 /**
  * Estimates response vehicle dynamic ETA in minutes based on distance and average transit speed.
@@ -374,6 +393,16 @@ export const isValidGeoCoords = (lat: number, lng: number): boolean =>
   !(lat === 0 && lng === 0);
 
 /**
+ * Checks whether (lat, lng) lies inside Katipunan, Zamboanga del Norte municipal bounds.
+ */
+export const isWithinKatipunanBounds = (lat: number, lng: number): boolean =>
+  isValidGeoCoords(lat, lng) &&
+  lat >= KATIPUNAN_MUNICIPAL_BOUNDS.minLat &&
+  lat <= KATIPUNAN_MUNICIPAL_BOUNDS.maxLat &&
+  lng >= KATIPUNAN_MUNICIPAL_BOUNDS.minLng &&
+  lng <= KATIPUNAN_MUNICIPAL_BOUNDS.maxLng;
+
+/**
  * Returns all Katipunan barangay disambiguation zones containing (lat, lng), ordered closest to center first.
  */
 export const findMatchingKatipunanBarangayZones = (
@@ -390,7 +419,7 @@ export const findMatchingKatipunanBarangayZones = (
       lng >= zone.minLng &&
       lng <= zone.maxLng
     ) {
-      const distanceKm = calculateHaversineDistanceKm(
+      const distanceKm = calculateExactHaversineDistanceKm(
         lat,
         lng,
         zone.centerLat,
@@ -415,12 +444,12 @@ export const findBestKatipunanBarangayZone = (
 };
 
 /**
- * Finds the nearest canonical Katipunan barangay within maxDistanceKm (default 18 km).
+ * Finds the nearest canonical Katipunan barangay within maxDistanceKm (default 4.5 km).
  */
 export const findNearestKatipunanBarangay = (
   lat: number,
   lng: number,
-  maxDistanceKm = 18
+  maxDistanceKm = 4.5
 ): { barangay: BarangayReference; distanceKm: number } | null => {
   if (!isValidGeoCoords(lat, lng)) return null;
 
@@ -428,7 +457,7 @@ export const findNearestKatipunanBarangay = (
   let minDistanceKm = Infinity;
 
   for (const brgy of KATIPUNAN_BARANGAYS) {
-    const dist = calculateHaversineDistanceKm(lat, lng, brgy.latitude, brgy.longitude);
+    const dist = calculateExactHaversineDistanceKm(lat, lng, brgy.latitude, brgy.longitude);
     if (dist < minDistanceKm) {
       minDistanceKm = dist;
       nearestBarangay = brgy;
@@ -446,7 +475,7 @@ export const findNearestKatipunanBarangay = (
  * Defaults to "Katipunan, Zamboanga del Norte" if outside the municipal sector.
  */
 export const getKatipunanBarangay = (lat: number, lng: number): string => {
-  if (!isValidGeoCoords(lat, lng)) {
+  if (!isWithinKatipunanBounds(lat, lng)) {
     return 'Katipunan, Zamboanga del Norte';
   }
 
@@ -458,7 +487,7 @@ export const getKatipunanBarangay = (lat: number, lng: number): string => {
     }
   }
 
-  const nearest = findNearestKatipunanBarangay(lat, lng, 12);
+  const nearest = findNearestKatipunanBarangay(lat, lng, 4.5);
   if (nearest) {
     return `${nearest.barangay.displayName}, Katipunan, ZDN`;
   }

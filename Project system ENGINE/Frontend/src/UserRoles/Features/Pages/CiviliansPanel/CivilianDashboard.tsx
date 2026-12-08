@@ -108,6 +108,23 @@ const resolveActiveCategory = (candidate?: string | null): string => {
   return 'VehicularAccident';
 };
 
+const isWarningRecord = (r?: { referenceCode?: string | null } | null): boolean =>
+  Boolean(r?.referenceCode?.toUpperCase().startsWith('WRN-'));
+
+const isTerminalOrWarningReport = (r: ExtendedReportItem): boolean => {
+  const st = (r.status || '').trim().toLowerCase();
+  return (
+    st === 'resolved' ||
+    st === 'closed' ||
+    st === 'rejected' ||
+    st === 'completed' ||
+    st === 'responded' ||
+    Boolean(r.closedAt) ||
+    Boolean(r.resolvedAt) ||
+    isWarningRecord(r)
+  );
+};
+
 export const CivilianDashboard: React.FC = () => {
   const navigate = useNavigate();
   const { session } = useSession();
@@ -142,8 +159,22 @@ export const CivilianDashboard: React.FC = () => {
       setFixtures(Array.isArray(f) ? f : []);
 
       const safeMine = Array.isArray(myRepList) ? (myRepList as ExtendedReportItem[]) : [];
+
+      try {
+        const storedDistressId = localStorage.getItem('resqtrack_active_distress_incident_id');
+        if (storedDistressId) {
+          const matchedReport = safeMine.find((r) => r && r.id === storedDistressId);
+          if (!matchedReport || isTerminalOrWarningReport(matchedReport)) {
+            localStorage.removeItem('resqtrack_active_distress_incident_id');
+          }
+        }
+      } catch {
+        // Storage guard
+      }
+
       const filteredMine = safeMine.filter((r) => {
         if (!r || !r.id) return false;
+        if (isWarningRecord(r)) return false;
         if (session?.userId && r.reporterId) {
           return r.reporterId === session.userId;
         }
@@ -176,17 +207,32 @@ export const CivilianDashboard: React.FC = () => {
     loadData();
   });
 
-  const activeDistressIncidentId = useMemo(() => {
+  useEffect(() => {
     try {
       const stored = localStorage.getItem('resqtrack_active_distress_incident_id');
-      if (stored) return stored;
+      if (!stored) return;
+      const matched = myReports.find((r) => r.id === stored);
+      if (matched && isTerminalOrWarningReport(matched)) {
+        localStorage.removeItem('resqtrack_active_distress_incident_id');
+      }
     } catch {
       // Storage guard
     }
-    const activeOne = myReports.find((r) => {
-      const st = (r.status || '').toLowerCase();
-      return st !== 'resolved' && st !== 'closed' && st !== 'rejected';
-    });
+  }, [myReports]);
+
+  const activeDistressIncidentId = useMemo(() => {
+    try {
+      const stored = localStorage.getItem('resqtrack_active_distress_incident_id');
+      if (stored) {
+        const matched = myReports.find((r) => r.id === stored);
+        if (matched && !isTerminalOrWarningReport(matched)) {
+          return stored;
+        }
+      }
+    } catch {
+      // Storage guard
+    }
+    const activeOne = myReports.find((r) => !isTerminalOrWarningReport(r));
     return activeOne?.id || null;
   }, [myReports]);
 
@@ -239,27 +285,43 @@ export const CivilianDashboard: React.FC = () => {
             aiPreview.pointerIconType === 'non-incident')
       );
       const isGenuine = Boolean(aiPreview) && !isAiNonIncident;
-      const isFallbackGps = !isHardwareGeolocated || coords.isFallback;
+      const hasHardwareMetaCoords = Boolean(
+        meta?.isHardwareGeolocated &&
+          typeof meta.latitude === 'number' &&
+          Number.isFinite(meta.latitude) &&
+          typeof meta.longitude === 'number' &&
+          Number.isFinite(meta.longitude)
+      );
+      const submitLat = hasHardwareMetaCoords && meta ? meta.latitude : coords.latitude;
+      const submitLng = hasHardwareMetaCoords && meta ? meta.longitude : coords.longitude;
+      const submitAccuracy =
+        hasHardwareMetaCoords && meta && Number.isFinite(meta.accuracyMeters)
+          ? meta.accuracyMeters
+          : coords.accuracy;
+      const submitIsHardwareGeolocated = hasHardwareMetaCoords || (isHardwareGeolocated && !coords.isFallback);
+      const isFallbackGps = !submitIsHardwareGeolocated;
+      const submitStreetAddress = resolveDisplayLocationLabel(resolvedAddress, submitLat, submitLng);
       const resolvedCategory = resolveActiveCategory(
         isGenuine ? aiPreview?.detectedCategory : 'VehicularAccident'
       );
       const resolvedTitle = isGenuine
         ? 'Incident Reported via One-Tap Incident'
         : 'Non-Incident Scene — One-Tap';
-      const resolvedNote = `One-Tap Camera. ${currentStreetAddress}. GPS ±${Math.round(coords.accuracy)}m.`;
+      const resolvedNote = `One-Tap Camera. ${submitStreetAddress}. GPS ±${Math.round(submitAccuracy)}m.`;
       const payload: CivilianCreateReportPayload = {
         title: resolvedTitle,
         note: resolvedNote,
         category: resolvedCategory,
         severity: isGenuine ? resolveValidSeverity(aiPreview?.recommendedSeverity) : 'Low',
-        latitude: coords.latitude,
-        longitude: coords.longitude,
-        gpsAccuracyMeters: coords.accuracy,
-        isHardwareGeolocated: !isFallbackGps,
+        latitude: submitLat,
+        longitude: submitLng,
+        gpsAccuracyMeters: submitAccuracy,
+        isHardwareGeolocated: submitIsHardwareGeolocated,
         isBlurry: meta?.isBlurry ?? false,
         requiresManualVerification: isFallbackGps || (meta?.requiresManualVerification ?? false),
-        locationLabel: currentStreetAddress,
+        locationLabel: submitStreetAddress,
         imageDataUrl: meta?.analysisImageDataUrl || dataUrl,
+        captureSource: meta?.captureSource || 'LIVE_CAMERA',
         reporterContactNumber: trimmedContact || undefined,
         roboflowModelId: aiPreview?.roboflowModelId ?? null,
         roboflowPrediction: aiPreview?.roboflowPrediction ?? null,
@@ -286,6 +348,17 @@ export const CivilianDashboard: React.FC = () => {
       const res = await createReport(payload);
       const reportItem = res.report as ExtendedReportItem;
       dispatchReportEvent(reportItem);
+
+      const isWarningResult =
+        isWarningRecord(reportItem) || (reportItem.status || '').trim().toLowerCase() === 'rejected';
+
+      if (isWarningResult) {
+        setReportError(
+          reportItem.closureSummary ||
+            'Warning: Selfie, groupie, or joke images are not allowed for emergency dispatch.'
+        );
+        return;
+      }
 
       try {
         const existing = JSON.parse(localStorage.getItem('resqtrack_submitted_report_ids') || '[]') as string[];
@@ -347,7 +420,9 @@ export const CivilianDashboard: React.FC = () => {
         description: f.description || undefined,
         locationLabel: resolveStreetAddressSync(f.latitude, f.longitude)
       })),
-      ...myReports.map((r) => {
+      ...myReports
+        .filter((r) => !isWarningRecord(r))
+        .map((r) => {
         const lat = Number(r.currentLatitude ?? r.latitude);
         const lng = Number(r.currentLongitude ?? r.longitude);
         const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, lat, lng);
@@ -688,6 +763,7 @@ export const CivilianDashboard: React.FC = () => {
         onCapture={handleQuickReport}
         title="Reports Incident Camera"
         instructionText="Take a live scene photo."
+        externalCoords={coords}
       />
     </div>
   );

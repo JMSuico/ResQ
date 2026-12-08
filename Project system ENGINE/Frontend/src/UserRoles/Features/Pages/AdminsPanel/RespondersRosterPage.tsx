@@ -23,6 +23,7 @@ import {
   TableCardToggle,
   ViewMode
 } from '@/Shared';
+import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
 import { usePagination, useTableDraggable, useDebounce, useValueRefreshAuto } from '@/Hooks';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
@@ -50,7 +51,7 @@ export const RespondersRosterPage: FC = () => {
   const loadData = async (): Promise<void> => {
     try {
       const data = (await getDutyRoster()) as ExtendedDutyUnit[];
-      setRoster(Array.isArray(data) ? data : []);
+      setRoster(Array.isArray(data) ? data.filter((u) => isFieldResponderAgencyCode(u.agency)) : []);
     } catch (err) {
       console.error('[Responders] Error loading roster:', err);
       setRoster([]);

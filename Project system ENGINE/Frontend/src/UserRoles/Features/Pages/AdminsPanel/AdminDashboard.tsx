@@ -27,7 +27,7 @@ import {
   User,
   Sliders
 } from 'lucide-react';
-import { getAllReports, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
+import { getAllReports, sendNonIncidentWarning, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
 import { getIncidentFixtures, allocateReportUnit, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
 import {
@@ -54,6 +54,7 @@ import {
 } from '@/Shared/radarPointerCategories';
 import { LinearCurveyChart, BarGraphChart, PieGraphChart } from '@/Shared/Charts';
 import { Dropdown, isIncidentAlreadyDispatched } from '@/Shared';
+import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import {
@@ -87,6 +88,7 @@ export const findNearestResponderUnit = (
 ): NearestUnitCalculation | null => {
   const eligibleUnits = roster.filter(
     (u) =>
+      isFieldResponderAgencyCode(u.agency) &&
       typeof u.baseLatitude === 'number' &&
       typeof u.baseLongitude === 'number' &&
       u.status !== 'OffDuty'
@@ -392,6 +394,7 @@ export const AdminDashboard: FC = () => {
   const [focusedIncidentId, setFocusedIncidentId] = useState<string>('');
   const [autoDispatchOutput, setAutoDispatchOutput] = useState<StandbyAutoDispatchOutput | null>(null);
   const [isAutoDispatchingId, setIsAutoDispatchingId] = useState<string | null>(null);
+  const [sendingWarningId, setSendingWarningId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [deployModalIncident, setDeployModalIncident] = useState<IncidentPinData | null>(null);
@@ -445,7 +448,7 @@ export const AdminDashboard: FC = () => {
       ]);
       setReports(Array.isArray(r) ? r : []);
       setFixtures(Array.isArray(f) ? f : []);
-      setRoster(Array.isArray(u) ? u : []);
+      setRoster(Array.isArray(u) ? u.filter((unit) => isFieldResponderAgencyCode(unit.agency)) : []);
       setAnalyticsSummary(s || null);
       setDispatchRequests(Array.isArray(dr) ? dr : []);
     } catch (err) {
@@ -466,6 +469,7 @@ export const AdminDashboard: FC = () => {
   const activeIncidents = useMemo(
     () =>
       reports.filter((r) => {
+        if (isNonIncidentReport(r)) return false;
         const st = (r.status || '').toLowerCase();
         return st !== 'resolved' && st !== 'closed' && st !== 'rejected';
       }),
@@ -477,7 +481,7 @@ export const AdminDashboard: FC = () => {
       const match = activeIncidents.find((r) => r.id === focusedIncidentId);
       if (match) return match;
     }
-    return activeIncidents[0] || reports[0] || null;
+    return activeIncidents[0] || reports.find((r) => !isNonIncidentReport(r)) || null;
   }, [focusedIncidentId, activeIncidents, reports]);
 
   // Wire getStandbyAutoDispatch (ClaudeAutoDispatchResponderStrategy / Haversine nearest-unit ranking)
@@ -498,6 +502,7 @@ export const AdminDashboard: FC = () => {
           incidentType: focusedIncident.category,
           severity: focusedIncident.severity,
           requiredAgencyType: focusedIncident.recommendedAgencyUnit || undefined,
+          requestedAgencies: focusedIncident.involvedAgencies,
           applyDispatch: false
         },
         roster
@@ -513,7 +518,38 @@ export const AdminDashboard: FC = () => {
     };
   }, [focusedIncident, roster]);
 
+  const handleSendNonIncidentWarning = async (inc: ReportItem): Promise<void> => {
+    setSendingWarningId(inc.id);
+    try {
+      const res = await sendNonIncidentWarning({
+        reportId: inc.id,
+        reason: inc.claudeVisibleHazards || inc.claudeSituationSummary || undefined
+      });
+      setErrorBanner(null);
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: { id: inc.id, reportId: inc.id, referenceCode: inc.referenceCode, title: inc.title }
+        })
+      );
+      showToast(res?.message || `Non-incident warning sent for ${inc.referenceCode || inc.title}.`);
+      await loadData();
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : `Failed to send non-incident warning for ${inc.referenceCode || inc.title}.`;
+      console.error('[AdminDashboard] Non-incident warning error:', err);
+      setErrorBanner(errMsg);
+      showToast(errMsg);
+    } finally {
+      setSendingWarningId(null);
+    }
+  };
+
   const handleOneClickAutoDispatch = async (inc: ReportItem, preferredUnitCode?: string): Promise<void> => {
+    if (isNonIncidentReport(inc)) {
+      return;
+    }
     setIsAutoDispatchingId(inc.id);
     try {
       const dispatchBaseRequest = {
@@ -523,10 +559,13 @@ export const AdminDashboard: FC = () => {
         incidentLng: Number(inc.currentLongitude ?? inc.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
         incidentType: inc.category,
         severity: inc.severity,
-        requiredAgencyType: inc.recommendedAgencyUnit || undefined
+        requiredAgencyType: inc.recommendedAgencyUnit || undefined,
+        requestedAgencies: inc.involvedAgencies
       };
 
       let chosenRanked: RankedAvailableUnit | null = null;
+      let dispatchedUnitsCount = 0;
+      let dispatchedUnitsSummary = '';
 
       if (preferredUnitCode) {
         const dispatchPlan = await runStandbyAutoDispatch(
@@ -551,6 +590,10 @@ export const AdminDashboard: FC = () => {
           roster
         );
         chosenRanked = dispatchPlan.selectedUnit;
+        if (dispatchPlan.dispatchedUnits && dispatchPlan.dispatchedUnits.length > 0) {
+          dispatchedUnitsCount = dispatchPlan.dispatchedUnits.length;
+          dispatchedUnitsSummary = dispatchPlan.dispatchedUnits.map((du) => du.unitCode).join(', ');
+        }
 
         if (!chosenRanked) {
           const noUnitMsg =
@@ -588,7 +631,9 @@ export const AdminDashboard: FC = () => {
         })
       );
       showToast(
-        `Dispatched ${chosenRanked.unit.unitCode} (${chosenRanked.distanceKm} km, ~${chosenRanked.etaMinutes}m)`
+        dispatchedUnitsCount > 1 && dispatchedUnitsSummary
+          ? `Dispatched ${dispatchedUnitsSummary}`
+          : `Dispatched ${chosenRanked.unit.unitCode} (${chosenRanked.distanceKm} km, ~${chosenRanked.etaMinutes}m)`
       );
       await loadData();
     } catch (err: unknown) {
@@ -651,7 +696,12 @@ export const AdminDashboard: FC = () => {
       dispatchedUnits: rep.dispatchedUnits
     })),
     ...roster
-      .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
+      .filter(
+        (u) =>
+          isFieldResponderAgencyCode(u.agency) &&
+          typeof u.baseLatitude === 'number' &&
+          typeof u.baseLongitude === 'number'
+      )
       .map((u) => ({
         id: u.id,
         lat: u.baseLatitude,
@@ -667,7 +717,12 @@ export const AdminDashboard: FC = () => {
   const mapResponders: ResponderMapUnit[] = useMemo(
     () =>
       roster
-        .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
+        .filter(
+          (u) =>
+            isFieldResponderAgencyCode(u.agency) &&
+            typeof u.baseLatitude === 'number' &&
+            typeof u.baseLongitude === 'number'
+        )
         .map((u) => ({
           id: u.id,
           unitCode: u.unitCode,
@@ -898,6 +953,7 @@ export const AdminDashboard: FC = () => {
               centerLat={KATIPUNAN_BASE_COORDS.latitude}
               centerLng={KATIPUNAN_BASE_COORDS.longitude}
               roleFilter="LDRRMO"
+              isAdminViewer={true}
               isMinimap={true}
               onRequestDeploy={(inc) => {
                 setDeployModalMode('deploy');
@@ -934,12 +990,30 @@ export const AdminDashboard: FC = () => {
               </p>
             </div>
             {focusedIncident && (
-              isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+              isNonIncidentReport(focusedIncident) ? (
+                <AdminButton
+                  variant="warning"
+                  size="xs"
+                  isLoading={sendingWarningId === focusedIncident.id}
+                  onClick={() => void handleSendNonIncidentWarning(focusedIncident)}
+                  icon={<AlertTriangle className="w-3.5 h-3.5" />}
+                >
+                  Send Warning
+                </AdminButton>
+              ) : isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
                 <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeployModalMode('modify');
+                      setDeployModalIncident(toIncidentPinData(focusedIncident));
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] hover:bg-[#670626] text-[#F7F1EA] cursor-pointer transition-colors"
+                    title={`Modify deployment for ${focusedIncident.referenceCode || focusedIncident.title}`}
+                  >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     Already Dispatched
-                  </span>
+                  </button>
                   <AdminButton
                     variant="outline"
                     size="xs"
@@ -982,7 +1056,7 @@ export const AdminDashboard: FC = () => {
                 onChange={(e) => setFocusedIncidentId(e.target.value)}
                 className="w-full bg-[#F7F1EA] border border-[#670626]/20 rounded-lg px-2.5 py-1.5 text-xs font-bold text-[#670626] focus:outline-none focus:border-[#670626]"
               >
-                {(activeIncidents.length > 0 ? activeIncidents : reports).map((inc) => (
+                {(activeIncidents.length > 0 ? activeIncidents : reports.filter((r) => !isNonIncidentReport(r))).map((inc) => (
                   <option key={inc.id} value={inc.id}>
                     [{inc.severity}] {inc.title}
                   </option>
@@ -1030,11 +1104,29 @@ export const AdminDashboard: FC = () => {
                     <div className="text-xs text-[#A83B4D]">~{item.etaMinutes}m ETA</div>
                   </div>
                   {focusedIncident && (
-                    isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+                    isNonIncidentReport(focusedIncident) ? (
+                      <AdminButton
+                        variant="warning"
+                        size="xs"
+                        isLoading={sendingWarningId === focusedIncident.id}
+                        onClick={() => void handleSendNonIncidentWarning(focusedIncident)}
+                        icon={<AlertTriangle className="w-3 h-3" />}
+                      >
+                        Send Warning
+                      </AdminButton>
+                    ) : isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
                       <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                        <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-[#A83B4D] text-[#F7F1EA]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeployModalMode('modify');
+                            setDeployModalIncident(toIncidentPinData(focusedIncident));
+                          }}
+                          className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-[#A83B4D] hover:bg-[#670626] text-[#F7F1EA] cursor-pointer transition-colors"
+                          title={`Modify deployment for ${focusedIncident.referenceCode || focusedIncident.title}`}
+                        >
                           Already Dispatched
-                        </span>
+                        </button>
                         <AdminButton
                           variant="outline"
                           size="xs"
@@ -1250,14 +1342,32 @@ export const AdminDashboard: FC = () => {
                       )}
                     </td>
                     <td className="py-3 px-3.5 text-right">
-                      {statusBadge.label === 'Done' || statusBadge.label === 'Rejected' ? (
+                      {isNonIncident ? (
+                        <AdminButton
+                          variant="warning"
+                          size="xs"
+                          isLoading={sendingWarningId === inc.id}
+                          onClick={() => void handleSendNonIncidentWarning(inc)}
+                          icon={<AlertTriangle className="w-3 h-3" />}
+                        >
+                          Send Warning
+                        </AdminButton>
+                      ) : statusBadge.label === 'Done' || statusBadge.label === 'Rejected' ? (
                         <span className="text-xs font-mono text-[#A83B4D]">{statusBadge.label}</span>
                       ) : isIncidentAlreadyDispatched(inc, dispatchRequests) ? (
                         <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeployModalMode('modify');
+                              setDeployModalIncident(toIncidentPinData(inc));
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] hover:bg-[#670626] text-[#F7F1EA] cursor-pointer transition-colors"
+                            title={`Modify deployment for ${inc.referenceCode || inc.title}`}
+                          >
                             <CheckCircle2 className="w-3 h-3" />
                             Already Dispatched
-                          </span>
+                          </button>
                           <AdminButton
                             variant="outline"
                             size="xs"
@@ -1394,7 +1504,8 @@ export const AdminDashboard: FC = () => {
           showToast(`Dispatched ${unit.unitCode} to ${inc.id}.`);
           void loadData();
         }}
-        onModifySuccess={() => {
+        onModifySuccess={(updatedInc) => {
+          setDeployModalIncident(updatedInc);
           void loadData();
         }}
       />

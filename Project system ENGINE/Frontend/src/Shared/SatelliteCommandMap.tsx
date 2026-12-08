@@ -29,7 +29,8 @@ import {
   Minus,
   Crosshair,
   Map as MapIcon,
-  SlidersHorizontal
+  SlidersHorizontal,
+  AlertTriangle
 } from 'lucide-react';
 import {
   RADAR_POINTER_CATEGORIES,
@@ -68,7 +69,8 @@ import {
   ReportItem,
   TaggedColleagueItem,
   DispatchedUnitSummary,
-  getReportDispatchedUnits
+  getReportDispatchedUnits,
+  sendNonIncidentWarning
 } from '@/Endpoints/reportsApi';
 import {
   DutyUnit,
@@ -77,8 +79,11 @@ import {
 } from '@/Endpoints/responderOpsApi';
 import {
   calculateHaversineDistanceKm,
-  calculateDynamicEtaMinutes
+  calculateDynamicEtaMinutes,
+  isValidGeoCoords,
+  isWithinKatipunanBounds
 } from '@/Libs/Map/mapAccuracy';
+import { encodePlusCode } from '@/Libs/Map/plusCode';
 import {
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
@@ -191,6 +196,7 @@ export interface SatelliteCommandMapProps {
   centerLng?: number;
   height?: string | number;
   roleFilter?: string;
+  isAdminViewer?: boolean;
   showMedicHud?: boolean;
   onMapReady?: (map: L.Map) => void;
   className?: string;
@@ -225,8 +231,24 @@ const computePinLifecycle = (
   };
 };
 
-const toCoordKey = (lat: number, lng: number): string =>
-  `${lat.toFixed(4)},${lng.toFixed(4)}`;
+const toCoordKey = (lat: number, lng: number): string => {
+  const plusCode = encodePlusCode(lat, lng, 11);
+  return plusCode || `${lat.toFixed(5)},${lng.toFixed(5)}`;
+};
+
+const isCivilianGpsMarker = (m: MapMarker, isCivilianViewer: boolean): boolean => {
+  const lowerId = (m.id || '').trim().toLowerCase();
+  const lowerTitle = (m.title || '').trim().toLowerCase();
+  if (
+    lowerId === 'citizen-gps' ||
+    lowerId.startsWith('citizen-') ||
+    lowerTitle.includes('your location') ||
+    lowerTitle.includes('your live gps')
+  ) {
+    return true;
+  }
+  return m.type === 'gps' && isCivilianViewer && !lowerId.startsWith('unit-') && !m.agency;
+};
 
 const resolveCoordinateStreetAddress = (
   inc: Pick<IncidentPinData, 'lat' | 'lng' | 'locationLabel' | 'place' | 'isFixture'>,
@@ -359,6 +381,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   centerLng,
   height,
   roleFilter,
+  isAdminViewer = false,
   showMedicHud = false,
   onMapReady,
   className = 'mapview__map',
@@ -374,6 +397,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const accuracyCirclesLayerRef = useRef<L.LayerGroup | null>(null);
   const dispatchRoutesLayerRef = useRef<L.LayerGroup | null>(null);
   const respondersLayerRef = useRef<L.LayerGroup | null>(null);
+  const civilianGpsLayerRef = useRef<L.LayerGroup | null>(null);
   const radarRingsLayerRef = useRef<L.LayerGroup | null>(null);
   const closedIncidentIdRef = useRef<string | null>(null);
   const markerInstancesRef = useRef<
@@ -410,6 +434,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const [localPinOverrideById, setLocalPinOverrideById] = useState<
     Record<string, Partial<IncidentPinData>>
   >({});
+  const [isSendingNonIncidentWarning, setIsSendingNonIncidentWarning] = useState<boolean>(false);
+  const [nonIncidentWarningError, setNonIncidentWarningError] = useState<string | null>(null);
   const requestedDispatchedIdsRef = useRef<Set<string>>(new Set());
 
   const isCivilianViewer = useMemo(
@@ -418,8 +444,11 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   );
 
   const isViewerMedic = useMemo(
-    () => (roleFilter || '').toUpperCase().includes('MEDIC') || (roleFilter || '').toUpperCase().includes('RHU'),
-    [roleFilter]
+    () =>
+      !isAdminViewer &&
+      ((roleFilter || '').toUpperCase().includes('MEDIC') ||
+        (roleFilter || '').toUpperCase().includes('RHU')),
+    [isAdminViewer, roleFilter]
   );
 
   const lastFocusedIdRef = useRef<string | null>(null);
@@ -459,10 +488,31 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         getReportDispatchedUnits(cleanId)
           .then((units) => {
             if (isMounted && Array.isArray(units)) {
+              const activeOnly = units.filter((u) => !isTerminalDispatchStatus(u.dispatchStatus));
               setHydratedDispatchedByReportId((prev) => ({
                 ...prev,
-                [cleanId]: units
+                [cleanId]: activeOnly
               }));
+              setLocalPinOverrideById((prev) => {
+                const prevOverride = prev[cleanId];
+                const curStatus = (prevOverride?.status || currentActive.status || '').trim();
+                const curStatusLower = curStatus.toLowerCase();
+                const nextStatus =
+                  activeOnly.length === 0 &&
+                  (curStatusLower === 'allocated' || curStatusLower === 'dispatched')
+                    ? 'Verified'
+                    : curStatus || (activeOnly.length > 0 ? 'Allocated' : 'Verified');
+                return {
+                  ...prev,
+                  [cleanId]: {
+                    ...prevOverride,
+                    status: nextStatus,
+                    allocatedUnitId: activeOnly[0]?.unitId ?? null,
+                    allocatedUnitCode: activeOnly[0]?.unitCode ?? null,
+                    dispatchedUnits: activeOnly
+                  }
+                };
+              });
             }
           })
           .catch(() => {
@@ -483,8 +533,78 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         });
     }
 
-    const handleRealtimeEvent = () => {
+    const handleRealtimeEvent = (event: Event) => {
       requestedDispatchedIdsRef.current.clear();
+
+      const customEvent = event as CustomEvent<Record<string, unknown> | undefined>;
+      const detail = customEvent?.detail;
+      const rawEventId =
+        detail && typeof detail === 'object'
+          ? String(detail.reportId || detail.incidentId || detail.id || '')
+          : '';
+      const eventReportId = normalizeIncidentId(rawEventId);
+
+      if (eventReportId && detail && Array.isArray(detail.activeDispatchedUnits)) {
+        const nextUnits = (detail.activeDispatchedUnits as DispatchedUnitSummary[]).filter(
+          (u) => !isTerminalDispatchStatus(u.dispatchStatus)
+        );
+        const nextAllocId = nextUnits[0]?.unitId ?? null;
+        const nextAllocCode = nextUnits[0]?.unitCode ?? null;
+        const currentActiveStatus =
+          activePointerRef.current && normalizeIncidentId(activePointerRef.current.id) === eventReportId
+            ? (activePointerRef.current.status || '').trim()
+            : '';
+        const currentStatusLower = currentActiveStatus.toLowerCase();
+        const isPreservedProgress =
+          currentStatusLower === 'inprogress' ||
+          currentStatusLower === 'workingprogress' ||
+          currentStatusLower === 'in_progress';
+        const nextStatus =
+          nextUnits.length > 0
+            ? isPreservedProgress
+              ? currentActiveStatus
+              : 'Allocated'
+            : 'Verified';
+
+        setHydratedDispatchedByReportId((prev) => ({
+          ...prev,
+          [eventReportId]: nextUnits
+        }));
+        setLocalPinOverrideById((prev) => ({
+          ...prev,
+          [eventReportId]: {
+            status: nextStatus,
+            allocatedUnitId: nextAllocId,
+            allocatedUnitCode: nextAllocCode,
+            dispatchedUnits: nextUnits
+          }
+        }));
+        setActivePointer((prev) =>
+          prev && normalizeIncidentId(prev.id) === eventReportId
+            ? {
+                ...prev,
+                status: nextStatus,
+                allocatedUnitId: nextAllocId,
+                allocatedUnitCode: nextAllocCode,
+                dispatchedUnits: nextUnits
+              }
+            : prev
+        );
+      } else if (eventReportId) {
+        setHydratedDispatchedByReportId((prev) => {
+          if (!(eventReportId in prev)) return prev;
+          const next = { ...prev };
+          delete next[eventReportId];
+          return next;
+        });
+        setLocalPinOverrideById((prev) => {
+          if (!(eventReportId in prev)) return prev;
+          const next = { ...prev };
+          delete next[eventReportId];
+          return next;
+        });
+      }
+
       refreshDispatchTelemetry();
     };
 
@@ -624,7 +744,41 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     };
   }, []);
 
-  // Normalizes all responder units from both `responders` prop and `markers` where type === 'gps'
+  // Extract civilian live GPS markers so Civilian maps always show the user's real position + accuracy circle
+  const civilianGpsMarkers = useMemo(() => {
+    const list: Array<{
+      id: string;
+      title: string;
+      lat: number;
+      lng: number;
+      accuracyMeters: number;
+      locationLabel?: string;
+    }> = [];
+
+    markers.forEach((m) => {
+      if (!isCivilianGpsMarker(m, isCivilianViewer)) return;
+      const lat = Number(m.lat);
+      const lng = Number(m.lng);
+      if (!isValidGeoCoords(lat, lng)) return;
+      const rawAcc =
+        typeof m.gpsAccuracyMeters === 'number' && Number.isFinite(m.gpsAccuracyMeters)
+          ? m.gpsAccuracyMeters
+          : 25;
+      const accuracyMeters = Math.max(MIN_ACCURACY_RADIUS_METERS, Math.min(rawAcc, 500));
+      list.push({
+        id: m.id,
+        title: m.title || 'Your Live GPS',
+        lat,
+        lng,
+        accuracyMeters,
+        locationLabel: m.locationLabel
+      });
+    });
+
+    return list;
+  }, [markers, isCivilianViewer]);
+
+  // Normalizes all responder units from both `responders` prop and `markers` where type === 'gps' (excluding civilian GPS)
   const allResponderUnits = useMemo(() => {
     const list: Array<{
       id: string;
@@ -654,9 +808,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
     markers.forEach((m) => {
       if (m.type === 'gps') {
-        const lowerId = (m.id || '').toLowerCase();
-        const lowerTitle = (m.title || '').toLowerCase();
-        if (lowerId === 'citizen-gps' || lowerId.startsWith('citizen-') || lowerTitle.includes('your location')) {
+        if (isCivilianGpsMarker(m, isCivilianViewer)) {
           return;
         }
         const lat = Number(m.lat);
@@ -679,7 +831,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     });
 
     return list;
-  }, [responders, markers]);
+  }, [responders, markers, isCivilianViewer]);
 
   const getExtractedStreetAddress = useCallback(
     (inc: Pick<IncidentPinData, 'lat' | 'lng' | 'locationLabel' | 'place' | 'isFixture'>): string =>
@@ -714,7 +866,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       });
 
       markers.forEach((m) => {
-        if (m.type === 'gps') return;
+        if (m.type === 'gps' || isCivilianGpsMarker(m, isCivilianViewer)) return;
         if (!combined.some((inc) => inc.id === m.id)) {
           const lat = Number(m.lat);
           const lng = Number(m.lng);
@@ -816,7 +968,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           categoryMeta: explicitMatch
         };
       });
-    }, [incidents, markers, resolvedAddressesByCoord, hydratedDispatchedByReportId, localPinOverrideById]);
+    }, [incidents, markers, isCivilianViewer, resolvedAddressesByCoord, hydratedDispatchedByReportId, localPinOverrideById]);
 
   // Immediately remove solved/closed incidents and enforce strict visibility scope per viewer role
   const visibleIncidents = useMemo(() => {
@@ -825,16 +977,35 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         return false;
       }
 
-      if (!isIncidentVisibleToViewer(inc, roleFilter)) {
+      if (
+        !isIncidentVisibleToViewer(
+          {
+            ...inc,
+            dispatchedUnits: inc.dispatchedUnits
+          },
+          roleFilter
+        )
+      ) {
         return false;
       }
 
       if (sortMode === 'FOR_MEDICS') {
-        return inc.categoryMeta.isMedicAllowed;
+        if (inc.categoryMeta.isMedicAllowed) return true;
+        const involved = resolveIncidentInvolvedAgencies({
+          ...inc,
+          dispatchedUnits: inc.dispatchedUnits
+        });
+        return involved.includes('RHU');
       }
 
       if (isViewerMedic && pointerSettings.hideNonMedicOnSort && !inc.categoryMeta.isMedicAllowed) {
-        return false;
+        const involved = resolveIncidentInvolvedAgencies({
+          ...inc,
+          dispatchedUnits: inc.dispatchedUnits
+        });
+        if (!involved.includes('RHU')) {
+          return false;
+        }
       }
 
       return true;
@@ -915,31 +1086,35 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     if (!mapContainerRef.current) return;
     if (mapInstanceRef.current) return;
 
-    const homeBounds = L.latLngBounds(KATIPUNAN_SECTOR_BOUNDS[0], KATIPUNAN_SECTOR_BOUNDS[1]);
-    const maxBounds = L.latLngBounds(KATIPUNAN_MAX_PAN_BOUNDS[0], KATIPUNAN_MAX_PAN_BOUNDS[1]);
-    const initialCenter: [number, number] =
+    const katipunanBounds = L.latLngBounds(KATIPUNAN_MAX_PAN_BOUNDS[0], KATIPUNAN_MAX_PAN_BOUNDS[1]);
+    const hasValidInitialCenter =
       typeof centerLat === 'number' &&
       typeof centerLng === 'number' &&
-      centerLat >= KATIPUNAN_MAX_PAN_BOUNDS[0][0] &&
-      centerLat <= KATIPUNAN_MAX_PAN_BOUNDS[1][0] &&
-      centerLng >= KATIPUNAN_MAX_PAN_BOUNDS[0][1] &&
-      centerLng <= KATIPUNAN_MAX_PAN_BOUNDS[1][1]
-        ? [centerLat, centerLng]
-        : KATIPUNAN_CENTER;
+      isValidGeoCoords(centerLat, centerLng);
+    const initialCenter: [number, number] = hasValidInitialCenter
+      ? [centerLat, centerLng]
+      : KATIPUNAN_CENTER;
+    const isInitialOutsideKatipunan =
+      hasValidInitialCenter && !isWithinKatipunanBounds(centerLat, centerLng);
+    const initialMaxBounds = isInitialOutsideKatipunan
+      ? L.latLngBounds(KATIPUNAN_MAX_PAN_BOUNDS[0], KATIPUNAN_MAX_PAN_BOUNDS[1])
+          .extend([centerLat - 0.15, centerLng - 0.15])
+          .extend([centerLat + 0.15, centerLng + 0.15])
+      : katipunanBounds;
 
     const map = L.map(mapContainerRef.current, {
       zoomControl: false,
       zoomSnap: 0.25,
       zoomDelta: 0.5,
-      minZoom: MIN_KATIPUNAN_ZOOM,
+      minZoom: isInitialOutsideKatipunan ? 5 : MIN_KATIPUNAN_ZOOM,
       maxZoom: MAX_KATIPUNAN_ZOOM,
-      maxBounds: maxBounds,
-      maxBoundsViscosity: 0.95,
+      maxBounds: initialMaxBounds,
+      maxBoundsViscosity: isInitialOutsideKatipunan ? 0.5 : 0.95,
       attributionControl: true
     }).setView(initialCenter, DEFAULT_KATIPUNAN_ZOOM);
 
     map.attributionControl.setPosition('bottomleft');
-    map.setMaxBounds(maxBounds);
+    map.setMaxBounds(initialMaxBounds);
 
     const baseTileLayer = L.tileLayer(
       buildGoogleTileUrl(GOOGLE_LAYER_LYRS_MAP.hybrid),
@@ -955,12 +1130,14 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     const dispatchRoutesLayer = L.layerGroup().addTo(map);
     const radarRingsLayer = L.layerGroup().addTo(map);
     const respondersLayer = L.layerGroup().addTo(map);
+    const civilianGpsLayer = L.layerGroup().addTo(map);
     const markersLayer = L.layerGroup().addTo(map);
 
     accuracyCirclesLayerRef.current = accuracyCirclesLayer;
     dispatchRoutesLayerRef.current = dispatchRoutesLayer;
     radarRingsLayerRef.current = radarRingsLayer;
     respondersLayerRef.current = respondersLayer;
+    civilianGpsLayerRef.current = civilianGpsLayer;
     markersLayerRef.current = markersLayer;
     mapInstanceRef.current = map;
 
@@ -1057,25 +1234,67 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     }
   }, [showTrafficLayer]);
 
-  // Smoothly pan when center coordinates change dynamically from outside
+  // Dynamically adapt pan bounds so Katipunan stays framed when local, but real GPS outside Katipunan is never clamped
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
-    if (typeof centerLat !== 'number' || typeof centerLng !== 'number') return;
+    const map = mapInstanceRef.current;
+    if (!map) return;
 
-    // Boundary guard: only pan if target is within Katipunan Municipal Sector
-    if (
-      centerLat < KATIPUNAN_MAX_PAN_BOUNDS[0][0] ||
-      centerLat > KATIPUNAN_MAX_PAN_BOUNDS[1][0] ||
-      centerLng < KATIPUNAN_MAX_PAN_BOUNDS[0][1] ||
-      centerLng > KATIPUNAN_MAX_PAN_BOUNDS[1][1]
-    ) {
-      return;
+    const points: Array<[number, number]> = [];
+    if (typeof centerLat === 'number' && typeof centerLng === 'number' && isValidGeoCoords(centerLat, centerLng)) {
+      points.push([centerLat, centerLng]);
     }
+    civilianGpsMarkers.forEach((g) => {
+      if (isValidGeoCoords(g.lat, g.lng)) points.push([g.lat, g.lng]);
+    });
+    visibleIncidents.forEach((inc) => {
+      if (isValidGeoCoords(inc.lat, inc.lng)) points.push([inc.lat, inc.lng]);
+    });
+    allResponderUnits.forEach((u) => {
+      if (isValidGeoCoords(u.lat, u.lng)) points.push([u.lat, u.lng]);
+    });
+
+    const outsidePoints = points.filter(([lat, lng]) => !isWithinKatipunanBounds(lat, lng));
+
+    if (outsidePoints.length === 0) {
+      const katipunanBounds = L.latLngBounds(KATIPUNAN_MAX_PAN_BOUNDS[0], KATIPUNAN_MAX_PAN_BOUNDS[1]);
+      map.setMaxBounds(katipunanBounds);
+      map.setMinZoom(MIN_KATIPUNAN_ZOOM);
+    } else {
+      const expandedBounds = L.latLngBounds(KATIPUNAN_MAX_PAN_BOUNDS[0], KATIPUNAN_MAX_PAN_BOUNDS[1]);
+      outsidePoints.forEach(([lat, lng]) => {
+        expandedBounds.extend([lat - 0.15, lng - 0.15]);
+        expandedBounds.extend([lat + 0.15, lng + 0.15]);
+      });
+      map.setMinZoom(5);
+      map.setMaxBounds(expandedBounds);
+    }
+  }, [centerLat, centerLng, civilianGpsMarkers, visibleIncidents, allResponderUnits]);
+
+  // Smoothly pan when center coordinates change dynamically from outside (never clamping real GPS outside Katipunan)
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    if (typeof centerLat !== 'number' || typeof centerLng !== 'number') return;
+    if (!isValidGeoCoords(centerLat, centerLng)) return;
 
     try {
-      const cur = mapInstanceRef.current.getCenter();
-      if (Math.abs(cur.lat - centerLat) > 0.001 || Math.abs(cur.lng - centerLng) > 0.001) {
-        mapInstanceRef.current.panTo([centerLat, centerLng], {
+      if (!isWithinKatipunanBounds(centerLat, centerLng)) {
+        const expandedBounds = L.latLngBounds(KATIPUNAN_MAX_PAN_BOUNDS[0], KATIPUNAN_MAX_PAN_BOUNDS[1])
+          .extend([centerLat - 0.15, centerLng - 0.15])
+          .extend([centerLat + 0.15, centerLng + 0.15]);
+        map.setMinZoom(5);
+        map.setMaxBounds(expandedBounds);
+      }
+
+      const cur = map.getCenter();
+      const dLat = Math.abs(cur.lat - centerLat);
+      const dLng = Math.abs(cur.lng - centerLng);
+      if (dLat > 0.25 || dLng > 0.25) {
+        map.setView([centerLat, centerLng], Math.max(map.getZoom(), DEFAULT_KATIPUNAN_ZOOM), {
+          animate: true
+        });
+      } else if (dLat > 0.001 || dLng > 0.001) {
+        map.panTo([centerLat, centerLng], {
           animate: true,
           duration: 0.32,
           easeLinearity: 0.2
@@ -1088,8 +1307,23 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
   const handleRecenterSector = useCallback(() => {
     if (!mapInstanceRef.current) return;
+    if (isCivilianViewer) {
+      if (civilianGpsMarkers.length > 0) {
+        const gps = civilianGpsMarkers[0];
+        mapInstanceRef.current.setView([gps.lat, gps.lng], DEFAULT_KATIPUNAN_ZOOM, { animate: true });
+        return;
+      }
+      if (
+        typeof centerLat === 'number' &&
+        typeof centerLng === 'number' &&
+        isValidGeoCoords(centerLat, centerLng)
+      ) {
+        mapInstanceRef.current.setView([centerLat, centerLng], DEFAULT_KATIPUNAN_ZOOM, { animate: true });
+        return;
+      }
+    }
     mapInstanceRef.current.setView(KATIPUNAN_CENTER, DEFAULT_KATIPUNAN_ZOOM, { animate: true });
-  }, []);
+  }, [isCivilianViewer, civilianGpsMarkers, centerLat, centerLng]);
 
   const handleZoomIn = useCallback(() => {
     if (!mapInstanceRef.current) return;
@@ -1210,14 +1444,18 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         ptrCatLower === 'nonincident';
       const effectiveMeta = isNonIncidentPin ? NON_INCIDENT_POINTER_META : meta;
 
-      const viewerIsMedic =
-        (roleFilter || '').toUpperCase().includes('MEDIC') ||
-        (roleFilter || '').toUpperCase().includes('RHU');
+      const isRhuInvolved = isViewerMedic
+        ? resolveIncidentInvolvedAgencies({
+            ...inc,
+            dispatchedUnits: inc.dispatchedUnits
+          }).includes('RHU')
+        : false;
 
       const isPaleNonMedic =
-        viewerIsMedic &&
+        isViewerMedic &&
         pointerSettings.paleNonMedicEnabled &&
-        !effectiveMeta.isMedicAllowed;
+        !effectiveMeta.isMedicAllowed &&
+        !isRhuInvolved;
 
       const beacon = resolveIncidentBeaconVisual(
         {
@@ -1419,14 +1657,10 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         markerInstancesRef.current.delete(id);
       }
     });
-  }, [visibleIncidents, pointerSettings.paleNonMedicEnabled, roleFilter]);
+  }, [visibleIncidents, pointerSettings.paleNonMedicEnabled, isViewerMedic]);
 
   // Lightweight DOM sync for active target halo & pale opacity without calling setIcon()
   useEffect(() => {
-    const viewerIsMedic =
-      (roleFilter || '').toUpperCase().includes('MEDIC') ||
-      (roleFilter || '').toUpperCase().includes('RHU');
-
     visibleIncidents.forEach((inc) => {
       const entry = markerInstancesRef.current.get(inc.id);
       if (!entry) return;
@@ -1434,10 +1668,17 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       const meta = inc.categoryMeta;
       const lifecycle = computePinLifecycle(inc);
       const isWorkingProgress = lifecycle.isWorkingProgress;
+      const isRhuInvolved = isViewerMedic
+        ? resolveIncidentInvolvedAgencies({
+            ...inc,
+            dispatchedUnits: inc.dispatchedUnits
+          }).includes('RHU')
+        : false;
       const isPaleNonMedic =
-        viewerIsMedic &&
+        isViewerMedic &&
         pointerSettings.paleNonMedicEnabled &&
-        !meta.isMedicAllowed;
+        !meta.isMedicAllowed &&
+        !isRhuInvolved;
 
       const pulseState = shouldPulseIncidentBeacon({
         status: inc.status,
@@ -1494,8 +1735,65 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     activePointer?.id,
     selectedIncidentId,
     pointerSettings.paleNonMedicEnabled,
-    roleFilter
+    isViewerMedic
   ]);
+
+  // Render pulsing blue/emerald "Your Live GPS" marker + accuracy circle for civilian live GPS pins
+  useEffect(() => {
+    const gpsLayer = civilianGpsLayerRef.current;
+    if (!gpsLayer) return;
+
+    gpsLayer.clearLayers();
+
+    civilianGpsMarkers.forEach((gps) => {
+      const accuracyCircle = L.circle([gps.lat, gps.lng], {
+        radius: gps.accuracyMeters,
+        color: '#0284C7',
+        weight: 1.5,
+        dashArray: '4, 4',
+        fillColor: '#10B981',
+        fillOpacity: 0.14,
+        interactive: false
+      });
+      gpsLayer.addLayer(accuracyCircle);
+
+      const gpsIcon = L.divIcon({
+        className: 'resqtrack-civilian-gps-icon resqtrack-tactical-pointer',
+        html: `
+          <div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;overflow:visible;">
+            <div class="resqtrack-wave-ring resqtrack-wave-ring--fast" style="top:3px;left:3px;border:2px solid #0284C7;box-shadow:0 0 12px rgba(2,132,199,0.75);background:rgba(16,185,129,0.22);"></div>
+            <div class="resqtrack-beat-ring" style="top:3px;left:3px;border:2px solid #10B981;box-shadow:0 0 10px rgba(16,185,129,0.7);"></div>
+            <span style="position:absolute;top:-14px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:1px 6px;border-radius:9999px;background:#0284C7;color:#FFFFFF;border:1.5px solid #F7F1EA;font-family:monospace;font-size:8px;font-weight:800;letter-spacing:0.05em;line-height:1.25;box-shadow:0 2px 8px rgba(2,132,199,0.45);pointer-events:none;z-index:4;">LIVE GPS</span>
+            <div style="position:relative;width:20px;height:20px;border-radius:9999px;background:linear-gradient(135deg,#0284C7 0%,#10B981 100%);border:3px solid #FFFFFF;box-shadow:0 0 0 3px rgba(2,132,199,0.35),0 4px 12px rgba(2,132,199,0.55);z-index:3;"></div>
+          </div>
+        `,
+        iconSize: [44, 44],
+        iconAnchor: [22, 22]
+      });
+
+      const marker = L.marker([gps.lat, gps.lng], {
+        icon: gpsIcon,
+        zIndexOffset: 750,
+        title: gps.title || 'Your Live GPS'
+      });
+
+      const resolvedPlace = gps.locationLabel
+        ? resolveDisplayLocationLabel(gps.locationLabel, gps.lat, gps.lng)
+        : '';
+
+      marker.bindTooltip(
+        `<div style="text-align:left;">` +
+          `<strong style="color:#0284C7;">Your Live GPS</strong><br/>` +
+          `${gps.lat.toFixed(6)}, ${gps.lng.toFixed(6)}<br/>` +
+          `Accuracy: <strong style="color:#047857;">&plusmn;${Math.round(gps.accuracyMeters)}m</strong>` +
+          (resolvedPlace ? `<br/>${resolvedPlace}` : '') +
+        `</div>`,
+        { direction: 'top', className: 'tactical-map-tooltip' }
+      );
+
+      gpsLayer.addLayer(marker);
+    });
+  }, [civilianGpsMarkers]);
 
   // Render on-duty responder units on map with agency vehicle badges & emerald availability rings
   useEffect(() => {
@@ -1781,7 +2079,8 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         title: resolvedActivePointer.title,
         description: resolvedActivePointer.description,
         severity: resolvedActivePointer.severity,
-        allocatedUnitCode: resolvedActivePointer.allocatedUnitCode
+        allocatedUnitCode: resolvedActivePointer.allocatedUnitCode,
+        dispatchedUnits: resolvedActivePointer.dispatchedUnits
       })
     : [];
 
@@ -1793,6 +2092,55 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
   const activePointerAddress = resolvedActivePointer
     ? getExtractedStreetAddress(resolvedActivePointer)
     : 'Katipunan, Zamboanga del Norte';
+
+  const isActiveNonIncident = Boolean(
+    activeCategoryMeta &&
+      resolvedActivePointer &&
+      (activeCategoryMeta.code === 'NON_INCIDENT' ||
+        (resolvedActivePointer.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+        (resolvedActivePointer.pointerIconType || '').trim().toLowerCase() === 'nonincident' ||
+        (resolvedActivePointer.aiVerificationStatus || '').trim().toUpperCase() ===
+          'AI_NON_INCIDENT_FLAGGED')
+  );
+
+  useEffect(() => {
+    setNonIncidentWarningError(null);
+  }, [activePointer?.id]);
+
+  const handleSendNonIncidentWarning = async (inc: IncidentPinData) => {
+    if (isSendingNonIncidentWarning) return;
+    const cleanId = normalizeIncidentId(inc.id);
+    if (!cleanId) return;
+    setIsSendingNonIncidentWarning(true);
+    setNonIncidentWarningError(null);
+    try {
+      await sendNonIncidentWarning({
+        reportId: cleanId,
+        reason: 'Non-incident, selfie, groupie, or joke image flagged by command.'
+      });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              id: cleanId,
+              reportId: cleanId,
+              incidentId: cleanId,
+              referenceCode: cleanId,
+              type: 'NON_INCIDENT_WARNING',
+              status: 'Rejected'
+            }
+          })
+        );
+      }
+      handleCloseCallout();
+    } catch (err: unknown) {
+      setNonIncidentWarningError(
+        err instanceof Error ? err.message : 'Failed to send civilian warning.'
+      );
+    } finally {
+      setIsSendingNonIncidentWarning(false);
+    }
+  };
 
   // Non-blocking hydration of exact multi-unit dispatched list when pointer opens
   useEffect(() => {
@@ -1827,12 +2175,20 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     };
   }, [resolvedActivePointer, isCivilianViewer]);
 
+  const activeCleanId = resolvedActivePointer ? normalizeIncidentId(resolvedActivePointer.id) : '';
+  const hasAuthoritativeLocalUnits = Boolean(
+    activeCleanId && localPinOverrideById[activeCleanId]?.dispatchedUnits !== undefined
+  );
+
   const activeDispatchedUnits = useMemo(
     () =>
       resolvedActivePointer
-        ? computeActiveDispatchedUnits(resolvedActivePointer, effectiveDispatchRequests)
+        ? computeActiveDispatchedUnits(
+            resolvedActivePointer,
+            hasAuthoritativeLocalUnits ? [] : effectiveDispatchRequests
+          )
         : [],
-    [resolvedActivePointer, effectiveDispatchRequests]
+    [resolvedActivePointer, hasAuthoritativeLocalUnits, effectiveDispatchRequests]
   );
 
   const activeDispatchedAgencies = useMemo(
@@ -1845,11 +2201,16 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
       resolvedActivePointer
         ? isIncidentAlreadyDispatched(
             resolvedActivePointer,
-            effectiveDispatchRequests,
+            hasAuthoritativeLocalUnits ? [] : effectiveDispatchRequests,
             activeDispatchedUnits
           )
         : false,
-    [resolvedActivePointer, effectiveDispatchRequests, activeDispatchedUnits]
+    [
+      resolvedActivePointer,
+      hasAuthoritativeLocalUnits,
+      effectiveDispatchRequests,
+      activeDispatchedUnits
+    ]
   );
 
   const containerW = mapContainerRef.current?.clientWidth || 700;
@@ -2518,101 +2879,152 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
               </div>
             )}
 
-            {/* Action Footer: STRICTLY HIDDEN FOR CIVILIANS AND FIXTURE PINS */}
-            {((!isCivilianViewer && !resolvedActivePointer.isFixture) || (showEnlargeCta && Boolean(onExpandMap))) && (
+            {/* Action Footer: Non-Incident Guard + Role-Based Operational Actions */}
+            {(isActiveNonIncident ||
+              (!isCivilianViewer && !resolvedActivePointer.isFixture) ||
+              (showEnlargeCta && Boolean(onExpandMap))) && (
               <div className="pt-0.5 flex flex-col gap-1.5">
-                {!isCivilianViewer && !resolvedActivePointer.isFixture && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenClosureEvidenceClick(resolvedActivePointer)}
-                      className="w-full py-1.5 px-2.5 rounded-lg text-xs font-mono font-bold border bg-emerald-600 hover:bg-emerald-700 border-emerald-500 text-white transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>CLOSE / EVIDENCE</span>
-                    </button>
+                {isActiveNonIncident ? (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="w-full py-2 px-2.5 rounded-xl bg-amber-100 border border-amber-400 text-amber-950 text-xs font-mono font-bold flex items-center justify-center gap-1.5 text-center">
+                      <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 text-amber-800" />
+                      <span>Not an Incident — Selfie / Non-Emergency</span>
+                    </div>
 
-                    {(!isViewerMedic || activeCategoryMeta.isMedicAllowed) ? (
-                      activePointerIsDispatched ? (
-                        <div className="flex flex-col gap-1.5">
-                          {activeDispatchedUnits.length > 0 && (
-                            <div className="p-2 rounded-xl bg-emerald-50/90 border border-emerald-300 space-y-1">
-                              <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                                <span className="text-[11px] font-mono font-extrabold uppercase text-emerald-900">
-                                  Deployed Units ({activeDispatchedUnits.length})
-                                </span>
-                                <div className="flex items-center gap-1 flex-wrap">
-                                  {activeDispatchedAgencies.map((item) => (
-                                    <span
-                                      key={item.agency}
-                                      className="px-1.5 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900 font-mono font-extrabold text-[11px]"
-                                    >
-                                      {item.count} {item.agency}
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-1 flex-wrap">
-                                {activeDispatchedUnits.slice(0, 4).map((unit) => (
-                                  <span
-                                    key={unit.unitId || unit.unitCode}
-                                    className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-mono font-bold text-[11px]"
-                                  >
-                                    {unit.unitCode}
-                                  </span>
-                                ))}
-                                {activeDispatchedUnits.length > 4 && (
-                                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 font-mono font-extrabold text-[11px]">
-                                    +{activeDispatchedUnits.length - 4}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled
-                            aria-disabled="true"
-                            className="w-full py-2 px-3 rounded-xl bg-emerald-100 text-emerald-900 font-extrabold text-xs uppercase tracking-wider border border-emerald-400/80 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-90"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
-                            <Lock className="w-3.5 h-3.5 text-emerald-700" />
-                            <span>ALREADY DISPATCHED</span>
-                          </button>
-
-                          {!isViewerMedic && (
-                            <button
-                              type="button"
-                              onClick={() => handleModifyDeployClick(resolvedActivePointer)}
-                              className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
-                            >
-                              <SlidersHorizontal className="w-3.5 h-3.5" />
-                              <span>
-                                {activeDispatchedUnits.length > 0
-                                  ? `MODIFY DEPLOY (${activeDispatchedUnits.length})`
-                                  : 'MODIFY DEPLOY'}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-                      ) : (
+                    {!isCivilianViewer && !resolvedActivePointer.isFixture && (
+                      <>
+                        {nonIncidentWarningError && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-300 text-[#991B1B] text-[11px] font-mono font-semibold">
+                            {nonIncidentWarningError}
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() => handleRequestDeployClick(resolvedActivePointer)}
-                          className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                          disabled={isSendingNonIncidentWarning}
+                          onClick={() => void handleSendNonIncidentWarning(resolvedActivePointer)}
+                          className="w-full py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-extrabold text-xs uppercase tracking-wider shadow-sm border border-amber-500 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
                         >
-                          <Send className="w-3.5 h-3.5" />
-                          <span>DISPATCH UNIT</span>
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>
+                            {isSendingNonIncidentWarning
+                              ? 'Sending Warning...'
+                              : 'Send Civilian Warning'}
+                          </span>
                         </button>
-                      )
-                    ) : (
-                      <div className="w-full py-1.5 px-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-xs font-mono font-bold flex items-center justify-center gap-1.5 text-center">
-                        <Lock className="w-3.5 h-3.5 flex-shrink-0 text-amber-800" />
-                        <span>NON-MEDIC // {activeCategoryMeta.agency}</span>
-                      </div>
+                      </>
                     )}
-                  </>
+                  </div>
+                ) : (
+                  !isCivilianViewer &&
+                  !resolvedActivePointer.isFixture && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenClosureEvidenceClick(resolvedActivePointer)}
+                        className="w-full py-1.5 px-2.5 rounded-lg text-xs font-mono font-bold border bg-emerald-600 hover:bg-emerald-700 border-emerald-500 text-white transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>CLOSE / EVIDENCE</span>
+                      </button>
+
+                      {(!isViewerMedic || activeCategoryMeta.isMedicAllowed) ? (
+                        activePointerIsDispatched ? (
+                          <div className="flex flex-col gap-1.5">
+                            {activeDispatchedUnits.length > 0 && (
+                              <div className="p-2 rounded-xl bg-emerald-50/90 border border-emerald-300 space-y-1">
+                                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                  <span className="text-[11px] font-mono font-extrabold uppercase text-emerald-900">
+                                    Deployed Units ({activeDispatchedUnits.length})
+                                  </span>
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    {activeDispatchedAgencies.map((item) => (
+                                      <span
+                                        key={item.agency}
+                                        className="px-1.5 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900 font-mono font-extrabold text-[11px]"
+                                      >
+                                        {item.count} {item.agency}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {activeDispatchedUnits.slice(0, 4).map((unit) => (
+                                    <span
+                                      key={unit.unitId || unit.unitCode}
+                                      className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-mono font-bold text-[11px]"
+                                    >
+                                      {unit.unitCode}
+                                    </span>
+                                  ))}
+                                  {activeDispatchedUnits.length > 4 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 font-mono font-extrabold text-[11px]">
+                                      +{activeDispatchedUnits.length - 4}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {!isViewerMedic ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleModifyDeployClick(resolvedActivePointer)}
+                                  className="w-full py-2 px-3 rounded-xl bg-emerald-100 hover:bg-emerald-200/90 text-emerald-900 font-extrabold text-xs uppercase tracking-wider border border-emerald-400 flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                                  title="Open Modify Deploy to manage or add responders"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                                  <span>
+                                    {activeDispatchedUnits.length > 0
+                                      ? `ALREADY DISPATCHED (${activeDispatchedUnits.length})`
+                                      : 'ALREADY DISPATCHED'}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleModifyDeployClick(resolvedActivePointer)}
+                                  className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  <span>
+                                    {activeDispatchedUnits.length > 0
+                                      ? `MODIFY DEPLOY (${activeDispatchedUnits.length})`
+                                      : 'MODIFY DEPLOY'}
+                                  </span>
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled
+                                aria-disabled="true"
+                                className="w-full py-2 px-3 rounded-xl bg-emerald-100 text-emerald-900 font-extrabold text-xs uppercase tracking-wider border border-emerald-400/80 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-90"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                                <Lock className="w-3.5 h-3.5 text-emerald-700" />
+                                <span>ALREADY DISPATCHED</span>
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleRequestDeployClick(resolvedActivePointer)}
+                            className="w-full py-2 px-3 rounded-xl bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] font-extrabold text-xs uppercase tracking-wider shadow-[0_8px_18px_-4px_rgba(103,6,38,0.45)] border border-[#A83B4D]/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>DISPATCH UNIT</span>
+                          </button>
+                        )
+                      ) : (
+                        <div className="w-full py-1.5 px-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-xs font-mono font-bold flex items-center justify-center gap-1.5 text-center">
+                          <Lock className="w-3.5 h-3.5 flex-shrink-0 text-amber-800" />
+                          <span>NON-MEDIC // {activeCategoryMeta.agency}</span>
+                        </div>
+                      )}
+                    </>
+                  )
                 )}
 
                 {showEnlargeCta && onExpandMap && (

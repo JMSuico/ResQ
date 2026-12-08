@@ -30,18 +30,22 @@ import {
   Shield,
   ExternalLink,
   RefreshCw,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Camera,
+  Upload
 } from 'lucide-react';
 import {
   SearchBar,
   TableCardToggle,
   useTableCardView,
-  Dropdown
+  Dropdown,
+  ResponderClosureEvidenceModal
 } from '@/Shared';
 import {
   CanonicalSeverity,
   normalizeIncidentSeverity,
   resolveAccuratePointerIconKey,
+  resolvePointerCategory,
   resolveSeverityBadgeClasses
 } from '@/Shared/radarPointerCategories';
 import {
@@ -53,17 +57,24 @@ import {
   useGpsLocation
 } from '@/Hooks';
 import {
+  ReportItem,
+  ClosureEvidenceSubmissionResult,
+  getAgencyReports,
+  uploadReportEvidence
+} from '@/Endpoints/reportsApi';
+import {
   DispatchRequestRecord,
   DispatchRequestStatus,
   getDispatchRequests,
   createMedicDispatchRequest,
   approveMedicRequestByAdmin,
-  respondToAdminDeployOrder
+  respondToAdminDeployOrder,
+  updateDispatchRequestStatus
 } from '@/Endpoints/responderOpsApi';
 import { ResponderButton } from './Shared/ResponderButton';
 import { ResponderModalCard } from './Shared/ResponderModalCard';
 
-type AgencyScope = 'RHU' | 'FIRE' | 'PNP' | 'LDRRMO' | 'Security';
+type AgencyScope = 'RHU' | 'FIRE' | 'PNP';
 
 type DispatchRequestWithUnits = DispatchRequestRecord & {
   originUnit?: string | null;
@@ -81,36 +92,73 @@ const SEVERITY_WEIGHT: Record<CanonicalSeverity, number> = {
   Low: 1
 };
 
+const MAX_EVIDENCE_IMAGE_WIDTH = 1280;
+const EVIDENCE_JPEG_QUALITY = 0.82;
+
+const compressEvidenceFileToDataUrl = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read evidence photo file.'));
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) {
+        reject(new Error('Empty image data.'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => resolve(rawDataUrl);
+      img.onload = () => {
+        const scale = img.width > MAX_EVIDENCE_IMAGE_WIDTH ? MAX_EVIDENCE_IMAGE_WIDTH / img.width : 1;
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        resolve(canvas.toDataURL('image/jpeg', EVIDENCE_JPEG_QUALITY));
+      };
+      img.src = rawDataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+
 const resolveActiveAgency = (rawUnit?: string | null): AgencyScope => {
   const normalized = (rawUnit || '').trim().toUpperCase();
   if (normalized.includes('FIRE') || normalized.includes('BFP')) return 'FIRE';
-  if (normalized.includes('PNP') || normalized.includes('POLICE')) return 'PNP';
-  if (normalized.includes('SECURITY')) return 'Security';
-  if (normalized.includes('LDRRMO') || normalized.includes('MDRRMO') || normalized.includes('ADMIN')) {
-    return 'LDRRMO';
+  if (
+    normalized.includes('PNP') ||
+    normalized.includes('POLICE') ||
+    normalized.includes('SECURITY')
+  ) {
+    return 'PNP';
   }
   return 'RHU';
 };
 
 const matchUnitScope = (raw?: string | null): AgencyScope | null => {
   const upper = (raw || '').trim().toUpperCase();
-  if (!upper || upper === 'NONE' || upper === 'ALL') return null;
+  if (!upper || upper === 'NONE' || upper === 'ALL' || upper.includes('LDRRMO') || upper.includes('MDRRMO')) {
+    return null;
+  }
   if (upper.includes('FIRE') || upper.includes('BFP')) return 'FIRE';
-  if (upper.includes('PNP') || upper.includes('POLICE')) return 'PNP';
-  if (upper.includes('SECURITY')) return 'Security';
+  if (upper.includes('PNP') || upper.includes('POLICE') || upper.includes('SECURITY')) return 'PNP';
   if (upper.includes('RHU') || upper.includes('MEDIC')) return 'RHU';
-  if (upper.includes('LDRRMO') || upper.includes('MDRRMO')) return 'LDRRMO';
   return null;
 };
 
 const classifyDispatchAgency = (record: DispatchRequestWithUnits): AgencyScope => {
   const targetMatch = matchUnitScope(record.targetUnit);
-  if (targetMatch && targetMatch !== 'LDRRMO') {
+  if (targetMatch) {
     return targetMatch;
   }
 
   const originMatch = matchUnitScope(record.originUnit);
-  if (originMatch && (originMatch !== 'LDRRMO' || record.direction !== 'ADMIN_ORDER')) {
+  if (originMatch) {
     return originMatch;
   }
 
@@ -119,31 +167,18 @@ const classifyDispatchAgency = (record: DispatchRequestWithUnits): AgencyScope =
     combined.includes('SECURITY / PATROL') ||
     combined.includes('MUNICIPAL SECURITY') ||
     /\bGUARD\b/.test(combined) ||
-    /\bPERIMETER\b/.test(combined)
+    /\bPERIMETER\b/.test(combined) ||
+    combined.includes('BLOTTER') ||
+    combined.includes('DISTURBANCE') ||
+    combined.includes('MISSING PERSON')
   ) {
-    return 'Security';
-  }
-  if (
-    combined.includes('LDRRMO') ||
-    combined.includes('MDRRMO') ||
-    combined.includes('TYPHOON') ||
-    combined.includes('FLOOD') ||
-    combined.includes('EVACUATION')
-  ) {
-    return 'LDRRMO';
+    return 'PNP';
   }
   if (
     combined.includes('HYDRANT') ||
     combined.includes('HAZMAT')
   ) {
     return 'FIRE';
-  }
-  if (
-    combined.includes('BLOTTER') ||
-    combined.includes('DISTURBANCE') ||
-    combined.includes('MISSING PERSON')
-  ) {
-    return 'PNP';
   }
 
   const iconKey = resolveAccuratePointerIconKey({
@@ -155,11 +190,9 @@ const classifyDispatchAgency = (record: DispatchRequestWithUnits): AgencyScope =
   if (iconKey === 'crime') return 'PNP';
 
   if (combined.includes('SECURITY')) {
-    return 'Security';
+    return 'PNP';
   }
 
-  if (targetMatch) return targetMatch;
-  if (originMatch) return originMatch;
   return 'RHU';
 };
 
@@ -205,28 +238,36 @@ const AGENCY_UI_META: Record<
     codePrefix: 'PNP',
     requestBadge: 'PNP UNIT REQUEST',
     icon: Shield
-  },
-  LDRRMO: {
-    label: 'LDRRMO COMMAND',
-    shortUnit: 'LDRRMO Operations Unit',
-    defaultCategory: 'Disaster / Command Dispatch',
-    defaultResponderId: 'LDRRMO-CMD-01',
-    defaultResponderName: 'LDRRMO Operations Unit',
-    codePrefix: 'LDRRMO',
-    requestBadge: 'LDRRMO UNIT REQUEST',
-    icon: ShieldAlert
-  },
-  Security: {
-    label: 'SECURITY PATROL',
-    shortUnit: 'Municipal Security Unit',
-    defaultCategory: 'Security / Patrol',
-    defaultResponderId: 'SEC-PAT-01',
-    defaultResponderName: 'Municipal Security Unit',
-    codePrefix: 'SEC',
-    requestBadge: 'SECURITY UNIT REQUEST',
-    icon: Shield
   }
 };
+
+const buildFallbackReportItem = (
+  record: DispatchRequestRecord,
+  agency: AgencyScope
+): ReportItem => ({
+  id: record.incidentId,
+  referenceCode: record.incidentCode,
+  reporterId: record.responderId || '',
+  reporterName: record.responderName || agency,
+  reporterRole: 'Responder',
+  title: record.incidentTitle,
+  note: record.notes || '',
+  category: record.category || 'Emergency Dispatch',
+  severity: record.severity || 'High',
+  status: record.status === 'RESPONDED' ? 'Responded' : 'Dispatched',
+  latitude: 8.5119,
+  longitude: 123.2814,
+  locationLabel: record.location,
+  hasImage: Boolean(record.evidenceUrl),
+  imageUrl: record.evidenceUrl ?? null,
+  allocatedUnitId: record.allocatedUnitId ?? null,
+  allocatedUnitCode: agency,
+  createdAt: record.requestedAt,
+  isHardwareGeolocated: false,
+  isBlurry: false,
+  requiresManualVerification: false,
+  recommendedAgencyUnit: agency
+});
 
 export const RequestDeployPage: FC = () => {
   const { session } = useSession();
@@ -255,6 +296,7 @@ export const RequestDeployPage: FC = () => {
   const AgencyIcon = agencyMeta.icon;
 
   const [requests, setRequests] = useState<DispatchRequestRecord[]>([]);
+  const [agencyReports, setAgencyReports] = useState<ReportItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const debouncedSearch = useDebounce(searchQuery, 250);
@@ -267,6 +309,16 @@ export const RequestDeployPage: FC = () => {
   const [selectedRecord, setSelectedRecord] = useState<DispatchRequestRecord | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [updatingRequestId, setUpdatingRequestId] = useState<string | null>(null);
+
+  const [evidenceTargetRecord, setEvidenceTargetRecord] = useState<DispatchRequestRecord | null>(null);
+  const [evidenceDataUrl, setEvidenceDataUrl] = useState<string>('');
+  const [evidenceCaption, setEvidenceCaption] = useState<string>('');
+  const [isCompressingEvidence, setIsCompressingEvidence] = useState<boolean>(false);
+  const [isUploadingEvidence, setIsUploadingEvidence] = useState<boolean>(false);
+  const evidenceFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
 
   const [formTitle, setFormTitle] = useState<string>('');
   const [formIncidentCode, setFormIncidentCode] = useState<string>('');
@@ -279,11 +331,15 @@ export const RequestDeployPage: FC = () => {
   const loadRequests = useCallback(async () => {
     setIsLoading(true);
     try {
-      const rawData = await getDispatchRequests();
+      const [rawData, reportsData] = await Promise.all([
+        getDispatchRequests(),
+        getAgencyReports(activeAgency).catch(() => [] as ReportItem[])
+      ]);
       const unitScoped = (Array.isArray(rawData) ? rawData : []).filter(
         (rec) => classifyDispatchAgency(rec) === activeAgency
       );
       setRequests(unitScoped);
+      setAgencyReports(Array.isArray(reportsData) ? reportsData : []);
     } catch (err) {
       console.error('[RequestDeployPage] Failed to load dispatch requests:', err);
       setRequests([]);
@@ -499,6 +555,175 @@ export const RequestDeployPage: FC = () => {
     } catch {
       addToast('Order update failed.', 'warning');
     }
+  };
+
+  const resolveLinkedReport = useCallback(
+    (record: DispatchRequestRecord): ReportItem | null => {
+      if (!record.incidentId) return null;
+      const matched = agencyReports.find(
+        (r) =>
+          r.id === record.incidentId ||
+          (record.incidentCode &&
+            r.referenceCode &&
+            r.referenceCode.toLowerCase() === record.incidentCode.toLowerCase())
+      );
+      return matched ?? buildFallbackReportItem(record, activeAgency);
+    },
+    [agencyReports, activeAgency]
+  );
+
+  const isRecordClosedOrNonIncident = useCallback(
+    (record: DispatchRequestRecord): boolean => {
+      if (record.status === 'CLOSED' || record.status === 'DECLINED') return true;
+      const linked = agencyReports.find(
+        (r) =>
+          r.id === record.incidentId ||
+          (record.incidentCode &&
+            r.referenceCode &&
+            r.referenceCode.toLowerCase() === record.incidentCode.toLowerCase())
+      );
+      if (linked) {
+        const st = (linked.status || '').trim().toLowerCase();
+        if (
+          st === 'resolved' ||
+          st === 'closed' ||
+          st === 'completed' ||
+          st === 'rejected' ||
+          st === 'declined' ||
+          Boolean(linked.resolvedAt || linked.closedAt)
+        ) {
+          return true;
+        }
+        const isLinkedNonIncident =
+          (linked.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+          (linked.aiVerificationStatus || '').trim().toLowerCase() === 'ai_non_incident_flagged' ||
+          resolvePointerCategory({
+            category: linked.category,
+            title: linked.title,
+            description: linked.note,
+            pointerIconType: linked.pointerIconType,
+            aiVerificationStatus: linked.aiVerificationStatus
+          }).code === 'NON_INCIDENT';
+        if (isLinkedNonIncident) return true;
+      }
+      return (
+        resolvePointerCategory({
+          category: record.category,
+          title: record.incidentTitle,
+          description: record.notes
+        }).code === 'NON_INCIDENT'
+      );
+    },
+    [agencyReports]
+  );
+
+  const handleMarkResponded = async (record: DispatchRequestRecord) => {
+    setUpdatingRequestId(record.id);
+    try {
+      const updated = await updateDispatchRequestStatus(
+        record.id,
+        'RESPONDED',
+        'Responder unit confirmed on-scene response.'
+      );
+      if (updated) {
+        await loadRequests();
+        if (selectedRecord?.id === updated.id) {
+          setSelectedRecord(updated);
+        }
+        setHighlightedId(updated.id);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('resqtrack:report', {
+              detail: {
+                type: 'RESPONDER_MARKED_RESPONDED',
+                id: updated.incidentId,
+                reportId: updated.incidentId,
+                request: updated
+              }
+            })
+          );
+        }
+        addToast(`Marked ${updated.incidentCode} as RESPONDED.`, 'success');
+      } else {
+        addToast('Failed to mark responded.', 'warning');
+      }
+    } catch {
+      addToast('Failed to mark responded.', 'warning');
+    } finally {
+      setUpdatingRequestId(null);
+    }
+  };
+
+  const openAddEvidenceModal = (record: DispatchRequestRecord) => {
+    setEvidenceTargetRecord(record);
+    setEvidenceDataUrl('');
+    setEvidenceCaption('');
+    if (evidenceFileInputRef.current) {
+      evidenceFileInputRef.current.value = '';
+    }
+  };
+
+  const handleEvidenceFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsCompressingEvidence(true);
+    try {
+      const compressed = await compressEvidenceFileToDataUrl(file);
+      setEvidenceDataUrl(compressed);
+    } catch {
+      addToast('Unable to read image file.', 'warning');
+    } finally {
+      setIsCompressingEvidence(false);
+    }
+  };
+
+  const handleSubmitEvidenceUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!evidenceTargetRecord?.incidentId) {
+      addToast('Missing incident reference for evidence upload.', 'warning');
+      return;
+    }
+    if (!evidenceDataUrl) {
+      addToast('Select a field photo first.', 'warning');
+      return;
+    }
+    setIsUploadingEvidence(true);
+    try {
+      await uploadReportEvidence(
+        evidenceTargetRecord.incidentId,
+        evidenceDataUrl,
+        evidenceCaption.trim() || `${activeAgency} scene evidence (${evidenceTargetRecord.incidentCode})`
+      );
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              type: 'EVIDENCE_UPLOADED',
+              id: evidenceTargetRecord.incidentId,
+              reportId: evidenceTargetRecord.incidentId
+            }
+          })
+        );
+      }
+      addToast(`Evidence uploaded for ${evidenceTargetRecord.incidentCode}.`, 'success');
+      setEvidenceTargetRecord(null);
+      setEvidenceDataUrl('');
+      setEvidenceCaption('');
+      await loadRequests();
+    } catch {
+      addToast('Evidence upload failed.', 'warning');
+    } finally {
+      setIsUploadingEvidence(false);
+    }
+  };
+
+  const openClosureModalForRecord = (record: DispatchRequestRecord) => {
+    const report = resolveLinkedReport(record);
+    if (!report) {
+      addToast('No linked incident report found.', 'warning');
+      return;
+    }
+    setClosureTargetIncident(report);
   };
 
   const filteredRequests = useMemo(() => {
@@ -960,6 +1185,43 @@ export const RequestDeployPage: FC = () => {
                               </span>
                             )}
 
+                            {(item.status === 'DEPLOY' || item.status === 'RESPONDED') &&
+                              Boolean(item.incidentId) && (
+                                <>
+                                  {item.status === 'DEPLOY' && (
+                                    <ResponderButton
+                                      variant="action-green"
+                                      size="xs"
+                                      isLoading={updatingRequestId === item.id}
+                                      icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                                      onClick={() => void handleMarkResponded(item)}
+                                    >
+                                      Mark Responded
+                                    </ResponderButton>
+                                  )}
+                                  {!isRecordClosedOrNonIncident(item) && (
+                                    <>
+                                      <ResponderButton
+                                        variant="primary"
+                                        size="xs"
+                                        icon={<Camera className="w-3.5 h-3.5" />}
+                                        onClick={() => openAddEvidenceModal(item)}
+                                      >
+                                        Add Evidence
+                                      </ResponderButton>
+                                      <ResponderButton
+                                        variant="outline"
+                                        size="xs"
+                                        icon={<Check className="w-3.5 h-3.5" />}
+                                        onClick={() => openClosureModalForRecord(item)}
+                                      >
+                                        Close / Evidence
+                                      </ResponderButton>
+                                    </>
+                                  )}
+                                </>
+                              )}
+
                             <ResponderButton
                               variant="secondary"
                               size="xs"
@@ -1108,6 +1370,51 @@ export const RequestDeployPage: FC = () => {
                           Inspect
                         </ResponderButton>
                       </div>
+                    ) : (item.status === 'DEPLOY' || item.status === 'RESPONDED') &&
+                      Boolean(item.incidentId) ? (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 w-full">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {item.status === 'DEPLOY' && (
+                            <ResponderButton
+                              variant="action-green"
+                              size="xs"
+                              isLoading={updatingRequestId === item.id}
+                              icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                              onClick={() => void handleMarkResponded(item)}
+                            >
+                              Mark Responded
+                            </ResponderButton>
+                          )}
+                          {!isRecordClosedOrNonIncident(item) && (
+                            <>
+                              <ResponderButton
+                                variant="primary"
+                                size="xs"
+                                icon={<Camera className="w-3.5 h-3.5" />}
+                                onClick={() => openAddEvidenceModal(item)}
+                              >
+                                Add Evidence
+                              </ResponderButton>
+                              <ResponderButton
+                                variant="outline"
+                                size="xs"
+                                icon={<Check className="w-3.5 h-3.5" />}
+                                onClick={() => openClosureModalForRecord(item)}
+                              >
+                                Close / Evidence
+                              </ResponderButton>
+                            </>
+                          )}
+                        </div>
+                        <ResponderButton
+                          variant="secondary"
+                          size="xs"
+                          icon={<Eye className="w-3.5 h-3.5" />}
+                          onClick={() => setSelectedRecord(item)}
+                        >
+                          Details
+                        </ResponderButton>
+                      </div>
                     ) : (
                       <div className="flex items-center justify-between w-full">
                         <span className="text-xs font-mono text-[#5B2A35]">
@@ -1245,6 +1552,42 @@ export const RequestDeployPage: FC = () => {
                     </ResponderButton>
                   </>
                 )}
+                {(selectedRecord.status === 'DEPLOY' || selectedRecord.status === 'RESPONDED') &&
+                  Boolean(selectedRecord.incidentId) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedRecord.status === 'DEPLOY' && (
+                        <ResponderButton
+                          variant="action-green"
+                          size="sm"
+                          isLoading={updatingRequestId === selectedRecord.id}
+                          icon={<CheckCircle2 className="w-4 h-4" />}
+                          onClick={() => void handleMarkResponded(selectedRecord)}
+                        >
+                          Mark Responded
+                        </ResponderButton>
+                      )}
+                      {!isRecordClosedOrNonIncident(selectedRecord) && (
+                        <>
+                          <ResponderButton
+                            variant="primary"
+                            size="sm"
+                            icon={<Camera className="w-4 h-4" />}
+                            onClick={() => openAddEvidenceModal(selectedRecord)}
+                          >
+                            Add Evidence
+                          </ResponderButton>
+                          <ResponderButton
+                            variant="outline"
+                            size="sm"
+                            icon={<Check className="w-4 h-4" />}
+                            onClick={() => openClosureModalForRecord(selectedRecord)}
+                          >
+                            Close / Evidence
+                          </ResponderButton>
+                        </>
+                      )}
+                    </div>
+                  )}
               </div>
               <ResponderButton
                 variant="secondary"
@@ -1523,6 +1866,96 @@ export const RequestDeployPage: FC = () => {
           </div>
         </form>
       </ResponderModalCard>
+      {/* Quick Add Evidence Modal */}
+      <ResponderModalCard
+        isOpen={Boolean(evidenceTargetRecord)}
+        onClose={() => setEvidenceTargetRecord(null)}
+        title={
+          evidenceTargetRecord
+            ? `Add Scene Evidence — ${evidenceTargetRecord.incidentCode}`
+            : 'Add Scene Evidence'
+        }
+        subtitle={evidenceTargetRecord?.incidentTitle}
+        size="lg"
+      >
+        <form onSubmit={(e) => void handleSubmitEvidenceUpload(e)} className="space-y-4 text-sm text-[#2B010E]">
+          <div className="space-y-2">
+            <label className="block text-xs font-mono font-bold uppercase text-[#670626]">
+              Field Photo *
+            </label>
+            <input
+              ref={evidenceFileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => void handleEvidenceFileChange(e)}
+              className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-xs font-mono text-[#2B010E] file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:bg-[#670626] file:text-[#F7F1EA] file:font-bold cursor-pointer"
+            />
+            {isCompressingEvidence && (
+              <p className="text-xs font-mono text-[#A83B4D] font-bold">Compressing photo...</p>
+            )}
+            {evidenceDataUrl && (
+              <div className="rounded-xl overflow-hidden border border-[#670626]/20 bg-[#4A041A] max-h-56 flex items-center justify-center">
+                <img
+                  src={evidenceDataUrl}
+                  alt="Evidence preview"
+                  className="max-h-56 object-contain"
+                />
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+              Evidence Caption (Optional)
+            </label>
+            <input
+              type="text"
+              value={evidenceCaption}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEvidenceCaption(e.target.value)}
+              placeholder="e.g., On-scene arrival, patient triage, perimeter secured..."
+              className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#2B010E] placeholder-[#A83B4D]/75 focus:outline-none focus:border-[#670626]"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#670626]/15">
+            <ResponderButton
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => setEvidenceTargetRecord(null)}
+            >
+              Cancel
+            </ResponderButton>
+            <ResponderButton
+              type="submit"
+              variant="primary"
+              size="sm"
+              isLoading={isUploadingEvidence}
+              disabled={!evidenceDataUrl || isCompressingEvidence}
+              icon={<Upload className="w-4 h-4" />}
+            >
+              Upload Evidence
+            </ResponderButton>
+          </div>
+        </form>
+      </ResponderModalCard>
+
+      {/* Responder Closure Evidence Modal */}
+      <ResponderClosureEvidenceModal
+        isOpen={closureTargetIncident !== null}
+        onClose={() => setClosureTargetIncident(null)}
+        incident={closureTargetIncident}
+        responderUnit={activeAgency}
+        onSubmitted={(result: ClosureEvidenceSubmissionResult) => {
+          addToast(
+            result.message ||
+              `Submitted closure evidence (${result.reportStatus}).`,
+            'success'
+          );
+          setClosureTargetIncident(null);
+          void loadRequests();
+        }}
+      />
     </div>
   );
 };

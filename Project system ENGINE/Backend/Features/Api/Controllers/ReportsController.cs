@@ -84,7 +84,7 @@ public class ReportsController(
     public async Task<IActionResult> GetAgencyReportsAsync(ResponderUnitType agency, CancellationToken ct) =>
         agency == ResponderUnitType.None
             ? (HttpContext?.Items["UserRole"] is UserRole role && role == UserRole.LDRRMO_Admin
-                ? BadRequest(new { message = "A valid operational agency (RHU, FIRE, PNP, LDRRMO) is required." })
+                ? BadRequest(new { message = "A valid operational agency (RHU, FIRE, PNP) is required." })
                 : StatusCode(StatusCodes.Status403Forbidden, new { message = "Access denied. Agency 'None' is not permitted for non-admin personnel." }))
             : IsAuthorizedAgencyOrAdmin(agency)
                 ? Ok(await reportService.GetAgencyReportsAsync(agency, ct))

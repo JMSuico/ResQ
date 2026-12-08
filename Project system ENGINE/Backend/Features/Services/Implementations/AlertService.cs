@@ -2,12 +2,16 @@
 // Responsibility: Encapsulates alert notifications, system broadcasts, and read tracking using Universal Lambdas (=>).
 // DO NOT expose raw repository or database references across service contracts. Zero emojis.
 
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using Backend.Features.Api.DTOs;
+using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Implementations;
 using Backend.Features.Repositories.Interfaces;
+using Backend.Features.Services.IncidentVision;
 using Backend.Features.Services.Interfaces;
 
 namespace Backend.Features.Services.Implementations;
@@ -17,8 +21,12 @@ public class AlertService(
     IReportRepository reportRepo,
     IAuditLogRepository auditRepo,
     IUserRepository userRepo,
-    IWebHostEnvironment? env = null) : IAlertService
+    IWebHostEnvironment? env = null,
+    AppDbContext? db = null) : IAlertService
 {
+    private const string DefaultNonIncidentWarningMessage =
+        "Warning: Non-incident, selfie, groupie, or joke images are not permitted for emergency dispatch.";
+
     public async Task<List<AlertResponse>> GetAlertsAsync(Guid userId, CancellationToken ct = default) =>
         await LoadAlertsInternalAsync(userId, ct);
 
@@ -27,6 +35,13 @@ public class AlertService(
 
     public async Task MarkReadAsync(Guid userId, string reportId, CancellationToken ct = default) =>
         await ExecuteMarkReadInternalAsync(userId, reportId, ct);
+
+    public async Task<(bool Success, bool Forbidden, bool NotFound, string? Error, Guid? AlertId)> SendNonIncidentWarningAsync(
+        Guid callerId,
+        UserRole callerRole,
+        CivilianNonIncidentWarningRequest request,
+        CancellationToken ct = default) =>
+        await ExecuteNonIncidentWarningInternalAsync(callerId, callerRole, request, ct);
 
     public async Task<int> MarkAllReadAsync(Guid userId, CancellationToken ct = default)
     {
@@ -61,6 +76,16 @@ public class AlertService(
                 Report r = x.Report;
                 var (audience, targetUnit) = ResolveAlertTargetScope(r, activeUser);
                 ReportStatus safeStatus = Enum.IsDefined(r.Status) ? r.Status : ReportStatus.Reported;
+                bool isNonIncidentWarning =
+                    r.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(r.PointerIconType?.Trim(), "non-incident", StringComparison.OrdinalIgnoreCase) ||
+                    safeStatus == ReportStatus.Rejected;
+                string? warningMessage = isNonIncidentWarning
+                    ? (string.IsNullOrWhiteSpace(r.ClosureSummary)
+                        ? DefaultNonIncidentWarningMessage
+                        : r.ClosureSummary)
+                    : null;
+                string? aiVerificationStatus = ExtractAlertAiVerificationStatus(r, isNonIncidentWarning);
                 return new AlertResponse(
                     r.Id,
                     r.ReferenceCode,
@@ -75,7 +100,10 @@ public class AlertService(
                     audience,
                     targetUnit,
                     r.ReporterId,
-                    safeStatus.ToString()
+                    safeStatus.ToString(),
+                    Message: warningMessage,
+                    AiVerificationStatus: aiVerificationStatus,
+                    IsNonIncidentWarning: isNonIncidentWarning
                 );
             })
             .ToList();
@@ -226,4 +254,233 @@ public class AlertService(
             await alertRepo.MarkAsReadAsync(userId, parsedGuid, ct);
         }
     }
+
+    private async Task<(bool Success, bool Forbidden, bool NotFound, string? Error, Guid? AlertId)> ExecuteNonIncidentWarningInternalAsync(
+        Guid callerId,
+        UserRole callerRole,
+        CivilianNonIncidentWarningRequest? request,
+        CancellationToken ct)
+    {
+        request ??= new CivilianNonIncidentWarningRequest();
+        string sanitizedWarning = BuildSanitizedNonIncidentWarningMessage(request.Reason, request.ImageSummary);
+        DateTime now = DateTime.UtcNow;
+
+        if (request.ReportId.HasValue && request.ReportId.Value != Guid.Empty)
+        {
+            if (callerRole != UserRole.LDRRMO_Admin)
+            {
+                return (false, true, false, "Only LDRRMO Administrators may issue a non-incident warning for an existing report.", null);
+            }
+
+            Report? report = await reportRepo.GetByIdAsync(request.ReportId.Value, ct);
+            if (report is null)
+            {
+                return (false, false, true, "Report not found.", null);
+            }
+
+            await ReleaseDispatchesAndUnitsForRejectedReportAsync(report, now, ct);
+
+            report.Status = ReportStatus.Rejected;
+            report.ClosedAt = now;
+            report.PointerIconType = "non-incident";
+            report.VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly;
+            report.ClosureSummary = sanitizedWarning;
+            report.RecommendedAgencyUnit = "LDRRMO Triage (Non-Incident)";
+            report.ClaudeIncidentCategory = "NonIncident";
+            report.RequiresManualVerification = false;
+            report.AllocatedUnitId = null;
+            report.AllocatedUnitCode = null;
+            report.AllocatedUnit = null;
+
+            await reportRepo.UpdateAsync(report, ct);
+            await alertRepo.ResetReadStatesForReportAsync(report.Id, ct);
+
+            await AppendAuditLogAsync(
+                callerId,
+                "CIVILIAN_NON_INCIDENT_WARNING_SENT",
+                $"ReportId: {report.Id}, Code: {report.ReferenceCode}, ReporterId: {report.ReporterId}, Reason: {Truncate(sanitizedWarning, 300)}",
+                ct);
+
+            return (true, false, false, null, report.Id);
+        }
+
+        if (callerId == Guid.Empty)
+        {
+            return (false, true, false, "Authentication required to record a civilian non-incident warning.", null);
+        }
+
+        if (callerRole == UserRole.LDRRMO_Admin)
+        {
+            return (false, false, false, "ReportId is required when an administrator issues a non-incident warning.", null);
+        }
+
+        if (callerRole != UserRole.Civilian)
+        {
+            return (false, true, false, "Only authenticated Civilians may record pre-submit non-incident warnings.", null);
+        }
+
+        User? callerUser = await userRepo.GetByIdAsync(callerId, ct);
+        Guid warningId = Guid.NewGuid();
+        string refCode = $"WRN-{now:yyyyMMdd}-{Guid.NewGuid():N}"[..20].ToUpperInvariant();
+
+        var warningReport = new Report
+        {
+            Id = warningId,
+            ReferenceCode = refCode,
+            ReporterId = callerId,
+            ReporterName = Truncate(callerUser?.FullName ?? "Resident", 150),
+            ReporterRole = UserRole.Civilian,
+            Title = "Warning: Non-Incident Image Detected",
+            Note = sanitizedWarning,
+            Category = IncidentCategory.CrimeOrSecurity,
+            Severity = IncidentSeverity.Low,
+            Status = ReportStatus.Rejected,
+            Latitude = 0,
+            Longitude = 0,
+            LocationLabel = "Pre-Submit AI Triage Guard",
+            RequiresManualVerification = false,
+            RecommendedAgencyUnit = "LDRRMO Triage (Non-Incident)",
+            PointerIconType = "non-incident",
+            ClaudeIncidentCategory = "NonIncident",
+            ClosureSummary = sanitizedWarning,
+            VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly,
+            CreatedAt = now,
+            ClosedAt = now
+        };
+
+        await reportRepo.AddAsync(warningReport, ct);
+
+        await AppendAuditLogAsync(
+            callerId,
+            "CIVILIAN_NON_INCIDENT_WARNING_SENT",
+            $"AlertId: {warningId}, Code: {refCode}, ReporterId: {callerId}, PreSubmit: true, Reason: {Truncate(sanitizedWarning, 300)}",
+            ct);
+
+        return (true, false, false, null, warningId);
+    }
+
+    private async Task ReleaseDispatchesAndUnitsForRejectedReportAsync(Report report, DateTime now, CancellationToken ct)
+    {
+        if (db is null)
+        {
+            return;
+        }
+
+        List<DispatchRequestRecord> reportDispatches = await db.DispatchRequests
+            .Where(d => d.IncidentId == report.Id)
+            .ToListAsync(ct);
+
+        HashSet<Guid> unitIdsToCheck = [];
+        if (report.AllocatedUnitId.HasValue && report.AllocatedUnitId.Value != Guid.Empty)
+        {
+            unitIdsToCheck.Add(report.AllocatedUnitId.Value);
+        }
+
+        foreach (DispatchRequestRecord dispatch in reportDispatches)
+        {
+            if (!DispatchAllocationHelper.IsTerminalDispatchStatus(dispatch.Status))
+            {
+                dispatch.Status = "CLOSED";
+                dispatch.UpdatedAtUtc = now;
+
+                if (dispatch.AllocatedUnitId.HasValue && dispatch.AllocatedUnitId.Value != Guid.Empty)
+                {
+                    unitIdsToCheck.Add(dispatch.AllocatedUnitId.Value);
+                }
+            }
+        }
+
+        if (unitIdsToCheck.Count == 0)
+        {
+            return;
+        }
+
+        List<DutyUnit> units = await db.DutyUnits
+            .Where(u => unitIdsToCheck.Contains(u.Id))
+            .ToListAsync(ct);
+
+        if (report.AllocatedUnit is not null &&
+            unitIdsToCheck.Contains(report.AllocatedUnit.Id) &&
+            units.All(u => u.Id != report.AllocatedUnit.Id))
+        {
+            units.Add(report.AllocatedUnit);
+        }
+
+        foreach (DutyUnit unit in units)
+        {
+            if (unit.Status == DutyStatus.OnDuty || unit.Status == DutyStatus.OffDuty)
+            {
+                continue;
+            }
+
+            bool activeElsewhere = await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, unit.Id, report.Id, ct);
+            if (!activeElsewhere)
+            {
+                unit.Status = DutyStatus.OnDuty;
+                unit.UpdatedAt = now;
+            }
+        }
+    }
+
+    private async Task AppendAuditLogAsync(Guid actorUserId, string action, string payload, CancellationToken ct)
+    {
+        string prevHash = await auditRepo.GetLatestHashAsync(ct);
+        DateTime now = DateTime.UtcNow;
+        string newHash = AuditHelper.ComputeChainedHash(prevHash, now, actorUserId, action, payload);
+
+        await auditRepo.AddAsync(new AuditLog
+        {
+            ActorUserId = actorUserId == Guid.Empty ? null : actorUserId,
+            Action = action,
+            TargetEntity = nameof(Report),
+            Payload = payload,
+            PreviousHash = prevHash,
+            CurrentHash = newHash,
+            Timestamp = now
+        }, ct);
+    }
+
+    private static string BuildSanitizedNonIncidentWarningMessage(string? reason, string? imageSummary)
+    {
+        string cleanReason = InputSanitizer.Sanitize(reason)?.Trim() ?? string.Empty;
+        string cleanSummary = InputSanitizer.Sanitize(imageSummary)?.Trim() ?? string.Empty;
+
+        string combined = !string.IsNullOrWhiteSpace(cleanReason)
+            ? (!string.IsNullOrWhiteSpace(cleanSummary) && !cleanReason.Contains(cleanSummary, StringComparison.OrdinalIgnoreCase)
+                ? $"{cleanReason} ({cleanSummary})"
+                : cleanReason)
+            : (!string.IsNullOrWhiteSpace(cleanSummary)
+                ? $"Warning: Non-incident image detected ({cleanSummary}). Selfie, groupie, or joke images are not permitted for emergency dispatch."
+                : DefaultNonIncidentWarningMessage);
+
+        return Truncate(combined, 1000);
+    }
+
+    private static string? ExtractAlertAiVerificationStatus(Report report, bool isNonIncidentWarning)
+    {
+        if (!string.IsNullOrWhiteSpace(report.AiAnalysisJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(report.AiAnalysisJson);
+                if (doc.RootElement.TryGetProperty("verificationStatus", out JsonElement statusProp) &&
+                    statusProp.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(statusProp.GetString()))
+                {
+                    return statusProp.GetString();
+                }
+            }
+            catch (JsonException)
+            {
+                // Ignore malformed historical JSON and fall back cleanly.
+            }
+        }
+
+        return isNonIncidentWarning
+            ? ClaudeIncidentAutoApprovalStrategy.StatusNonIncidentFlagged
+            : null;
+    }
+
+    private static string Truncate(string value, int maxLength) =>
+        value.Length > maxLength ? value[..maxLength] : value;
 }

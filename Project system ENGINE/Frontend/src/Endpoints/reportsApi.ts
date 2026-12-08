@@ -42,6 +42,7 @@ export interface IncidentImageAiAnalysisRequest {
   titleHint?: string;
   noteHint?: string;
   categoryHint?: string;
+  isBlurry?: boolean;
 }
 
 export interface IncidentImageAiAnalysisResponse {
@@ -63,6 +64,10 @@ export interface IncidentImageAiAnalysisResponse {
   uncertaintyNotes: string;
   verificationStatus: string;
   recommendedAgencyUnit: string;
+  recommendedAgencies?: string[];
+  isBlurryImage?: boolean;
+  isNonIncidentRejection?: boolean;
+  nonIncidentReason?: string | null;
 }
 
 export type IncidentImageAiAnalysisResult = IncidentImageAiAnalysisResponse;
@@ -278,6 +283,9 @@ export interface AlertItem {
   targetAudience?: string | null;
   targetUnit?: string | null;
   reporterId?: string | null;
+  message?: string | null;
+  aiVerificationStatus?: string | null;
+  isNonIncidentWarning?: boolean;
 }
 
 export interface EmergencyBroadcastPayload {
@@ -524,6 +532,16 @@ export const sendEmergencyBroadcast = (
   payload: EmergencyBroadcastPayload
 ): Promise<{ message: string; alertId: string }> =>
   requestJson<{ message: string; alertId: string }>('/api/alerts/broadcast', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+export const sendNonIncidentWarning = (payload: {
+  reportId?: string;
+  reason?: string;
+  imageSummary?: string;
+}): Promise<{ message: string; alertId?: string }> =>
+  requestJson<{ message: string; alertId?: string }>('/api/alerts/non-incident-warning', {
     method: 'POST',
     body: JSON.stringify(payload)
   });

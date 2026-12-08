@@ -292,7 +292,11 @@ public sealed record IncidentImageAiAnalysisResponseDto(
     string RecommendedAgencyUnit,
     bool AutoApproveEligible = false,
     string AiVerificationStatus = "PENDING_REVIEW",
-    bool ClaudeRanOnline = false
+    bool ClaudeRanOnline = false,
+    IReadOnlyList<string>? RecommendedAgencies = null,
+    bool IsBlurryImage = false,
+    bool IsNonIncidentRejection = false,
+    string? NonIncidentReason = null
 );
 
 public sealed record AiAutoApproveReportResult(
@@ -346,7 +350,10 @@ public record AlertResponse(
     string? TargetAudience = null,
     string? TargetUnit = null,
     Guid? ReporterId = null,
-    string? MilestoneStatus = null
+    string? MilestoneStatus = null,
+    string? Message = null,
+    string? AiVerificationStatus = null,
+    bool IsNonIncidentWarning = false
 );
 
 public record SettingResponse(

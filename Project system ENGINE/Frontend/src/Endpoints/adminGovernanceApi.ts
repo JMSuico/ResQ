@@ -83,7 +83,18 @@ export interface StandbyAutoDispatchRequestPayload {
   incidentType?: string;
   severity?: string;
   requiredAgencyType?: string;
+  requestedAgencies?: string[];
   applyDispatch?: boolean;
+}
+
+export interface StandbyAutoDispatchedUnitDto {
+  unitId: string;
+  unitCode: string;
+  unitName: string;
+  agencyType: string;
+  isPrimary: boolean;
+  dispatchRequestId?: string | null;
+  dispatchRequestCode?: string | null;
 }
 
 export interface StandbyCandidateScoreDto {
@@ -109,6 +120,7 @@ export interface StandbyAutoDispatchApiResponseDto {
   incidentId: number;
   selectedUnit: StandbyCandidateScoreDto | null;
   rankedCandidates: StandbyCandidateScoreDto[];
+  dispatchedUnits?: StandbyAutoDispatchedUnitDto[];
   tacticalAiReasoning: string;
   evaluatedAtUtc: string;
 }

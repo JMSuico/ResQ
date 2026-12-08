@@ -97,10 +97,11 @@ export const CivilianLiveMapPage: React.FC = () => {
     setTimeout(() => setIsResyncing(false), 1200);
   };
 
-  // Strictly filter to the signed-in civilian's reports and sort newest-to-oldest (descending by createdAt)
+  // Strictly filter to the signed-in civilian's reports (excluding WRN- warning records) and sort newest-to-oldest
   const myReports = useMemo(() => {
     const filtered = myRawReports.filter((r) => {
       if (!r || !r.id) return false;
+      if (r.referenceCode?.toUpperCase().startsWith('WRN-')) return false;
       if (session?.userId && r.reporterId) {
         return r.reporterId === session.userId;
       }
@@ -135,7 +136,7 @@ export const CivilianLiveMapPage: React.FC = () => {
   // Build map markers based on active layer filter
   const markers: CivilianMapMarker[] = useMemo(() => {
     const list: CivilianMapMarker[] = [];
-    if (isHardwareGeolocated && coords.latitude && coords.longitude) {
+    if (Number.isFinite(coords.latitude) && Number.isFinite(coords.longitude)) {
       list.push({
         id: 'citizen-gps',
         lat: coords.latitude,
@@ -162,7 +163,9 @@ export const CivilianLiveMapPage: React.FC = () => {
     }
 
     if (activeLayer === 'ALL' || activeLayer === 'MY_REPORTS') {
-      myReports.forEach((r) => {
+      myReports
+        .filter((r) => !r.referenceCode?.toUpperCase().startsWith('WRN-'))
+        .forEach((r) => {
         const lat = Number(r.currentLatitude ?? r.latitude);
         const lng = Number(r.currentLongitude ?? r.longitude);
         const resolvedStreet = resolveDisplayLocationLabel(r.locationLabel, lat, lng);
@@ -202,6 +205,7 @@ export const CivilianLiveMapPage: React.FC = () => {
     if (activeLayer === 'ALL') {
       allReports
         .filter((r) => {
+          if (r.referenceCode?.toUpperCase().startsWith('WRN-')) return false;
           if (myReports.some((m) => m.id === r.id)) return false;
           if (getReportStatusProgression(r).currentStage < 1) return false;
           return r.visibilityScope === 'AllResponders';
@@ -248,7 +252,6 @@ export const CivilianLiveMapPage: React.FC = () => {
     coords.latitude,
     coords.longitude,
     currentStreetAddress,
-    isHardwareGeolocated,
     fixtures,
     myReports,
     allReports,

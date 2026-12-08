@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
+using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Interfaces;
 
 namespace Backend.Features.Repositories.Implementations;
@@ -41,6 +42,38 @@ public partial class ReportRepository(AppDbContext db) : IReportRepository
             return [];
         }
 
+        var dutyUnitRows = await db.DutyUnits
+            .AsNoTracking()
+            .Select(u => new { u.Id, u.Agency })
+            .ToListAsync(ct);
+
+        HashSet<Guid> agencyUnitIds = dutyUnitRows
+            .Where(u => DoesDutyUnitMatchAgency(u.Agency, agency))
+            .Select(u => u.Id)
+            .ToHashSet();
+
+        var dispatchRows = await db.DispatchRequests
+            .AsNoTracking()
+            .Where(d => d.IncidentId != null)
+            .Select(d => new
+            {
+                d.IncidentId,
+                d.TargetUnit,
+                d.Status,
+                d.AllocatedUnitId
+            })
+            .ToListAsync(ct);
+
+        HashSet<Guid> dispatchedReportIdsForAgency = dispatchRows
+            .Where(d =>
+                d.IncidentId.HasValue &&
+                d.IncidentId.Value != Guid.Empty &&
+                !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status) &&
+                (MatchesDispatchTargetUnit(d.TargetUnit, agency) ||
+                 (d.AllocatedUnitId.HasValue && agencyUnitIds.Contains(d.AllocatedUnitId.Value))))
+            .Select(d => d.IncidentId!.Value)
+            .ToHashSet();
+
         List<Report> candidates = await db.Reports
             .AsNoTracking()
             .Include(r => r.AllocatedUnit)
@@ -49,7 +82,9 @@ public partial class ReportRepository(AppDbContext db) : IReportRepository
             .ToListAsync(ct);
 
         return candidates
-            .Where(r => IsVisibleToResponder(r, agency))
+            .Where(r =>
+                !IsWarningRecord(r.ReferenceCode) &&
+                (dispatchedReportIdsForAgency.Contains(r.Id) || IsVisibleToResponder(r, agency)))
             .Take(500)
             .ToList();
     }
@@ -90,6 +125,48 @@ public partial class ReportRepository(AppDbContext db) : IReportRepository
             ResponderUnitType.LDRRMO => ResponderAgencyMask.All,
             _ => ResponderAgencyMask.None
         };
+
+    internal static bool IsWarningRecord(string? referenceCode) =>
+        !string.IsNullOrWhiteSpace(referenceCode) &&
+        referenceCode.Trim().StartsWith("WRN-", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool DoesDutyUnitMatchAgency(ResponderUnitType unitAgency, ResponderUnitType callerAgency)
+    {
+        if (callerAgency == ResponderUnitType.None || unitAgency == ResponderUnitType.None)
+        {
+            return false;
+        }
+
+        if (callerAgency == ResponderUnitType.LDRRMO)
+        {
+            return true;
+        }
+
+        if (unitAgency == ResponderUnitType.LDRRMO)
+        {
+            return false;
+        }
+
+        return ((int)MapUnitTypeToMask(unitAgency) & (int)MapUnitTypeToMask(callerAgency)) != 0;
+    }
+
+    internal static bool MatchesDispatchTargetUnit(string? targetUnit, ResponderUnitType agency)
+    {
+        if (agency == ResponderUnitType.None || string.IsNullOrWhiteSpace(targetUnit))
+        {
+            return false;
+        }
+
+        ResponderAgencyMask callerMask = MapUnitTypeToMask(agency);
+        ResponderAgencyMask targetMask = ParseExplicitAgencyTokens(targetUnit);
+        if (targetMask != ResponderAgencyMask.None && ((int)targetMask & (int)callerMask) != 0)
+        {
+            return true;
+        }
+
+        return agency == ResponderUnitType.LDRRMO &&
+               targetUnit.Trim().ToUpperInvariant().Contains("LDRRMO", StringComparison.Ordinal);
+    }
 
     internal static bool IsNonIncidentLabel(string? raw)
     {
@@ -157,6 +234,11 @@ public partial class ReportRepository(AppDbContext db) : IReportRepository
         string? note,
         string? referenceCode)
     {
+        if (IsWarningRecord(referenceCode))
+        {
+            return ResponderVisibilityScope.UnassignedOrAdminOnly;
+        }
+
         if (visibilityScope != ResponderVisibilityScope.UnassignedOrAdminOnly)
         {
             int mask = (int)visibilityScope & (int)ResponderAgencyMask.All;
@@ -292,7 +374,7 @@ public partial class ReportRepository(AppDbContext db) : IReportRepository
         string? referenceCode,
         ResponderUnitType agency)
     {
-        if (agency == ResponderUnitType.None)
+        if (agency == ResponderUnitType.None || IsWarningRecord(referenceCode))
         {
             return false;
         }
@@ -343,5 +425,6 @@ public partial class ReportRepository(AppDbContext db) : IReportRepository
 
     internal static bool IsVisibleToCivilian(Report report, Guid reporterId) =>
         (reporterId != Guid.Empty && report.ReporterId == reporterId) ||
-        ResolveEffectiveVisibilityScope(report) == ResponderVisibilityScope.AllResponders;
+        (!IsWarningRecord(report.ReferenceCode) &&
+         ResolveEffectiveVisibilityScope(report) == ResponderVisibilityScope.AllResponders);
 }

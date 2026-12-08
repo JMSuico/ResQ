@@ -63,18 +63,57 @@ export const isActiveDispatchRecord = (req: DispatchRequestRecord): boolean => {
   return true;
 };
 
+export type NormalizedDispatchedAgency = 'RHU' | 'FIRE' | 'PNP' | 'UNIT';
+
+const resolveFieldAgencyCode = (raw?: string | null): 'RHU' | 'FIRE' | 'PNP' | null => {
+  const upper = (raw || '').trim().toUpperCase();
+  if (!upper) return null;
+  if (upper.includes('LDRRMO') || upper.includes('ADMIN') || upper.includes('COMMAND')) {
+    return null;
+  }
+  if (
+    upper === 'RHU' ||
+    upper === 'MEDIC' ||
+    upper === 'MEDICAL' ||
+    upper === 'EMS' ||
+    upper.startsWith('RHU') ||
+    upper.startsWith('MED') ||
+    upper.startsWith('AMB')
+  ) {
+    return 'RHU';
+  }
+  if (
+    upper === 'FIRE' ||
+    upper === 'BFP' ||
+    upper.startsWith('FIRE') ||
+    upper.startsWith('BFP')
+  ) {
+    return 'FIRE';
+  }
+  if (
+    upper === 'PNP' ||
+    upper === 'POLICE' ||
+    upper === 'SECURITY' ||
+    upper.startsWith('PNP') ||
+    upper.startsWith('POL') ||
+    upper.startsWith('SEC')
+  ) {
+    return 'PNP';
+  }
+  return null;
+};
+
+export const isFieldResponderAgencyCode = (agency?: string | null): boolean =>
+  resolveFieldAgencyCode(agency) !== null;
+
 export const normalizeDispatchedAgency = (
   agency?: string | null,
   fallbackCode?: string | null
-): string => {
-  const upper = (agency || '').trim().toUpperCase();
-  if (upper === 'BFP') return 'FIRE';
-  if (upper) return upper;
-  const codeUpper = (fallbackCode || '').trim().toUpperCase();
-  if (codeUpper.startsWith('RHU') || codeUpper.startsWith('MED')) return 'RHU';
-  if (codeUpper.startsWith('PNP') || codeUpper.startsWith('POL')) return 'PNP';
-  if (codeUpper.startsWith('FIRE') || codeUpper.startsWith('BFP')) return 'FIRE';
-  if (codeUpper.startsWith('LDRRMO') || codeUpper.startsWith('RES')) return 'LDRRMO';
+): NormalizedDispatchedAgency => {
+  const fromAgency = resolveFieldAgencyCode(agency);
+  if (fromAgency) return fromAgency;
+  const fromCode = resolveFieldAgencyCode(fallbackCode);
+  if (fromCode) return fromCode;
   return 'UNIT';
 };
 
