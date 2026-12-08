@@ -1,5 +1,5 @@
 // [Layer: Endpoints]
-// Responsibility: Tactical responder operations, duty roster, PCR, police blotter, and PostgreSQL dispatch request APIs using arrow lambdas (=>).
+// Responsibility: Tactical responder operations, duty roster, police blotter, and PostgreSQL dispatch request APIs using arrow lambdas (=>).
 // Katipuneros Architecture: Strictly typed request/response contracts with ZERO 'any' usage and ZERO localStorage fallback ledgers.
 
 import { requestJson } from './apiClient';
@@ -17,54 +17,6 @@ export interface DutyUnit {
   activePersonnelCount: number;
   shiftSchedule: string;
   updatedAt: string;
-}
-
-export interface CreatePcrPayload {
-  reportId?: string;
-  patientName: string;
-  age: number;
-  gender: string;
-  weightKg?: number;
-  levelOfConsciousness: string;
-  bloodPressureSystolic: number;
-  bloodPressureDiastolic: number;
-  heartRateBpm: number;
-  respiratoryRate: number;
-  spO2Percent: number;
-  bloodGlucoseMgDl?: number;
-  temperatureCelsius?: number;
-  interventions?: string[];
-  anatomicalInjuries?: string[];
-  chiefComplaint?: string;
-  narrative?: string;
-  medicName?: string;
-  unitCode?: string;
-}
-
-export interface PatientCareRecord {
-  id: string;
-  pcrReference: string;
-  reportId?: string | null;
-  responderUserId?: string | null;
-  medicName: string;
-  unitCode: string;
-  patientName: string;
-  age: number;
-  gender: string;
-  weightKg: number;
-  levelOfConsciousness: string;
-  bloodPressureSystolic: number;
-  bloodPressureDiastolic: number;
-  heartRateBpm: number;
-  respiratoryRate: number;
-  spO2Percent: number;
-  bloodGlucoseMgDl: number;
-  temperatureCelsius: number;
-  interventions: string[];
-  anatomicalInjuries: string[];
-  chiefComplaint: string;
-  narrative: string;
-  createdAt: string;
 }
 
 export interface CreateBlotterPayload {
@@ -138,15 +90,6 @@ export const updateUnitDutyStatus = (
     method: 'PUT',
     body: JSON.stringify({ status })
   });
-
-export const submitPcrRecord = (payload: CreatePcrPayload): Promise<{ message: string; data: PatientCareRecord }> =>
-  requestJson<{ message: string; data: PatientCareRecord }>('/api/responder-ops/pcr', {
-    method: 'POST',
-    body: JSON.stringify(payload)
-  });
-
-export const getPcrRecords = (reportId?: string): Promise<PatientCareRecord[]> =>
-  requestJson<PatientCareRecord[]>(`/api/responder-ops/pcr${reportId ? `?reportId=${reportId}` : ''}`, { method: 'GET' });
 
 export const filePoliceBlotter = (payload: CreateBlotterPayload): Promise<{ message: string; data: PoliceBlotterEntry }> =>
   requestJson<{ message: string; data: PoliceBlotterEntry }>('/api/responder-ops/blotter', {

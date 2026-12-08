@@ -47,7 +47,6 @@ import {
   SearchBar,
   TableCardToggle,
   useTableCardView,
-  PatientCareRecordModal,
   PoliceBlotterModal,
   ResponderClosureEvidenceModal,
   Dropdown,
@@ -79,7 +78,6 @@ import {
   MapPin,
   ArrowUpRight,
   Clock,
-  HeartPulse,
   Maximize2,
   CheckCircle2,
   XCircle,
@@ -93,7 +91,8 @@ import {
   Image as ImageIcon,
   User,
   Camera,
-  Upload
+  Upload,
+  Phone
 } from 'lucide-react';
 
 export type FieldStatusType = 'AVAILABLE' | 'EN ROUTE' | 'ON SCENE' | 'RETURNING';
@@ -120,6 +119,7 @@ export interface TacticalRadarPointer {
   closureApprovalMode?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
   ipAddress: string;
+  reporterContactNumber?: string | null;
   imageUrl: string;
   note: string;
   createdAt: string;
@@ -403,7 +403,6 @@ export const ResponderDashboard: React.FC = () => {
   const debouncedSearch = useDebounce(searchQuery, 250);
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [selectedIncident, setSelectedIncident] = useState<ReportItem | null>(null);
-  const [isPcrModalOpen, setIsPcrModalOpen] = useState<boolean>(false);
   const [isBlotterModalOpen, setIsBlotterModalOpen] = useState<boolean>(false);
   const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
   const [quickEvidenceTarget, setQuickEvidenceTarget] = useState<ReportItem | null>(null);
@@ -451,7 +450,7 @@ export const ResponderDashboard: React.FC = () => {
       ]);
       const safeAll = Array.isArray(allReps) ? allReps : [];
       const safeAgency = Array.isArray(agencyReps) ? agencyReps : [];
-      setAllReports(safeAll.length > 0 ? safeAll : safeAgency);
+      setAllReports(safeAll.length > 0 ? allReps : safeAgency);
       setDispatches(safeAgency);
       setFixtures(Array.isArray(fixs) ? fixs : []);
       setRoster(Array.isArray(rost) ? rost : []);
@@ -468,7 +467,7 @@ export const ResponderDashboard: React.FC = () => {
     } catch (err) {
       console.error('Failed to load tactical responder telemetry:', err);
     }
-  }, [session, activeUnit]);
+  }, [session, activeUnit, isRhuMedic]);
 
   useValueRefreshAuto(loadData, {
     intervalMs: 6000,
@@ -539,6 +538,7 @@ export const ResponderDashboard: React.FC = () => {
             closureApprovalMode: d.closureApprovalMode ?? null,
             taggedColleagues: d.taggedColleagues,
             ipAddress: d.submittedIpAddress || 'Unavailable',
+            reporterContactNumber: d.reporterContactNumber?.trim() || null,
             imageUrl: cleanImage,
             note: d.note || 'No notes.',
             createdAt: d.createdAt,
@@ -952,6 +952,7 @@ export const ResponderDashboard: React.FC = () => {
         involvedAgencies: ptr.involvedAgencies,
         ipAddress:
           ptr.ipAddress && ptr.ipAddress !== 'Unavailable' ? ptr.ipAddress : undefined,
+        reporterContactNumber: ptr.reporterContactNumber ?? null,
         agency: ptr.agency,
         status: ptr.status,
         evidenceUrl: ptr.imageUrl || undefined,
@@ -1257,17 +1258,6 @@ export const ResponderDashboard: React.FC = () => {
             >
               {isLocating ? 'Locating...' : 'Ping GPS'}
             </ResponderButton>
-
-            {isRhuMedic && (
-              <ResponderButton
-                variant="primary"
-                size="sm"
-                onClick={() => setIsPcrModalOpen(true)}
-                icon={<HeartPulse className="w-4 h-4" />}
-              >
-                Log PCR
-              </ResponderButton>
-            )}
 
             {activeUnit === 'PNP' && (
               <ResponderButton
@@ -1772,13 +1762,19 @@ export const ResponderDashboard: React.FC = () => {
                   </div>
 
                   <div className="mt-3.5 pt-3 border-t border-[#670626]/15 flex flex-col gap-2.5 font-mono text-xs text-[#5B2A35]">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="truncate max-w-[190px] flex items-center gap-1.5" title={resolvedStreet}>
                         <MapPin className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
                         <span>{resolvedStreet}</span>
                       </span>
                       <span className="text-xs text-[#670626] font-semibold">IP: {itemIp}</span>
                     </div>
+                    {item.reporterContactNumber?.trim() && (
+                      <div className="flex items-center gap-1.5 text-xs text-[#670626] font-bold">
+                        <Phone className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
+                        <span>Contact No.: {item.reporterContactNumber.trim()}</span>
+                      </div>
+                    )}
 
                     <div
                       className="flex flex-wrap items-center justify-between gap-1.5 pt-1"
@@ -2133,11 +2129,25 @@ export const ResponderDashboard: React.FC = () => {
                 <span className="text-[#A83B4D] block text-xs font-bold">CURRENT STATUS</span>
                 <span className="text-[#670626] font-bold">{selectedStatusBadge.label}</span>
               </div>
-              <div className="clay-well p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/10">
+              <div className="clay-well p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/10 min-w-0">
                 <span className="text-[#A83B4D] block text-xs font-bold">REPORTER IP</span>
-                <span className="text-[#2B010E] font-bold">
+                <span className="text-[#2B010E] font-bold break-all">
                   {selectedIncident.submittedIpAddress || 'Unavailable'}
                 </span>
+              </div>
+              <div className="clay-well p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/10 sm:col-span-3 min-w-0">
+                <span className="text-[#A83B4D] block text-xs font-bold">CONTACT NUMBER (OPTIONAL)</span>
+                {selectedIncident.reporterContactNumber?.trim() ? (
+                  <a
+                    href={`tel:${selectedIncident.reporterContactNumber.trim().replace(/\s+/g, '')}`}
+                    className="inline-flex items-center gap-1.5 text-[#670626] font-bold hover:underline mt-0.5"
+                  >
+                    <Phone className="w-3.5 h-3.5 text-[#A83B4D]" />
+                    <span>{selectedIncident.reporterContactNumber.trim()}</span>
+                  </a>
+                ) : (
+                  <span className="text-[#5B2A35] font-semibold">Not provided</span>
+                )}
               </div>
               <div className="clay-well p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/10 sm:col-span-3">
                 <span className="text-[#A83B4D] block text-xs font-bold">
@@ -2272,16 +2282,6 @@ export const ResponderDashboard: React.FC = () => {
                 </>
               )}
 
-              {isRhuMedic && (
-                <ResponderButton
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setIsPcrModalOpen(true)}
-                  icon={<HeartPulse className="w-4 h-4" />}
-                >
-                  Log PCR
-                </ResponderButton>
-              )}
               {activeUnit === 'PNP' && (
                 <ResponderButton
                   variant="secondary"
@@ -2425,18 +2425,6 @@ export const ResponderDashboard: React.FC = () => {
           void loadData();
         }}
       />
-
-      {isPcrModalOpen && (
-        <PatientCareRecordModal
-          isOpen={isPcrModalOpen}
-          onClose={() => setIsPcrModalOpen(false)}
-          reportId={selectedIncident?.id}
-          onSuccess={(pcr) => {
-            showStatusFeedback(`Patient care record ${pcr.pcrReference} saved`);
-            void loadData();
-          }}
-        />
-      )}
 
       {isBlotterModalOpen && (
         <PoliceBlotterModal

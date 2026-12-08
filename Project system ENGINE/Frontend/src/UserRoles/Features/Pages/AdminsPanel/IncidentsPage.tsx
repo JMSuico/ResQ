@@ -30,7 +30,8 @@ import {
   User,
   ShieldCheck,
   Sliders,
-  AlertTriangle
+  AlertTriangle,
+  Phone
 } from 'lucide-react';
 import { getAllReports, updateReportSeverity, sendNonIncidentWarning, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
@@ -145,6 +146,7 @@ const toIncidentPinData = (rep: ExtendedReportItem): IncidentPinData => {
     pointerIconType: rep.pointerIconType ?? undefined,
     severity: rep.severity,
     ipAddress: rep.submittedIpAddress || undefined,
+    reporterContactNumber: rep.reporterContactNumber?.trim() || null,
     evidenceUrl: rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : undefined,
     verifiedAt: rep.verifiedAt,
     resolvedAt: rep.resolvedAt,
@@ -608,7 +610,7 @@ export const IncidentsPage: FC = () => {
           }
         }
         if (!debouncedSearch) return true;
-        const target = `${inc.id || ''} ${inc.referenceCode || ''} ${inc.title || ''} ${inc.note || ''} ${inc.locationLabel || ''} ${inc.location || ''} ${inc.reporterName || ''}`.toLowerCase();
+        const target = `${inc.id || ''} ${inc.referenceCode || ''} ${inc.title || ''} ${inc.note || ''} ${inc.locationLabel || ''} ${inc.location || ''} ${inc.reporterName || ''} ${inc.reporterContactNumber || ''}`.toLowerCase();
         return target.includes(debouncedSearch.toLowerCase());
       })
       .sort((a, b) => {
@@ -1178,6 +1180,12 @@ export const IncidentsPage: FC = () => {
                           <span className="font-mono text-xs text-[#A83B4D]">
                             IP: {inc.submittedIpAddress || 'Unavailable'}
                           </span>
+                          {inc.reporterContactNumber?.trim() && (
+                            <span className="font-mono text-xs text-[#670626] font-bold flex items-center gap-1">
+                              <Phone className="w-3 h-3 text-[#A83B4D] flex-shrink-0" />
+                              Contact: {inc.reporterContactNumber.trim()}
+                            </span>
+                          )}
                           <span className="text-xs text-[#670626] truncate max-w-[210px] flex items-center gap-1">
                             <MapPin className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
                             {resolveDisplayLocationLabel(
@@ -1435,6 +1443,12 @@ export const IncidentsPage: FC = () => {
                     <div className="flex items-center gap-2 text-xs font-mono text-[#670626]/80">
                       <span>IP: {inc.submittedIpAddress || 'Unavailable'}</span>
                     </div>
+                    {inc.reporterContactNumber?.trim() && (
+                      <div className="flex items-center gap-1 text-xs font-mono font-bold text-[#670626] truncate">
+                        <Phone className="w-3 h-3 text-[#A83B4D] flex-shrink-0" />
+                        <span>Contact: {inc.reporterContactNumber.trim()}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 

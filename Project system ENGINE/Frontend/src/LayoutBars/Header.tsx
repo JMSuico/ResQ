@@ -392,7 +392,6 @@ const isNotificationExclusiveToSession = (
       text.includes('EMS') ||
       text.includes('CASUALTY') ||
       text.includes('PATIENT') ||
-      text.includes('PCR') ||
       text.includes('CPR') ||
       text.includes('CARDIAC') ||
       text.includes('RESPIRATORY') ||
@@ -488,7 +487,6 @@ const normalizeNotificationCategory = (
     combined.includes('SUBMITTED_INCIDENT') ||
     combined.includes('WORKING PROGRESS') ||
     combined.includes('INPROGRESS') ||
-    combined.includes('PCR') ||
     combined.includes('SUBMITTED LOG')
   ) {
     return 'SUBMITTED INCIDENT LOGS';

@@ -345,6 +345,16 @@ export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
                     <span className="text-[#A83B4D] font-mono text-xs uppercase block">Contact Phone:</span>
                     <span className="font-mono font-bold">{user.emergencyContactPhone || '—'}</span>
                   </div>
+                  <div className="col-span-2 pt-2 border-t border-[#670626]/15 grid grid-cols-2 gap-3">
+                    <div>
+                      <span className="text-[#A83B4D] font-mono text-xs uppercase block">Optional Secondary Contact:</span>
+                      <span className="font-bold">{user.secondaryContactName || 'None Listed'}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#A83B4D] font-mono text-xs uppercase block">Secondary Phone:</span>
+                      <span className="font-mono font-bold">{user.secondaryContactPhone || 'None Listed'}</span>
+                    </div>
+                  </div>
                 </div>
               </div>
 

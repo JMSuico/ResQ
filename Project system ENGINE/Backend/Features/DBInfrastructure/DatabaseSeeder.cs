@@ -202,35 +202,6 @@ public static class DatabaseSeeder
                 IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Reports') AND name = 'RecommendedAgencyUnit')
                     ALTER TABLE [Reports] ADD [RecommendedAgencyUnit] NVARCHAR(50) NULL;
 
-                IF OBJECT_ID(N'dbo.PatientCareRecords', N'U') IS NULL
-                BEGIN
-                    CREATE TABLE [PatientCareRecords] (
-                        [Id] UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
-                        [PcrReference] NVARCHAR(50) NOT NULL,
-                        [ReportId] UNIQUEIDENTIFIER NULL,
-                        [ResponderUserId] UNIQUEIDENTIFIER NULL,
-                        [MedicName] NVARCHAR(120) NOT NULL,
-                        [UnitCode] NVARCHAR(50) NOT NULL,
-                        [PatientName] NVARCHAR(120) NOT NULL,
-                        [Age] INT NOT NULL,
-                        [Gender] NVARCHAR(20) NOT NULL,
-                        [WeightKg] FLOAT NOT NULL,
-                        [LevelOfConsciousness] NVARCHAR(50) NOT NULL,
-                        [BloodPressureSystolic] INT NOT NULL,
-                        [BloodPressureDiastolic] INT NOT NULL,
-                        [HeartRateBpm] INT NOT NULL,
-                        [RespiratoryRate] INT NOT NULL,
-                        [SpO2Percent] INT NOT NULL,
-                        [BloodGlucoseMgDl] INT NOT NULL,
-                        [TemperatureCelsius] FLOAT NOT NULL,
-                        [InterventionsJson] NVARCHAR(MAX) NOT NULL,
-                        [AnatomicalInjuriesJson] NVARCHAR(MAX) NOT NULL,
-                        [ChiefComplaint] NVARCHAR(500) NOT NULL,
-                        [Narrative] NVARCHAR(MAX) NOT NULL,
-                        [CreatedAt] DATETIME2 NOT NULL
-                    );
-                END
-
                 IF OBJECT_ID(N'dbo.PoliceBlotterEntries', N'U') IS NULL
                 BEGIN
                     CREATE TABLE [PoliceBlotterEntries] (
@@ -660,18 +631,7 @@ public static class DatabaseSeeder
         await db.SaveChangesAsync();
 
         // Seed Duty Units (Field Responder Agencies only: RHU, FIRE, PNP)
-        if (!await db.DutyUnits.AnyAsync())
-        {
-            var units = new List<DutyUnit>
-            {
-                new() { UnitCode = "RHU-ALPHA", UnitName = "RHU Katipunan Emergency Medical Unit Alpha", Agency = ResponderUnitType.RHU, CommanderName = "Dr. Maria Clara Santos", Status = DutyStatus.OnDuty, BaseLatitude = 8.5142, BaseLongitude = 123.2862, ContactHotline = string.Empty, ActivePersonnelCount = 6, ShiftSchedule = "08:00 - 20:00 (Alpha)" },
-                new() { UnitCode = "BFP-ENGINE-01", UnitName = "BFP Katipunan Engine Company 1", Agency = ResponderUnitType.FIRE, CommanderName = "Capt. Gabriel Mendoza", Status = DutyStatus.Standby, BaseLatitude = 8.5128, BaseLongitude = 123.2848, ContactHotline = string.Empty, ActivePersonnelCount = 8, ShiftSchedule = "24/7 Standby" },
-                new() { UnitCode = "PNP-SECTOR-01", UnitName = "PNP Katipunan Patrol Sector 1 Tactical Unit", Agency = ResponderUnitType.PNP, CommanderName = "Lt. Col. Arthur Pendelton", Status = DutyStatus.OnDuty, BaseLatitude = 8.5160, BaseLongitude = 123.2835, ContactHotline = string.Empty, ActivePersonnelCount = 10, ShiftSchedule = "12-Hour Roving" }
-            };
-
-            await db.DutyUnits.AddRangeAsync(units);
-            await db.SaveChangesAsync();
-        }
+        await EnsureDefaultFieldUnitsSeededAsync(db);
 
         // Seed Incident Fixtures (Static Map Markers)
         if (!await db.IncidentFixtures.AnyAsync())
@@ -839,5 +799,71 @@ public static class DatabaseSeeder
             await db.DispatchRequests.AddRangeAsync(dispatchRequests);
             await db.SaveChangesAsync();
         }
+    }
+
+    public static List<DutyUnit> CreateDefaultFieldUnits() =>
+    [
+        new DutyUnit
+        {
+            UnitCode = "RHU-ALPHA",
+            UnitName = "RHU Katipunan Emergency Medical Unit Alpha",
+            Agency = ResponderUnitType.RHU,
+            CommanderName = "Dr. Maria Clara Santos",
+            Status = DutyStatus.OnDuty,
+            BaseLatitude = 8.5142,
+            BaseLongitude = 123.2862,
+            ContactHotline = string.Empty,
+            ActivePersonnelCount = 6,
+            ShiftSchedule = "08:00 - 20:00 (Alpha)"
+        },
+        new DutyUnit
+        {
+            UnitCode = "RHU-BRAVO",
+            UnitName = "RHU Katipunan Mobile Trauma Unit Bravo",
+            Agency = ResponderUnitType.RHU,
+            CommanderName = "Dr. Rafael Gomez",
+            Status = DutyStatus.Standby,
+            BaseLatitude = 8.5150,
+            BaseLongitude = 123.2870,
+            ContactHotline = string.Empty,
+            ActivePersonnelCount = 5,
+            ShiftSchedule = "24/7 Standby"
+        },
+        new DutyUnit
+        {
+            UnitCode = "BFP-ENGINE-01",
+            UnitName = "BFP Katipunan Fire Suppression Company 1",
+            Agency = ResponderUnitType.FIRE,
+            CommanderName = "Capt. Gabriel Mendoza",
+            Status = DutyStatus.Standby,
+            BaseLatitude = 8.5128,
+            BaseLongitude = 123.2848,
+            ContactHotline = string.Empty,
+            ActivePersonnelCount = 8,
+            ShiftSchedule = "24/7 Standby"
+        },
+        new DutyUnit
+        {
+            UnitCode = "PNP-SECTOR-01",
+            UnitName = "PNP Katipunan Patrol Sector 1 Tactical Unit",
+            Agency = ResponderUnitType.PNP,
+            CommanderName = "Lt. Col. Arthur Pendelton",
+            Status = DutyStatus.OnDuty,
+            BaseLatitude = 8.5160,
+            BaseLongitude = 123.2835,
+            ContactHotline = string.Empty,
+            ActivePersonnelCount = 10,
+            ShiftSchedule = "12-Hour Roving"
+        }
+    ];
+
+    public static async Task<bool> EnsureDefaultFieldUnitsSeededAsync(AppDbContext? db, CancellationToken ct = default)
+    {
+        if (db is null || await db.DutyUnits.AnyAsync(ct))
+            return false;
+
+        await db.DutyUnits.AddRangeAsync(CreateDefaultFieldUnits(), ct);
+        await db.SaveChangesAsync(ct);
+        return true;
     }
 }

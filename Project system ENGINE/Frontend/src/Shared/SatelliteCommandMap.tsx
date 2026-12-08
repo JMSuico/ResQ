@@ -30,7 +30,8 @@ import {
   Crosshair,
   Map as MapIcon,
   SlidersHorizontal,
-  AlertTriangle
+  AlertTriangle,
+  Phone
 } from 'lucide-react';
 import {
   RADAR_POINTER_CATEGORIES,
@@ -107,6 +108,7 @@ export interface IncidentPinData {
   pointerIconType?: string | null;
   severity?: string;
   ipAddress?: string;
+  reporterContactNumber?: string | null;
   evidenceUrl?: string;
   evidenceImages?: Array<LightboxMediaItem | string>;
   verifiedAt?: string | number | null;
@@ -149,6 +151,7 @@ export interface MapMarker {
   description?: string;
   status?: string;
   ipAddress?: string;
+  reporterContactNumber?: string | null;
   evidenceUrl?: string;
   reportedAt?: string | number | null;
   verifiedAt?: string | number | null;
@@ -283,7 +286,15 @@ const resolveCoordinateStreetAddress = (
 
 const normalizeIncidentForAction = (inc: IncidentPinData): IncidentPinData => {
   const cleanId = normalizeIncidentId(inc.id);
-  return cleanId === inc.id ? inc : { ...inc, id: cleanId };
+  const trimmedContact = inc.reporterContactNumber?.trim() || null;
+  if (cleanId === inc.id && trimmedContact === (inc.reporterContactNumber ?? null)) {
+    return inc;
+  }
+  return {
+    ...inc,
+    id: cleanId,
+    reporterContactNumber: trimmedContact
+  };
 };
 
 const buildFallbackReportItem = (inc: IncidentPinData, displayPlace: string): ReportItem => ({
@@ -317,6 +328,7 @@ const buildFallbackReportItem = (inc: IncidentPinData, displayPlace: string): Re
   aiVerificationStatus: inc.aiVerificationStatus || null,
   closureSummary: inc.closureSummary || null,
   closureApprovalMode: inc.closureApprovalMode || null,
+  reporterContactNumber: inc.reporterContactNumber?.trim() || null,
   taggedColleagues: inc.taggedColleagues || []
 });
 
@@ -873,6 +885,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           ...inc,
           lat,
           lng,
+          reporterContactNumber: inc.reporterContactNumber?.trim() || null,
           place: resolveCoordinateStreetAddress(
             {
               lat,
@@ -920,6 +933,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
             pointerIconType: m.pointerIconType,
             severity: m.severity,
             ipAddress: m.ipAddress,
+            reporterContactNumber: m.reporterContactNumber?.trim() || null,
             evidenceUrl: m.evidenceUrl,
             reportedAt: m.reportedAt ? String(m.reportedAt) : undefined,
             verifiedAt: m.verifiedAt,
@@ -983,6 +997,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
           ...pinOverride,
           dispatchedUnits: mergedDispatchedUnits,
           ipAddress: inc.ipAddress,
+          reporterContactNumber: inc.reporterContactNumber?.trim() || null,
           evidenceUrl: inc.evidenceUrl,
           rawReportedAt: inc.rawReportedAt ?? inc.reportedAt ?? null,
           reportedAt: inc.reportedAt ? formatDateTimeWithSecondsAmPm(inc.reportedAt) : undefined,
@@ -2853,6 +2868,27 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
                   {resolvedActivePointer.lat.toFixed(6)}, {resolvedActivePointer.lng.toFixed(6)}
                 </div>
               </div>
+
+              {!isCivilianViewer && (
+                <div className="col-span-2 p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 text-xs font-mono uppercase text-[#7A4E59] shrink-0">
+                    <Phone className="w-3 h-3 text-[#670626]" />
+                    <span>Contact No.</span>
+                  </div>
+                  {resolvedActivePointer.reporterContactNumber ? (
+                    <a
+                      href={`tel:${resolvedActivePointer.reporterContactNumber.replace(/\s+/g, '')}`}
+                      className="font-mono font-bold text-[#670626] hover:underline truncate text-xs"
+                    >
+                      {resolvedActivePointer.reporterContactNumber}
+                    </a>
+                  ) : (
+                    <span className="font-mono font-semibold text-[#7A4E59] text-xs">
+                      Not provided
+                    </span>
+                  )}
+                </div>
+              )}
 
               <div className="col-span-2 p-2 rounded-xl bg-[#E9D9D0]/60 border border-[#D8C1B5] flex items-start justify-between gap-1.5">
                 <div className="min-w-0">

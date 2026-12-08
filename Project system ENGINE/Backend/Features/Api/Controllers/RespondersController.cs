@@ -1,5 +1,5 @@
 // [Layer: Backend/Api/Controllers]
-// Responsibility: Exposes responder duty roster, tactical status telemetry, PCR vitals, and police blotter.
+// Responsibility: Exposes responder duty roster, tactical status telemetry, and police blotter.
 // DO NOT permit unauthorized agencies to mutate other agencies' duty status.
 
 using Microsoft.AspNetCore.Mvc;
@@ -59,23 +59,9 @@ public class RespondersController(
             : BadRequest(new { message = "Failed to update duty unit status." });
     }
 
-    [HttpPost("pcr")]
-    public async Task<IActionResult> SubmitPcrAsync([FromBody] CreatePcrRequest request, CancellationToken ct) =>
-        IsAuthorizedAgencyOrAdmin(ResponderUnitType.RHU)
-            ? await responderOpsService.SubmitPcrAsync(request, GetCurrentUserId(), ct) is { Success: true, Pcr: { } pcr }
-                ? Ok(new { message = "Patient Care Record stored successfully.", data = pcr })
-                : BadRequest(new { message = "Failed to store Patient Care Record." })
-            : StatusCode(StatusCodes.Status403Forbidden, new { message = "Only RHU Medic responders or LDRRMO Administrators may submit Patient Care Records." });
-
-    [HttpGet("pcr")]
-    public async Task<IActionResult> GetPcrRecordsAsync([FromQuery] Guid? reportId, CancellationToken ct) =>
-        IsAuthorizedResponderOrAdmin()
-            ? Ok(await responderOpsService.GetPcrRecordsAsync(reportId, ct))
-            : StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Responders and LDRRMO Administrators may view Patient Care Records." });
-
     [HttpPost("blotter")]
     public async Task<IActionResult> FileBlotterAsync([FromBody] CreateBlotterRequest request, CancellationToken ct) =>
-        IsAuthorizedAgencyOrAdmin(ResponderUnitType.PNP)
+        await IsAuthorizedAgencyOrAdminAsync(ResponderUnitType.PNP, ct)
             ? await responderOpsService.FileBlotterAsync(request, GetCurrentUserId(), ct) is { Success: true, Blotter: { } blotter }
                 ? Ok(new { message = "Police blotter entry created and cryptographically sealed.", data = blotter })
                 : BadRequest(new { message = "Failed to file police blotter entry." })
@@ -154,10 +140,10 @@ public class RespondersController(
             ? role == UserRole.LDRRMO_Admin || role == UserRole.Responder
             : false;
 
-    private bool IsAuthorizedAgencyOrAdmin(ResponderUnitType requiredAgency) =>
-        HttpContext.Items["UserRole"] is UserRole role
+    private async Task<bool> IsAuthorizedAgencyOrAdminAsync(ResponderUnitType requiredAgency, CancellationToken ct) =>
+        HttpContext?.Items["UserRole"] is UserRole role
         && (role == UserRole.LDRRMO_Admin
-            || (role == UserRole.Responder && HttpContext.Items["UserUnit"] is ResponderUnitType unit && unit == requiredAgency));
+            || (role == UserRole.Responder && await ResolveCallerUnitAsync(ct) == requiredAgency));
 
     private Guid? GetCurrentUserId() =>
         HttpContext.Items["UserId"] is Guid uid ? uid : null;

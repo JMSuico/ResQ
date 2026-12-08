@@ -330,6 +330,62 @@ const captureLiveBurstFrames = async (
   return frames;
 };
 
+const extractAveragedBurstDescriptor = async (
+  primaryFrameUrl: string,
+  burstFrames: readonly string[]
+): Promise<number[]> => {
+  const candidateFrames = Array.from(
+    new Set(
+      [primaryFrameUrl, ...burstFrames]
+        .map((frame) => frame.trim())
+        .filter((frame) => frame.length > 0)
+    )
+  ).slice(0, 3);
+
+  if (candidateFrames.length === 0) {
+    return [];
+  }
+
+  const extractedVectors = await Promise.all(
+    candidateFrames.map((frame) => extractBiometricFeatureVector(frame))
+  );
+
+  const validVectors = extractedVectors.filter((vec) => {
+    if (!Array.isArray(vec) || vec.length !== 128) return false;
+    let normSq = 0;
+    for (let i = 0; i < 128; i++) {
+      const val = vec[i];
+      if (typeof val !== 'number' || !Number.isFinite(val)) return false;
+      normSq += val * val;
+    }
+    return Math.sqrt(normSq) > 1e-6;
+  });
+
+  if (validVectors.length === 0) {
+    return [];
+  }
+
+  const sum = new Array<number>(128).fill(0);
+  for (const vec of validVectors) {
+    for (let i = 0; i < 128; i++) {
+      sum[i] += vec[i];
+    }
+  }
+
+  const count = validVectors.length;
+  const averaged = sum.map((val) => val / count);
+  let normSq = 0;
+  for (let i = 0; i < 128; i++) {
+    normSq += averaged[i] * averaged[i];
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm <= 1e-6) {
+    return [];
+  }
+
+  return averaged.map((val) => Number((val / norm).toFixed(4)));
+};
+
 export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
   isOpen,
   onClose,
@@ -1232,14 +1288,15 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
           const bestFrameUrl = capture640FrameFromVideo(video, snapCanvas);
           triggerNonBlockingRoboflowFaceDetect(bestFrameUrl);
           const capturedOptical = { ...lastOpticalMetricsRef.current };
-          void Promise.all([
-            captureLiveBurstFrames(video, snapCanvas, bestFrameUrl),
-            extractBiometricFeatureVector(bestFrameUrl)
-          ])
-            .then(([burstFrames, vec]) => {
-              if (vec && vec.length === 128) {
+          void captureLiveBurstFrames(video, snapCanvas, bestFrameUrl)
+            .then(async (burstFrames) => {
+              const averagedVector = await extractAveragedBurstDescriptor(bestFrameUrl, burstFrames);
+              return { burstFrames, averagedVector };
+            })
+            .then(({ burstFrames, averagedVector }) => {
+              if (averagedVector.length === 128) {
                 void executeBiometricLogin(
-                  vec,
+                  averagedVector,
                   bestFrameUrl,
                   undefined,
                   burstFrames,
@@ -1593,9 +1650,20 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
 
     triggerNonBlockingRoboflowFaceDetect(dataUrl);
     const burstFrames = await captureLiveBurstFrames(video, snapCanvas, dataUrl);
-    const vector = await extractBiometricFeatureVector(dataUrl);
+    const averagedVector = await extractAveragedBurstDescriptor(dataUrl, burstFrames);
+    if (averagedVector.length !== 128) {
+      hasDispatchedRef.current = false;
+      centeredFrameCountRef.current = 0;
+      scanProgressRef.current = 0;
+      setScanProgress(0);
+      setStage('CAMERA_SCAN');
+      setStatusMessage('Unable to extract a valid 128-D facial descriptor from live frames. Please align your face inside the oval and retry.');
+      setStatusTone('bad');
+      scheduleTickRef.current();
+      return;
+    }
 
-    await executeBiometricLogin(vector, dataUrl, undefined, burstFrames, measuredOptical);
+    await executeBiometricLogin(averagedVector, dataUrl, undefined, burstFrames, measuredOptical);
   };
 
   if (!isOpen) return null;
@@ -1742,11 +1810,11 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
                       ? formatLearningProgressLabel(remainingSeconds)
                       : 'AI Learning finalizing (0:00 remaining) — Please wait up to 1 minute after registration'
                     : trainingStatusUi.label
-                  : 'Roboflow face Workflow + Claude Cached Pose Gallery Ready'}
+                  : 'Biometric Face Verification Ready'}
               </span>
             </div>
-            <div className="flex items-center gap-1.5 text-[11px]">
-              {email.trim().includes('@') && (
+            {email.trim().includes('@') && (
+              <div className="flex items-center gap-1.5 text-[11px]">
                 <button
                   type="button"
                   id="btn-refresh-training-status"
@@ -1757,22 +1825,8 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
                   <RefreshCw className={`w-3 h-3 ${isTrainingRefreshing ? 'animate-spin' : ''}`} />
                   <span>Refresh Status</span>
                 </button>
-              )}
-              {roboflowTelemetry.confidence !== null && (
-                <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-600/40 text-emerald-800 font-bold">
-                  face{' '}
-                  {Math.round(
-                    roboflowTelemetry.confidence <= 1
-                      ? roboflowTelemetry.confidence * 100
-                      : roboflowTelemetry.confidence
-                  )}
-                  %
-                </span>
-              )}
-              <span className="px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D5BEB3] text-[#7D2B3D] font-bold">
-                {roboflowTelemetry.cacheHit ? '15m Cache HIT' : '15m Cache'}
-              </span>
-            </div>
+              </div>
+            )}
           </div>
         </form>
 
@@ -1812,37 +1866,11 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
                       strokeWidth={3}
                       strokeDasharray={facePresence === 'FACE_DETECTED' ? 'none' : '10 6'}
                     />
-                    <rect
-                      x={localFaceBox.x}
-                      y={Math.max(4, localFaceBox.y - 26)}
-                      width={138}
-                      height={22}
-                      rx={5}
-                      fill="#2B0210"
-                      fillOpacity={0.88}
-                    />
-                    <text
-                      x={localFaceBox.x + 8}
-                      y={Math.max(19, localFaceBox.y - 11)}
-                      fill={facePresence === 'FACE_DETECTED' ? '#34d399' : '#7dd3fc'}
-                      fontSize={13}
-                      fontWeight="bold"
-                      fontFamily="monospace"
-                    >
-                      {`face ${Math.round(
-                        (localFaceBox.confidence <= 1
-                          ? localFaceBox.confidence * 100
-                          : localFaceBox.confidence)
-                      )}%`}
-                    </text>
                   </g>
                 )}
 
                 {roboflowPredictions.map((pred, idx) => {
                   const mapped = mapRoboflowFaceToSvg(pred, true);
-                  const confPct = Math.round(
-                    pred.confidence <= 1 ? pred.confidence * 100 : pred.confidence
-                  );
                   return (
                     <g key={`rf-login-face-${idx}`}>
                       <rect
@@ -1855,25 +1883,6 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
                         stroke="#fbbf24"
                         strokeWidth={3}
                       />
-                      <rect
-                        x={mapped.x}
-                        y={Math.min(452, mapped.y + mapped.height + 4)}
-                        width={162}
-                        height={22}
-                        rx={5}
-                        fill="#451a03"
-                        fillOpacity={0.92}
-                      />
-                      <text
-                        x={mapped.x + 8}
-                        y={Math.min(467, mapped.y + mapped.height + 19)}
-                        fill="#fde68a"
-                        fontSize={13}
-                        fontWeight="bold"
-                        fontFamily="monospace"
-                      >
-                        {`${pred.className || 'face'} ${confPct}% (RF)`}
-                      </text>
                     </g>
                   );
                 })}

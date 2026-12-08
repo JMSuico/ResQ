@@ -17,7 +17,6 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<Settings> Settings => Set<Settings>();
     public DbSet<AlertReadState> AlertReadStates => Set<AlertReadState>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
-    public DbSet<PatientCareRecord> PatientCareRecords => Set<PatientCareRecord>();
     public DbSet<PoliceBlotterEntry> PoliceBlotterEntries => Set<PoliceBlotterEntry>();
     public DbSet<IdentityVerificationRecord> IdentityVerificationRecords => Set<IdentityVerificationRecord>();
     public DbSet<BiometricEnrollment> BiometricEnrollments => Set<BiometricEnrollment>();
@@ -131,14 +130,6 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         modelBuilder.Entity<AuditLog>(entity =>
         {
             entity.HasIndex(a => a.Timestamp);
-        });
-
-        // PatientCareRecord index
-        modelBuilder.Entity<PatientCareRecord>(entity =>
-        {
-            entity.HasIndex(p => p.PcrReference).IsUnique();
-            entity.HasIndex(p => p.ReportId);
-            entity.HasIndex(p => p.CreatedAt);
         });
 
         // PoliceBlotterEntry index

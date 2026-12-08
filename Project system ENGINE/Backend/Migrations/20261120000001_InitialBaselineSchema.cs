@@ -94,39 +94,6 @@ namespace Backend.Migrations
                 });
 
             migrationBuilder.CreateTable(
-                name: "PatientCareRecords",
-                columns: table => new
-                {
-                    Id = table.Column<Guid>(nullable: false),
-                    PcrReference = table.Column<string>(maxLength: 50, nullable: false),
-                    ReportId = table.Column<Guid>(nullable: true),
-                    ResponderUserId = table.Column<Guid>(nullable: true),
-                    MedicName = table.Column<string>(maxLength: 120, nullable: false),
-                    UnitCode = table.Column<string>(maxLength: 50, nullable: false),
-                    PatientName = table.Column<string>(maxLength: 120, nullable: false),
-                    Age = table.Column<int>(nullable: false),
-                    Gender = table.Column<string>(maxLength: 20, nullable: false),
-                    WeightKg = table.Column<double>(nullable: false),
-                    LevelOfConsciousness = table.Column<string>(maxLength: 50, nullable: false),
-                    BloodPressureSystolic = table.Column<int>(nullable: false),
-                    BloodPressureDiastolic = table.Column<int>(nullable: false),
-                    HeartRateBpm = table.Column<int>(nullable: false),
-                    RespiratoryRate = table.Column<int>(nullable: false),
-                    SpO2Percent = table.Column<int>(nullable: false),
-                    BloodGlucoseMgDl = table.Column<int>(nullable: false),
-                    TemperatureCelsius = table.Column<double>(nullable: false),
-                    InterventionsJson = table.Column<string>(nullable: false),
-                    AnatomicalInjuriesJson = table.Column<string>(nullable: false),
-                    ChiefComplaint = table.Column<string>(maxLength: 500, nullable: false),
-                    Narrative = table.Column<string>(nullable: false),
-                    CreatedAt = table.Column<DateTime>(nullable: false)
-                },
-                constraints: table =>
-                {
-                    table.PrimaryKey("PK_PatientCareRecords", x => x.Id);
-                });
-
-            migrationBuilder.CreateTable(
                 name: "PoliceBlotterEntries",
                 columns: table => new
                 {
@@ -567,22 +534,6 @@ namespace Backend.Migrations
                 column: "AttemptedAtUtc");
 
             migrationBuilder.CreateIndex(
-                name: "IX_PatientCareRecords_CreatedAt",
-                table: "PatientCareRecords",
-                column: "CreatedAt");
-
-            migrationBuilder.CreateIndex(
-                name: "IX_PatientCareRecords_PcrReference",
-                table: "PatientCareRecords",
-                column: "PcrReference",
-                unique: true);
-
-            migrationBuilder.CreateIndex(
-                name: "IX_PatientCareRecords_ReportId",
-                table: "PatientCareRecords",
-                column: "ReportId");
-
-            migrationBuilder.CreateIndex(
                 name: "IX_PoliceBlotterEntries_BlotterNumber",
                 table: "PoliceBlotterEntries",
                 column: "BlotterNumber",
@@ -731,7 +682,6 @@ namespace Backend.Migrations
             migrationBuilder.DropTable(name: "IdentityVerificationRecords");
             migrationBuilder.DropTable(name: "IncidentFixtures");
             migrationBuilder.DropTable(name: "LoginAttempts");
-            migrationBuilder.DropTable(name: "PatientCareRecords");
             migrationBuilder.DropTable(name: "PoliceBlotterEntries");
             migrationBuilder.DropTable(name: "Reports");
             migrationBuilder.DropTable(name: "Sessions");

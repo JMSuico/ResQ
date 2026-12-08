@@ -18,7 +18,6 @@ export * from './SatelliteCommandMap';
 export * from './Charts';
 export * from './TableCardToggle';
 export * from './ToggleDrawerSidebarMenu';
-export * from './PatientCareRecordModal';
 export * from './PoliceBlotterModal';
 export * from './BackupOptionsModal';
 export * from './ColleagueMentionPicker';

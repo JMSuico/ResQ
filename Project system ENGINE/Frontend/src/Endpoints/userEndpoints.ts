@@ -41,6 +41,11 @@ export interface UserDetail extends UserSummary {
   emergencyContactName?: string;
   emergencyContactPhone?: string;
   emergencyContactRelationship?: string;
+  secondaryContactName?: string;
+  secondaryContactPhone?: string;
+  allergies?: string;
+  medicalConditions?: string;
+  isOrganDonor?: boolean;
   validIdType?: string;
   idCapturePath?: string;
   faceCapturePath?: string;

@@ -1866,6 +1866,287 @@ public class PerformChallengeAndRegressionTests
         Assert.Contains("pending", pendingEval.FailureReason, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task AuthService_RegisterWithPoseFrames_CreatesReadyBiometricEnrollmentImmediately()
+    {
+        using var db = CreateInMemoryDbContext();
+        var authService = new AuthService(
+            new UserRepository(db),
+            new SessionRepository(db),
+            new AuditLogRepository(db),
+            db: db);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"resq_poseimm_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string poseFrames = JsonSerializer.Serialize(new
+            {
+                bestFrames = new Dictionary<string, string> { ["CENTER"] = TinyPngDataUrl }
+            });
+            var request = new RegisterRequest(
+                Email: "poseimm.rhu@resqtrack.gov.ph",
+                Password: "StrongPassword123!@#",
+                FullName: "Rhu Art Medic",
+                ConfirmPassword: "StrongPassword123!@#",
+                DisplayName: "rhu_art",
+                GovernmentIdType: "drivers",
+                Role: UserRole.Responder,
+                Unit: ResponderUnitType.RHU,
+                ConsentAccepted: true,
+                IdCaptureDataUrl: TinyPngDataUrl,
+                IdBackCaptureDataUrl: TinyPngDataUrl,
+                FaceCaptureDataUrl: TinyPngDataUrl,
+                PoseFramesJson: poseFrames,
+                MinImageDimension: 1);
+
+            var (success, error, statusCode, _, user, response) = await authService.RegisterWithDetailsAsync(request, tempDir);
+
+            Assert.True(success, error);
+            Assert.Equal(201, statusCode);
+            Assert.NotNull(user);
+            Assert.NotNull(response);
+            Assert.Equal("READY", response!.BiometricTrainingStatus);
+            Assert.True(response.TrainedFrameCount >= 1);
+
+            BiometricEnrollment enrollment = await db.BiometricEnrollments
+                .AsNoTracking()
+                .FirstAsync(b => b.UserId == user!.Id);
+            Assert.Equal("ACTIVE", enrollment.EnrollmentStatus);
+            Assert.Equal("READY", enrollment.TrainingStatus);
+            Assert.NotNull(enrollment.PoseFramesJson);
+            Assert.Contains("CENTER", enrollment.PoseFramesJson!, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MultiLayerBiometricLoginStrategy_LegacyUserWithoutEnrollmentRow_UsesSavedFaceCapturePathFallbackSafely()
+    {
+        using var db = CreateInMemoryDbContext();
+        string tempDir = Path.Combine(Path.GetTempPath(), $"resq_facefallback_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string savedFacePath = Path.Combine(tempDir, "rhu_art_face.png");
+        try
+        {
+            byte[] pngBytes = Convert.FromBase64String(TinyPngDataUrl["data:image/png;base64,".Length..]);
+            await File.WriteAllBytesAsync(savedFacePath, pngBytes);
+
+            User legacyUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.RHU, "legacy.face@resqtrack.gov.ph");
+            legacyUser.FaceCapturePath = savedFacePath;
+            User missingFileUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.RHU, "missing.face@resqtrack.gov.ph");
+            missingFileUser.FaceCapturePath = Path.Combine(tempDir, "nonexistent_face.png");
+            await db.SaveChangesAsync();
+
+            Assert.Equal(0, await db.BiometricEnrollments.CountAsync());
+
+            var strategy = new MultiLayerBiometricLoginStrategy(db);
+
+            BiometricMultiLayerEvaluationResult fallbackEval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+            {
+                Email = legacyUser.Email,
+                LiveDescriptorVector = CreateNormalized128DVector(seed: 31),
+                LiveCaptureBase64 = TinyPngDataUrl,
+                LivenessScore = 0.96,
+                PortalOrigin = "ResponderCivilian"
+            });
+
+            BiometricLoginLayerResultDto fallbackLayer3 = fallbackEval.Layers.Single(l => l.LayerCode == "DATABASE_TRAINED_KNOWLEDGE_LOOKUP");
+            Assert.True(fallbackLayer3.Passed, fallbackLayer3.Detail);
+
+            BiometricMultiLayerEvaluationResult missingEval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+            {
+                Email = missingFileUser.Email,
+                LiveDescriptorVector = CreateNormalized128DVector(seed: 31),
+                LiveCaptureBase64 = TinyPngDataUrl,
+                LivenessScore = 0.96,
+                PortalOrigin = "ResponderCivilian"
+            });
+
+            BiometricLoginLayerResultDto missingLayer3 = missingEval.Layers.Single(l => l.LayerCode == "DATABASE_TRAINED_KNOWLEDGE_LOOKUP");
+            Assert.False(missingLayer3.Passed);
+            Assert.Contains("No active biometric enrollment found", missingEval.FailureReason, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RespondersService_GetRosterAsync_AutoSeedsDefaultFieldUnitsWhenDutyUnitsEmpty()
+    {
+        using var db = CreateInMemoryDbContext();
+        Assert.Equal(0, await db.DutyUnits.CountAsync());
+
+        var respondersService = new RespondersService(
+            new DutyUnitRepository(db),
+            new IncidentFixtureRepository(db),
+            new AuditLogRepository(db),
+            db);
+
+        List<DutyUnitResponse> roster = await respondersService.GetRosterAsync(null, CancellationToken.None);
+
+        Assert.Equal(4, roster.Count);
+        Assert.Contains(roster, u => u.Agency == ResponderUnitType.RHU);
+        Assert.Contains(roster, u => u.Agency == ResponderUnitType.FIRE);
+        Assert.Contains(roster, u => u.Agency == ResponderUnitType.PNP);
+        Assert.DoesNotContain(roster, u => u.Agency == ResponderUnitType.None);
+        Assert.Equal(4, await db.DutyUnits.CountAsync());
+    }
+
+    [Fact]
+    public async Task ReportService_CreateReportAsync_PreservesOptionalReporterContactNumberForRespondersAndAdmin()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.contact@resqtrack.gov.ph");
+        string uploadsRoot = Path.Combine(Path.GetTempPath(), $"resq_contact_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(uploadsRoot);
+        try
+        {
+            ReportService service = CreateReportService(db, visionStrategy: new FlamingCarMultiAgencyVisionStrategy());
+            CreateReportRequest request = new(
+                Title: "Highway collision with optional phone",
+                Note: "Civilian shared mobile number for callback",
+                Category: IncidentCategory.VehicularAccident,
+                Severity: IncidentSeverity.High,
+                Latitude: 8.510423,
+                Longitude: 123.280023,
+                GpsAccuracyMeters: 5.0,
+                IsHardwareGeolocated: true,
+                IsBlurry: false,
+                RequiresManualVerification: false,
+                LocationLabel: "Katipunan Highway",
+                ImageDataUrl: TinyPngDataUrl,
+                ReporterContactNumber: "09171234567",
+                RequestedResponderAgencies: ["PNP", "RHU"],
+                VisibilityScope: ResponderVisibilityScope.PnpAndMedic);
+
+            ReportResponse created = await service.CreateReportAsync(civilian.Id, request, uploadsRoot, CancellationToken.None);
+            Assert.Equal("09171234567", created.ReporterContactNumber);
+
+            List<ReportResponse> adminReports = await service.GetAllReportsAsync(CancellationToken.None);
+            ReportResponse adminReport = Assert.Single(adminReports);
+            Assert.Equal("09171234567", adminReport.ReporterContactNumber);
+
+            List<ReportResponse> pnpReports = await service.GetScopedReportsForResponderAsync(ResponderUnitType.PNP, CancellationToken.None);
+            ReportResponse responderReport = Assert.Single(pnpReports);
+            Assert.Equal("09171234567", responderReport.ReporterContactNumber);
+        }
+        finally
+        {
+            if (Directory.Exists(uploadsRoot))
+            {
+                Directory.Delete(uploadsRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MultiLayerBiometricLoginStrategy_HybridBorderlineLighting_UsesStrongCosineFallbackWhileBlockingSpoofAndDifferentPerson()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.hybrid.biometric@resqtrack.gov.ph");
+        float[] enrolledVector = CreateNormalized128DVector(seed: 42);
+        string poseFramesJson = JsonSerializer.Serialize(new[]
+        {
+            new { pose = "CENTER", imageDataUrl = TinyPngDataUrl }
+        });
+
+        db.BiometricEnrollments.Add(new BiometricEnrollment
+        {
+            UserId = civilian.Id,
+            EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(ToFloatBytes(enrolledVector)),
+            PoseFramesJson = poseFramesJson,
+            EnrollmentStatus = "ACTIVE",
+            TrainingStatus = "READY",
+            TrainingStartedAtUtc = DateTime.UtcNow.AddSeconds(-5),
+            TrainingCompletedAtUtc = DateTime.UtcNow,
+            TrainedFrameCount = 1
+        });
+        await db.SaveChangesAsync();
+
+        var borderlineLightingStrategy = new MultiLayerBiometricLoginStrategy(
+            db,
+            claudeBiometricStrategy: new StubClaudeBiometricStrategy(
+                new ClaudeBiometricIdentityResult(
+                    SamePerson: false,
+                    IsLiveHuman: true,
+                    Similarity: 0.62,
+                    ModelUsed: "claude-haiku-4-5",
+                    Reason: "Glare across cheek lighting")));
+
+        BiometricMultiLayerEvaluationResult lightingEval = await borderlineLightingStrategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = civilian.Email,
+            LiveDescriptorVector = enrolledVector,
+            LiveCaptureBase64 = TinyPngDataUrl,
+            LivenessScore = 0.96,
+            PortalOrigin = "ResponderCivilian"
+        });
+        Assert.True(lightingEval.IsValidated, lightingEval.FailureReason);
+
+        var spoofStrategy = new MultiLayerBiometricLoginStrategy(
+            db,
+            claudeBiometricStrategy: new StubClaudeBiometricStrategy(
+                new ClaudeBiometricIdentityResult(
+                    SamePerson: false,
+                    IsLiveHuman: false,
+                    Similarity: 0.90,
+                    ModelUsed: "claude-haiku-4-5",
+                    Reason: "Screen bezel reflection detected",
+                    ErrorCode: "LIVENESS_SPOOF_REJECTED")));
+
+        BiometricMultiLayerEvaluationResult spoofEval = await spoofStrategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = civilian.Email,
+            LiveDescriptorVector = enrolledVector,
+            LiveCaptureBase64 = TinyPngDataUrl,
+            LivenessScore = 0.96,
+            PortalOrigin = "ResponderCivilian"
+        });
+        Assert.False(spoofEval.IsValidated);
+
+        var impostorStrategy = new MultiLayerBiometricLoginStrategy(
+            db,
+            claudeBiometricStrategy: new StubClaudeBiometricStrategy(
+                new ClaudeBiometricIdentityResult(
+                    SamePerson: false,
+                    IsLiveHuman: true,
+                    Similarity: 0.15,
+                    ModelUsed: "claude-haiku-4-5",
+                    Reason: "Different facial bone structure")));
+
+        BiometricMultiLayerEvaluationResult impostorEval = await impostorStrategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = civilian.Email,
+            LiveDescriptorVector = enrolledVector,
+            LiveCaptureBase64 = TinyPngDataUrl,
+            LivenessScore = 0.96,
+            PortalOrigin = "ResponderCivilian"
+        });
+        Assert.False(impostorEval.IsValidated);
+    }
+
+    private sealed class StubClaudeBiometricStrategy(ClaudeBiometricIdentityResult result) : IClaudeBiometricIdentityStrategy
+    {
+        public bool IsConfigured => true;
+
+        public Task<ClaudeBiometricIdentityResult> VerifyLiveAgainstCachedPosesAsync(
+            ClaudeBiometricIdentityInput input,
+            CancellationToken ct = default) =>
+            Task.FromResult(result);
+    }
+
     private sealed class FlamingCarMultiAgencyVisionStrategy : IIncidentSceneAiAnalysisStrategy
     {
         public Task<IncidentImageAiAnalysisResponseDto> AnalyzeAsync(

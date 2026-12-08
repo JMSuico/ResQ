@@ -68,7 +68,8 @@ import {
   Video,
   Timer,
   Upload,
-  Plus
+  Plus,
+  Phone
 } from 'lucide-react';
 
 export interface EvidenceMediaItem {
@@ -745,8 +746,9 @@ export const UnitIncidentsFeed: React.FC = () => {
         const titleMatch = inc.title?.toLowerCase().includes(q);
         const locMatch = inc.locationLabel?.toLowerCase().includes(q);
         const reporterMatch = inc.reporterName?.toLowerCase().includes(q);
+        const contactMatch = inc.reporterContactNumber?.toLowerCase().includes(q);
         const catMatch = inc.category?.toLowerCase().includes(q);
-        if (!refMatch && !titleMatch && !locMatch && !reporterMatch && !catMatch) {
+        if (!refMatch && !titleMatch && !locMatch && !reporterMatch && !contactMatch && !catMatch) {
           return false;
         }
       }
@@ -1182,6 +1184,17 @@ export const UnitIncidentsFeed: React.FC = () => {
                         <span>{inc.reporterName || 'Civilian'}</span>
                       </span>
 
+                      {inc.reporterContactNumber?.trim() && (
+                        <a
+                          href={`tel:${inc.reporterContactNumber.trim().replace(/\s+/g, '')}`}
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-1.5 text-[#670626] font-bold hover:underline"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-[#A83B4D]" />
+                          <span>Contact No.: {inc.reporterContactNumber.trim()}</span>
+                        </a>
+                      )}
+
                       <span
                         className="text-[#7A4E59] inline-flex items-center gap-1.5"
                         title={formatExactTimestampWithSeconds(inc.createdAt)}
@@ -1318,8 +1331,14 @@ export const UnitIncidentsFeed: React.FC = () => {
                     <td className="p-4 text-[#2B010E] font-sans font-bold">
                       <div className="flex flex-col gap-1">
                         <span>{inc.title}</span>
-                        <div>
+                        <div className="flex flex-wrap items-center gap-2">
                           <IncidentPointerBadge incident={inc} />
+                          {inc.reporterContactNumber?.trim() && (
+                            <span className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[#670626]">
+                              <Phone className="w-3 h-3 text-[#A83B4D]" />
+                              <span>Contact No.: {inc.reporterContactNumber.trim()}</span>
+                            </span>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -1623,6 +1642,22 @@ export const UnitIncidentsFeed: React.FC = () => {
                   </span>
                   <span>
                     Reporter: <strong className="text-[#2B010E]">{selectedDetailIncident.reporterName}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                    <Phone className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
+                    <span>
+                      Contact No.:{' '}
+                      {selectedDetailIncident.reporterContactNumber?.trim() ? (
+                        <a
+                          href={`tel:${selectedDetailIncident.reporterContactNumber.trim().replace(/\s+/g, '')}`}
+                          className="font-bold text-[#670626] hover:underline"
+                        >
+                          {selectedDetailIncident.reporterContactNumber.trim()}
+                        </a>
+                      ) : (
+                        <strong className="text-[#7A4E59]">Not provided</strong>
+                      )}
+                    </span>
                   </span>
                 </div>
               </div>

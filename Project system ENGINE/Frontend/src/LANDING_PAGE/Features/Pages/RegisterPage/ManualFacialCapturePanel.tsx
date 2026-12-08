@@ -151,12 +151,142 @@ interface CachedTrainedPackage {
   readonly descriptorVector: number[];
   readonly vectorNorm: number;
   readonly hasTrackedRealFace: boolean;
+  readonly localGeometricSignatureJson: string;
   readonly geometricSignatureJson: string;
   readonly poseFramesJson: string;
   readonly aiBiometricStrategyName: string;
   readonly geometryAnalysis?: ClaudeFacialGeometryAnalysisResult;
   readonly includesRemoteFaceToId: boolean;
 }
+
+const parseGeometricSignatureObject = (raw?: string | null): Record<string, unknown> | null => {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '{}') return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const readNonEmptyStringField = (
+  obj: Record<string, unknown> | null,
+  keys: readonly string[]
+): string | undefined => {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return undefined;
+};
+
+const mergeGeometricSignatureWithServerVerification = (
+  localSigJson: string,
+  analysis?: ClaudeFacialGeometryAnalysisResult,
+  verificationToken?: string | null,
+  fallbackSigJson?: string
+): string => {
+  const localObj =
+    parseGeometricSignatureObject(localSigJson) ??
+    parseGeometricSignatureObject(fallbackSigJson) ??
+    {};
+  const serverObj = parseGeometricSignatureObject(analysis?.geometricSignatureJson);
+
+  // Start from client's true measured ratios and landmarks; never let server placeholders overwrite them
+  const merged: Record<string, unknown> = {
+    ...localObj
+  };
+
+  const providerUsed =
+    readNonEmptyStringField(serverObj, ['providerUsed', 'ProviderUsed']) ??
+    (typeof analysis?.providerUsed === 'string' && analysis.providerUsed.trim().length > 0
+      ? analysis.providerUsed.trim()
+      : undefined);
+  if (providerUsed) {
+    merged.providerUsed = providerUsed;
+  }
+
+  const serverLiveness = serverObj?.livenessConfidence ?? serverObj?.LivenessConfidence;
+  const livenessConfidence =
+    typeof serverLiveness === 'number' && Number.isFinite(serverLiveness)
+      ? serverLiveness
+      : typeof analysis?.livenessConfidence === 'number' &&
+        Number.isFinite(analysis.livenessConfidence) &&
+        analysis.livenessConfidence > 0
+      ? analysis.livenessConfidence
+      : undefined;
+  if (livenessConfidence !== undefined) {
+    merged.livenessConfidence = livenessConfidence;
+  }
+
+  const resolvedValidationToken =
+    (typeof verificationToken === 'string' && verificationToken.trim().length > 0
+      ? verificationToken.trim()
+      : undefined) ??
+    readNonEmptyStringField(serverObj, [
+      'validationToken',
+      'ValidationToken',
+      'facialVerificationToken',
+      'FacialVerificationToken'
+    ]) ??
+    (typeof analysis?.facialVerificationToken === 'string' &&
+    analysis.facialVerificationToken.trim().length > 0
+      ? analysis.facialVerificationToken.trim()
+      : undefined);
+  if (resolvedValidationToken) {
+    merged.validationToken = resolvedValidationToken;
+  }
+
+  const evaluatedAtUtc =
+    readNonEmptyStringField(serverObj, ['evaluatedAtUtc', 'EvaluatedAtUtc']) ??
+    readNonEmptyStringField(localObj, ['evaluatedAtUtc', 'EvaluatedAtUtc']);
+  if (evaluatedAtUtc) {
+    merged.evaluatedAtUtc = evaluatedAtUtc;
+  }
+
+  const geometricPatternHash =
+    readNonEmptyStringField(serverObj, ['geometricPatternHash', 'GeometricPatternHash']) ??
+    (typeof analysis?.geometricPatternHash === 'string' &&
+    analysis.geometricPatternHash.trim().length > 0
+      ? analysis.geometricPatternHash.trim()
+      : undefined);
+  if (geometricPatternHash) {
+    merged.geometricPatternHash = geometricPatternHash;
+  }
+
+  // Explicitly retain client-measured anthropometricRatios, ratios, and landmark metrics
+  if (localObj.anthropometricRatios && typeof localObj.anthropometricRatios === 'object') {
+    merged.anthropometricRatios = localObj.anthropometricRatios;
+  }
+  const clientMeasuredKeys: readonly string[] = [
+    'interOcularRatio',
+    'nasalBridgeRatio',
+    'nasalBridgeVerticalRatio',
+    'jawSymmetryIndex',
+    'ovalCenteringScore',
+    'ovalCenterAlignment',
+    'alignmentScore',
+    'landmarks',
+    'landmarkMetrics'
+  ];
+  for (const key of clientMeasuredKeys) {
+    if (localObj[key] !== undefined) {
+      merged[key] = localObj[key];
+    }
+  }
+
+  return Object.keys(merged).length > 0
+    ? JSON.stringify(merged)
+    : localSigJson || fallbackSigJson || '{}';
+};
 
 interface PoseGuideConfig {
   id: BiometricPose;
@@ -1354,6 +1484,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
       descriptorVector: number[];
       vectorNorm: number;
       hasTrackedRealFace: boolean;
+      localGeometricSignatureJson: string;
       geometricSignatureJson: string;
       poseFramesJson: string;
       aiBiometricStrategyName: string;
@@ -1466,8 +1597,20 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         }
       );
 
+      const resolvedDescriptorVector =
+        trainedProfile.descriptorVector.length === 128
+          ? trainedProfile.descriptorVector
+          : knowledgePkg.descriptorVector128D;
+
+      const mergedGeometricSignatureJson = mergeGeometricSignatureWithServerVerification(
+        localGeometricSignatureJson,
+        knowledgePkg.geometryAnalysis,
+        knowledgePkg.geometryAnalysis?.facialVerificationToken,
+        knowledgePkg.geometricSignatureJson
+      );
+
       setTrainedVectorNorm(vectorNorm);
-      setTrainedGeometricSignatureJson(knowledgePkg.geometricSignatureJson);
+      setTrainedGeometricSignatureJson(mergedGeometricSignatureJson);
       setTrainedPoseFramesJson(knowledgePkg.poseFramesJson);
 
       if (options?.callRemoteFaceToId) {
@@ -1507,10 +1650,11 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
       const nextPkg: CachedTrainedPackage = {
         signature: currentSignature,
         idBindingKey: currentIdBindingKey,
-        descriptorVector: knowledgePkg.descriptorVector128D,
+        descriptorVector: resolvedDescriptorVector,
         vectorNorm,
         hasTrackedRealFace: trainedProfile.hasTrackedRealFace,
-        geometricSignatureJson: knowledgePkg.geometricSignatureJson,
+        localGeometricSignatureJson,
+        geometricSignatureJson: mergedGeometricSignatureJson,
         poseFramesJson: knowledgePkg.poseFramesJson,
         aiBiometricStrategyName: knowledgePkg.strategyName,
         geometryAnalysis: knowledgePkg.geometryAnalysis,
@@ -1587,6 +1731,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         claudePkg: {
           descriptorVector: number[];
           hasTrackedRealFace: boolean;
+          localGeometricSignatureJson?: string;
           geometricSignatureJson: string;
           poseFramesJson: string;
           aiBiometricStrategyName: string;
@@ -1611,10 +1756,17 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
         const resolvedDescriptorVector =
           claudePkg.descriptorVector.length === 128 ? claudePkg.descriptorVector : undefined;
 
-        const finalGeometricSignatureJson =
-          claudePkg.geometryAnalysis?.geometricSignatureJson ||
+        const baseLocalGeometricSignatureJson =
+          claudePkg.localGeometricSignatureJson ||
           claudePkg.geometricSignatureJson ||
           trainedGeometricSignatureJson;
+
+        const finalGeometricSignatureJson = mergeGeometricSignatureWithServerVerification(
+          baseLocalGeometricSignatureJson,
+          claudePkg.geometryAnalysis,
+          verificationOutcome.facialVerificationToken,
+          trainedGeometricSignatureJson
+        );
         const finalPoseFramesJson = claudePkg.poseFramesJson || trainedPoseFramesJson;
 
         const metadata: FacialCaptureMetadata = {
@@ -1995,7 +2147,7 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
             </div>
           </div>
           <p className="text-[11.5px] font-sans text-[#7D2B3D] m-0">
-            Up to 3 sharpest 640x480 frames per pose (oval, forward, right, left, blink) are packaged for 5-minute AI enrollment study upon registration.
+            Up to 3 sharpest 640x480 frames per pose (oval, forward, right, left, blink) are packaged for instant AI biometric enrollment and 1-minute background refinement upon registration.
           </p>
         </div>
       </div>
