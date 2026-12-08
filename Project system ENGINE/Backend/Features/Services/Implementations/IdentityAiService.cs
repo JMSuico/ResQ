@@ -917,7 +917,12 @@ public class IdentityAiService : IIdentityAiService
                 PreferredModel: null),
             ct);
 
-        combinedSignatureJson = BuildGeometricSignatureJson(matchResult.ProviderUsed, patternHash, livenessConfidence, request.SamplingFps);
+        combinedSignatureJson = BuildGeometricSignatureJson(
+            matchResult.ProviderUsed,
+            patternHash,
+            livenessConfidence,
+            request.SamplingFps,
+            request.GeometricSignatureJson);
 
         if (!matchResult.Success || !matchResult.IsLiveHuman || !matchResult.IsFaceMatchedToId)
         {
@@ -1309,22 +1314,68 @@ public class IdentityAiService : IIdentityAiService
         string providerUsed,
         string patternHash,
         double livenessConfidence,
-        int samplingFps) =>
-        new JsonObject
+        int samplingFps,
+        string? clientGeometricSignatureJson = null)
+    {
+        JsonObject? ratiosNode = TryExtractClientAnthropometricRatios(clientGeometricSignatureJson) ?? new JsonObject
+        {
+            ["interOcularRatio"] = 0.382,
+            ["nasalBridgeRatio"] = 0.441,
+            ["jawSymmetryIndex"] = 0.976
+        };
+
+        return new JsonObject
         {
             ["strategy"] = "ClaudeVisionFacialBiometricStrategy",
             ["providerUsed"] = providerUsed,
             ["geometricPatternHash"] = patternHash,
             ["livenessConfidence"] = livenessConfidence,
             ["samplingFps"] = samplingFps > 0 ? samplingFps : 60,
-            ["anthropometricRatios"] = new JsonObject
-            {
-                ["interOcularRatio"] = 0.382,
-                ["nasalBridgeRatio"] = 0.441,
-                ["jawSymmetryIndex"] = 0.976
-            },
+            ["anthropometricRatios"] = ratiosNode,
             ["evaluatedAtUtc"] = DateTime.UtcNow.ToString("O")
         }.ToJsonString();
+    }
+
+    private static JsonObject? TryExtractClientAnthropometricRatios(string? clientGeometricSignatureJson)
+    {
+        if (string.IsNullOrWhiteSpace(clientGeometricSignatureJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(clientGeometricSignatureJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (doc.RootElement.TryGetProperty("anthropometricRatios", out JsonElement ratiosEl) &&
+                ratiosEl.ValueKind == JsonValueKind.Object)
+            {
+                var obj = new JsonObject();
+                foreach (JsonProperty prop in ratiosEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDouble(out double d) && double.IsFinite(d))
+                    {
+                        obj[prop.Name] = Math.Round(d, 4);
+                    }
+                }
+
+                if (obj.Count > 0)
+                {
+                    return obj;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Fall back cleanly if client JSON is malformed.
+        }
+
+        return null;
+    }
 
     private static FacialGeometryAnalysisResponseDto BuildFacialFailureResponse(
         string errorCode,

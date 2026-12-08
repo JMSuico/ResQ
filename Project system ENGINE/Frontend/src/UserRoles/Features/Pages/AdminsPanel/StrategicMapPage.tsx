@@ -22,7 +22,8 @@ import {
   Flame,
   HeartPulse,
   Minimize2,
-  User
+  User,
+  Phone
 } from 'lucide-react';
 import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
 import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
@@ -281,6 +282,8 @@ export const StrategicMapPage: FC = () => {
         type: 'incident' as const,
         category: rep.category,
         severity: rep.severity,
+        ipAddress: rep.submittedIpAddress || undefined,
+        reporterContactNumber: rep.reporterContactNumber?.trim() || null,
         evidenceUrl: rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : undefined,
         verifiedAt: rep.verifiedAt,
         resolvedAt: rep.resolvedAt,
@@ -568,6 +571,12 @@ export const StrategicMapPage: FC = () => {
                   Number(selectedIncident.currentLongitude ?? selectedIncident.longitude)
                 )}
               </p>
+              {selectedIncident.reporterContactNumber?.trim() && (
+                <p className="text-xs font-mono text-[#670626] font-bold flex items-center gap-1.5 mt-1">
+                  <Phone className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
+                  Contact: {selectedIncident.reporterContactNumber.trim()}
+                </p>
+              )}
               <div className="mt-2.5 pt-2.5 border-t border-[#670626]/15 flex items-center justify-between font-mono text-xs">
                 <span className="text-[#A83B4D]">Severity:</span>
                 <span className={`px-2 py-0.5 rounded font-bold uppercase ${resolveSeverityBadgeClasses(selectedIncident.severity)}`}>

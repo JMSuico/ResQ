@@ -1,5 +1,5 @@
 // [Layer: Backend/Api/DTOs]
-// Responsibility: Encapsulates incoming requests and responses for responder operational telemetry, roster, PCR, and blotter.
+// Responsibility: Encapsulates incoming requests and responses for responder operational telemetry, roster, and blotter.
 // DO NOT expose raw internal database entities across these contracts.
 
 using System.ComponentModel.DataAnnotations;
@@ -11,54 +11,6 @@ public record UpdateDutyStatusRequest(
     [Required] DutyStatus Status,
     Guid? UnitId = null,
     string? UnitCode = null
-);
-
-public record CreatePcrRequest(
-    Guid? ReportId,
-    [Required(ErrorMessage = "Patient name is required."), MaxLength(120)] string PatientName,
-    [Range(0, 150, ErrorMessage = "Age must be between 0 and 150.")] int Age,
-    [Required(ErrorMessage = "Gender is required."), MaxLength(20)] string Gender,
-    [Range(0.0, 500.0)] double WeightKg,
-    [Required(ErrorMessage = "Level of consciousness is required."), MaxLength(50)] string LevelOfConsciousness,
-    int BloodPressureSystolic,
-    int BloodPressureDiastolic,
-    int HeartRateBpm,
-    int RespiratoryRate,
-    int SpO2Percent,
-    int BloodGlucoseMgDl,
-    double TemperatureCelsius,
-    List<string>? Interventions,
-    List<string>? AnatomicalInjuries,
-    [MaxLength(500)] string? ChiefComplaint,
-    [MaxLength(2000)] string? Narrative,
-    [MaxLength(120)] string? MedicName,
-    [MaxLength(50)] string? UnitCode
-);
-
-public record PcrResponse(
-    Guid Id,
-    string PcrReference,
-    Guid? ReportId,
-    Guid? ResponderUserId,
-    string MedicName,
-    string UnitCode,
-    string PatientName,
-    int Age,
-    string Gender,
-    double WeightKg,
-    string LevelOfConsciousness,
-    int BloodPressureSystolic,
-    int BloodPressureDiastolic,
-    int HeartRateBpm,
-    int RespiratoryRate,
-    int SpO2Percent,
-    int BloodGlucoseMgDl,
-    double TemperatureCelsius,
-    List<string> Interventions,
-    List<string> AnatomicalInjuries,
-    string ChiefComplaint,
-    string Narrative,
-    DateTime CreatedAt
 );
 
 public record CreateBlotterRequest(

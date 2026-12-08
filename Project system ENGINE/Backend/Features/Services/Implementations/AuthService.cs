@@ -2,6 +2,7 @@
 // Responsibility: Implements authentication, manual 6-phase registration orchestrated via Strategy & Decorator patterns, session management, and email-only credential verification using Universal Lambdas (=>).
 // Zero emojis.
 
+using System.Text.Json;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
@@ -358,6 +359,7 @@ public class AuthService(
         int trainedFrameCount = BiometricTrainingBackgroundService.CountPoseFrames(request.PoseFramesJson);
         DateTime readyTarget = now.AddSeconds(60);
         Guid? queuedEnrollmentId = null;
+        bool enrollmentReadyImmediately = false;
 
         if (db != null)
         {
@@ -392,6 +394,9 @@ public class AuthService(
                     ? CaptureStorageHelper.EncryptBiometricTemplateBytes(templateBytes)
                     : [];
 
+                bool hasUsablePayload = encryptedTemplateBytes.Length >= 4 || trainedFrameCount > 0;
+                enrollmentReadyImmediately = hasUsablePayload;
+
                 var enrollment = new BiometricEnrollment
                 {
                     UserId = user.Id,
@@ -406,11 +411,14 @@ public class AuthService(
                     EnrollmentQualityScore = 0.95,
                     EnrollmentStatus = "ACTIVE",
                     EnrolledAtUtc = now,
-                    TrainingStatus = "LEARNING",
+                    TrainingStatus = hasUsablePayload ? "READY" : "LEARNING",
                     TrainingStartedAtUtc = now,
-                    TrainingReadyTargetUtc = readyTarget,
+                    TrainingCompletedAtUtc = hasUsablePayload ? now : null,
+                    TrainingReadyTargetUtc = hasUsablePayload ? now : readyTarget,
                     TrainedFrameCount = trainedFrameCount,
-                    TrainingNotes = "Queued for asynchronous multi-frame AI facial learning."
+                    TrainingNotes = hasUsablePayload
+                        ? "4-pose biometric template indexed and ready for immediate login; queued for background AI refinement."
+                        : "Queued for asynchronous multi-frame AI facial learning."
                 };
                 db.BiometricEnrollments.Add(enrollment);
                 queuedEnrollmentId = enrollment.Id;
@@ -504,8 +512,12 @@ public class AuthService(
             CreatedAt: user.CreatedAt,
             AutoApprovedByAi: user.AutoApprovedByAi,
             AutoApprovalReason: decision.Reason,
-            BiometricTrainingStatus: queuedEnrollmentId.HasValue ? "LEARNING" : "NONE",
-            BiometricTrainingReadyTargetUtc: queuedEnrollmentId.HasValue ? readyTarget : null,
+            BiometricTrainingStatus: queuedEnrollmentId.HasValue
+                ? (enrollmentReadyImmediately ? "READY" : "LEARNING")
+                : "NONE",
+            BiometricTrainingReadyTargetUtc: queuedEnrollmentId.HasValue
+                ? (enrollmentReadyImmediately ? now : readyTarget)
+                : null,
             TrainedFrameCount: trainedFrameCount);
 
         return (true, null, 201, null, user, registrationResponse);

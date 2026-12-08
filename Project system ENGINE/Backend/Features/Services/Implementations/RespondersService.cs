@@ -1,5 +1,5 @@
 // [Layer: Backend/Services/Implementations]
-// Responsibility: Implements responder fleet operations, status updates, PCR submissions, and blotter telemetry using Universal Lambdas (=>).
+// Responsibility: Implements responder fleet operations, status updates, and blotter telemetry using Universal Lambdas (=>).
 // Zero emojis.
 
 using Microsoft.EntityFrameworkCore;
@@ -7,6 +7,7 @@ using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
+using Backend.Features.DBInfrastructure;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
@@ -19,14 +20,20 @@ public class RespondersService(
     IAuditLogRepository auditRepo,
     AppDbContext db) : IResponderOpsService
 {
-    public async Task<List<DutyUnitResponse>> GetRosterAsync(ResponderUnitType? agency, CancellationToken ct = default) =>
-        (await unitRepo.GetAllAsync(ct))
+    public async Task<List<DutyUnitResponse>> GetRosterAsync(ResponderUnitType? agency, CancellationToken ct = default)
+    {
+        List<DutyUnit> units = await unitRepo.GetAllAsync(ct);
+        if (units.Count == 0 && await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct))
+            units = await unitRepo.GetAllAsync(ct);
+
+        return units
             .Where(d =>
                 d.Agency != ResponderUnitType.LDRRMO &&
                 d.Agency != ResponderUnitType.None &&
                 (agency == null || agency == ResponderUnitType.None || d.Agency == agency.Value))
             .Select(MapDutyUnitToResponse)
             .ToList();
+    }
 
     public async Task<(bool Success, string? Error, DutyUnitResponse? Unit)> UpdateDutyStatusAsync(UpdateDutyStatusRequest request, Guid? userId = null, CancellationToken ct = default) =>
         await ResolveUnitForUpdateAsync(request, userId, ct) is { } unit
@@ -37,17 +44,6 @@ public class RespondersService(
         await unitRepo.GetByIdAsync(unitId, ct) is { } unit
             ? await MutateUnitStatusOnlyAsync(unit, status, ct)
             : (false, "Unit not found.");
-
-    public async Task<(bool Success, string? Error, PcrResponse? Pcr)> SubmitPcrAsync(CreatePcrRequest request, Guid? userId = null, CancellationToken ct = default) =>
-        await ExecutePcrSaveAsync(request, userId, ct);
-
-    public async Task<List<PcrResponse>> GetPcrRecordsAsync(Guid? reportId = null, CancellationToken ct = default) =>
-        (await db.PatientCareRecords
-            .Where(p => reportId == null || p.ReportId == reportId)
-            .OrderByDescending(p => p.CreatedAt)
-            .ToListAsync(ct))
-            .Select(MapToPcrResponse)
-            .ToList();
 
     public async Task<(bool Success, string? Error, BlotterResponse? Blotter)> FileBlotterAsync(CreateBlotterRequest request, Guid? userId = null, CancellationToken ct = default) =>
         await ExecuteBlotterSaveAsync(request, userId, ct);
@@ -128,23 +124,44 @@ public class RespondersService(
             .ToList();
     }
 
-    private async Task<DutyUnit?> ResolveUnitForUpdateAsync(UpdateDutyStatusRequest request, Guid? userId, CancellationToken ct) =>
-        request.UnitId.HasValue
-            ? await unitRepo.GetByIdAsync(request.UnitId.Value, ct)
-            : !string.IsNullOrWhiteSpace(request.UnitCode)
-                ? await db.DutyUnits.FirstOrDefaultAsync(u => u.UnitCode == request.UnitCode, ct)
-                : userId.HasValue
-                    ? await ResolveUnitByUserIdAsync(userId.Value, ct)
-                    : await db.DutyUnits.FirstOrDefaultAsync(ct);
+    private async Task<DutyUnit?> ResolveUnitForUpdateAsync(UpdateDutyStatusRequest request, Guid? userId, CancellationToken ct)
+    {
+        if (request.UnitId.HasValue)
+            return await unitRepo.GetByIdAsync(request.UnitId.Value, ct);
 
-    private async Task<DutyUnit?> ResolveUnitByUserIdAsync(Guid userId, CancellationToken ct) =>
-        await db.Users.FirstOrDefaultAsync(u => u.Id == userId, ct) is { } user
-            ? await db.DutyUnits
-                .Where(d => d.Agency == user.Unit)
-                .OrderBy(d => d.Status == DutyStatus.OnDuty ? 0 : d.Status == DutyStatus.Standby ? 1 : 2)
-                .ThenBy(d => d.UnitCode)
-                .FirstOrDefaultAsync(ct)
+        if (!string.IsNullOrWhiteSpace(request.UnitCode))
+        {
+            await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct);
+            return db is not null
+                ? await db.DutyUnits.FirstOrDefaultAsync(u => u.UnitCode == request.UnitCode, ct)
+                : null;
+        }
+
+        if (userId.HasValue)
+            return await ResolveUnitByUserIdAsync(userId.Value, ct);
+
+        await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct);
+        return db is not null
+            ? await db.DutyUnits.FirstOrDefaultAsync(ct)
             : null;
+    }
+
+    private async Task<DutyUnit?> ResolveUnitByUserIdAsync(Guid userId, CancellationToken ct)
+    {
+        if (db is null)
+            return null;
+
+        if (await db.Users.FirstOrDefaultAsync(u => u.Id == userId, ct) is not { } user)
+            return null;
+
+        await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct);
+
+        return await db.DutyUnits
+            .Where(d => d.Agency == user.Unit)
+            .OrderBy(d => d.Status == DutyStatus.OnDuty ? 0 : d.Status == DutyStatus.Standby ? 1 : 2)
+            .ThenBy(d => d.UnitCode)
+            .FirstOrDefaultAsync(ct);
+    }
 
     private async Task<(bool Success, string? Error, DutyUnitResponse? Unit)> MutateDutyStatusAsync(DutyUnit unit, DutyStatus status, Guid? actorId, CancellationToken ct)
     {
@@ -162,40 +179,6 @@ public class RespondersService(
         await unitRepo.UpdateStatusAsync(unit.Id, status, ct);
         await AppendAuditLogAsync(null, "DUTY_STATUS_UPDATED", nameof(DutyUnit), $"Unit: {unit.UnitCode}, Status: {status}", ct);
         return (true, null);
-    }
-
-    private async Task<(bool Success, string? Error, PcrResponse? Pcr)> ExecutePcrSaveAsync(CreatePcrRequest request, Guid? userId, CancellationToken ct)
-    {
-        var pcr = new PatientCareRecord
-        {
-            PcrReference = $"PCR-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString()[..6].ToUpperInvariant()}",
-            ReportId = request.ReportId,
-            ResponderUserId = userId,
-            MedicName = InputSanitizer.Sanitize(request.MedicName ?? "Field Medic"),
-            UnitCode = InputSanitizer.Sanitize(request.UnitCode ?? "EMS-ALPHA"),
-            PatientName = InputSanitizer.Sanitize(request.PatientName),
-            Age = request.Age,
-            Gender = InputSanitizer.Sanitize(request.Gender),
-            WeightKg = request.WeightKg,
-            LevelOfConsciousness = InputSanitizer.Sanitize(request.LevelOfConsciousness),
-            BloodPressureSystolic = request.BloodPressureSystolic,
-            BloodPressureDiastolic = request.BloodPressureDiastolic,
-            HeartRateBpm = request.HeartRateBpm,
-            RespiratoryRate = request.RespiratoryRate,
-            SpO2Percent = request.SpO2Percent,
-            BloodGlucoseMgDl = request.BloodGlucoseMgDl,
-            TemperatureCelsius = request.TemperatureCelsius,
-            InterventionsJson = System.Text.Json.JsonSerializer.Serialize(request.Interventions ?? []),
-            AnatomicalInjuriesJson = System.Text.Json.JsonSerializer.Serialize(request.AnatomicalInjuries ?? []),
-            ChiefComplaint = InputSanitizer.Sanitize(request.ChiefComplaint ?? string.Empty),
-            Narrative = InputSanitizer.Sanitize(request.Narrative ?? string.Empty),
-            CreatedAt = DateTime.UtcNow
-        };
-
-        await db.PatientCareRecords.AddAsync(pcr, ct);
-        await db.SaveChangesAsync(ct);
-        await AppendAuditLogAsync(userId, "PCR_SUBMITTED", nameof(PatientCareRecord), $"Ref: {pcr.PcrReference}, Patient: {pcr.PatientName}", ct);
-        return (true, null, MapToPcrResponse(pcr));
     }
 
     private async Task<(bool Success, string? Error, BlotterResponse? Blotter)> ExecuteBlotterSaveAsync(CreateBlotterRequest request, Guid? userId, CancellationToken ct)
@@ -265,15 +248,6 @@ public class RespondersService(
             d.BaseLatitude, d.BaseLongitude, d.ContactHotline, d.ActivePersonnelCount,
             d.ShiftSchedule, d.UpdatedAt);
 
-    private static PcrResponse MapToPcrResponse(PatientCareRecord p) =>
-        new(p.Id, p.PcrReference, p.ReportId, p.ResponderUserId, p.MedicName, p.UnitCode,
-            p.PatientName, p.Age, p.Gender, p.WeightKg, p.LevelOfConsciousness,
-            p.BloodPressureSystolic, p.BloodPressureDiastolic, p.HeartRateBpm, p.RespiratoryRate,
-            p.SpO2Percent, p.BloodGlucoseMgDl, p.TemperatureCelsius,
-            DeserializeStringList(p.InterventionsJson),
-            DeserializeStringList(p.AnatomicalInjuriesJson),
-            p.ChiefComplaint, p.Narrative, p.CreatedAt);
-
     private static BlotterResponse MapToBlotterResponse(PoliceBlotterEntry b) =>
         new(b.Id, b.BlotterNumber, b.ReportId, b.IncidentClassification, b.ComplainantName,
             b.ComplainantContact, b.ComplainantAddress, b.SuspectName, b.SuspectDescription,
@@ -284,11 +258,6 @@ public class RespondersService(
     private static HydrantResponse MapToHydrantResponse(IncidentFixture f) =>
         new(f.Id, f.FixtureCode, f.Title, f.Description, f.Latitude, f.Longitude,
             ParseFlowRate(f.Description), DetermineFlowClass(ParseFlowRate(f.Description)), f.IsActive);
-
-    private static List<string> DeserializeStringList(string json) =>
-        string.IsNullOrWhiteSpace(json)
-            ? []
-            : System.Text.Json.JsonSerializer.Deserialize<List<string>>(json) ?? [];
 
     private static int ParseFlowRate(string description) =>
         System.Text.RegularExpressions.Regex.Match(description, @"(\d+)\s*GPM", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } match

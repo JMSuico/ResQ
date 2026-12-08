@@ -190,8 +190,6 @@ export interface ReportItem {
   involvedAgencies?: string[];
   evidences?: IncidentEvidenceItem[];
   evidencePhotos?: string[];
-  pcrRecords?: unknown[];
-  casualties?: unknown[];
   isVerified?: boolean;
   adminAiVerified?: boolean;
   submittedAt?: string;

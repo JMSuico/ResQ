@@ -333,51 +333,13 @@ const runLiveMultiRoleSuite = async (baseUrl: string): Promise<void> => {
   }
 
   // 6. Agency-Level RBAC Protection
-  console.log(`\n${BOLD}--- 6. Agency-Level RBAC Protection (PCR, Blotter, Reports, Fire Alarm Retired) ---${RESET}`);
+  console.log(`\n${BOLD}--- 6. Agency-Level RBAC Protection (Blotter, Reports, Fire Alarm Retired) ---${RESET}`);
   const medicToken = activeTokens.find((t) => t.roleKey === 'RHU Medic Responder')?.token;
   const fireToken = activeTokens.find((t) => t.roleKey === 'BFP Fire Responder')?.token;
   const pnpToken = activeTokens.find((t) => t.roleKey === 'PNP Police Responder')?.token;
   const adminToken = activeTokens.find((t) => t.roleKey === 'LDRRMO Super Admin')?.token;
 
   if (medicToken && fireToken && pnpToken && adminToken) {
-    // 6a. PCR: Only RHU or Admin allowed
-    logInfo('Testing POST /api/responder-ops/pcr agency authorization...');
-    const pcrPayload = JSON.stringify({
-      patientName: 'Juan Dela Cruz',
-      age: 34,
-      gender: 'Male',
-      levelOfConsciousness: 'Alert',
-      bloodPressureSystolic: 120,
-      bloodPressureDiastolic: 80,
-      heartRateBpm: 72,
-      respiratoryRate: 16,
-      spO2Percent: 99
-    });
-
-    const firePcrResp = await fetch(`${baseUrl}/api/responder-ops/pcr`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${fireToken}` },
-      body: pcrPayload
-    });
-    assertEqual(firePcrResp.status, 403, 'Fire responder submitting PCR');
-    logPass('Fire responder strictly forbidden (403) from submitting Patient Care Records.');
-
-    const pnpPcrResp = await fetch(`${baseUrl}/api/responder-ops/pcr`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${pnpToken}` },
-      body: pcrPayload
-    });
-    assertEqual(pnpPcrResp.status, 403, 'Police responder submitting PCR');
-    logPass('Police responder strictly forbidden (403) from submitting Patient Care Records.');
-
-    const medicPcrResp = await fetch(`${baseUrl}/api/responder-ops/pcr`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${medicToken}` },
-      body: pcrPayload
-    });
-    assertEqual(medicPcrResp.status, 200, 'RHU Medic responder submitting PCR');
-    logPass('RHU Medic responder successfully submitted Patient Care Record.');
-
     // 6b. Fire Roster & Retired Fire Alarm Check
     logInfo('Verifying FIRE unit roster access and retired Fire Alarm escalation...');
     const fireRosterResp = await fetch(`${baseUrl}/api/responder-ops/roster?agency=FIRE`, {
@@ -594,14 +556,6 @@ const runDeterministicMultiRoleSuite = async (): Promise<void> => {
     if (callerRole === 'Responder' && callerUnit === requiredAgency) return { status: 200, authorized: true };
     return { status: 403, authorized: false };
   };
-
-  // 6a. PCR: RHU only
-  assertEqual(evaluateAgencyOperation('Responder', 'RHU', 'RHU').status, 200, 'RHU Medic submitting PCR');
-  logPass('RHU Medic authorized for Patient Care Records.');
-  assertEqual(evaluateAgencyOperation('Responder', 'FIRE', 'RHU').status, 403, 'BFP Fire submitting PCR');
-  logPass('BFP Fire strictly blocked (403) from Patient Care Records.');
-  assertEqual(evaluateAgencyOperation('Responder', 'PNP', 'RHU').status, 403, 'PNP Police submitting PCR');
-  logPass('PNP Police strictly blocked (403) from Patient Care Records.');
 
   // 6b. Fire Unit Scope: FIRE only (Fire Alarm escalation UI removed)
   assertEqual(evaluateAgencyOperation('Responder', 'FIRE', 'FIRE').status, 200, 'BFP Fire accessing FIRE unit ops');

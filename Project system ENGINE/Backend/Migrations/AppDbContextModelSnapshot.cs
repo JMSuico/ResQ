@@ -169,39 +169,6 @@ namespace Backend.Migrations
                     b.ToTable("LoginAttempts");
                 });
 
-            modelBuilder.Entity("Backend.Features.Data.Models.PatientCareRecord", b =>
-                {
-                    b.Property<Guid>("Id").ValueGeneratedOnAdd();
-                    b.Property<int>("Age");
-                    b.Property<string>("AnatomicalInjuriesJson").IsRequired();
-                    b.Property<int>("BloodGlucoseMgDl");
-                    b.Property<int>("BloodPressureDiastolic");
-                    b.Property<int>("BloodPressureSystolic");
-                    b.Property<string>("ChiefComplaint").IsRequired().HasMaxLength(500);
-                    b.Property<DateTime>("CreatedAt");
-                    b.Property<string>("Gender").IsRequired().HasMaxLength(20);
-                    b.Property<int>("HeartRateBpm");
-                    b.Property<string>("InterventionsJson").IsRequired();
-                    b.Property<string>("LevelOfConsciousness").IsRequired().HasMaxLength(50);
-                    b.Property<string>("MedicName").IsRequired().HasMaxLength(120);
-                    b.Property<string>("Narrative").IsRequired();
-                    b.Property<string>("PatientName").IsRequired().HasMaxLength(120);
-                    b.Property<string>("PcrReference").IsRequired().HasMaxLength(50);
-                    b.Property<Guid?>("ReportId");
-                    b.Property<int>("RespiratoryRate");
-                    b.Property<Guid?>("ResponderUserId");
-                    b.Property<int>("SpO2Percent");
-                    b.Property<double>("TemperatureCelsius");
-                    b.Property<string>("UnitCode").IsRequired().HasMaxLength(50);
-                    b.Property<double>("WeightKg");
-
-                    b.HasKey("Id");
-                    b.HasIndex("CreatedAt");
-                    b.HasIndex("PcrReference").IsUnique();
-                    b.HasIndex("ReportId");
-                    b.ToTable("PatientCareRecords");
-                });
-
             modelBuilder.Entity("Backend.Features.Data.Models.PoliceBlotterEntry", b =>
                 {
                     b.Property<Guid>("Id").ValueGeneratedOnAdd();

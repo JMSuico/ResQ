@@ -123,7 +123,7 @@ const MAX_IMAGE_DIM = 8192;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const POST_REGISTER_LEARNING_STORAGE_KEY = 'resqtrack_post_register_learning_notice';
 const AI_LEARNING_REMINDER_TEXT =
-  'Account and facial frames saved to database. AI is studying your oval, forward, left, right, and blink poses with your ID details — please wait up to 1 minute before signing in via Biometric Login.';
+  'Account and facial frames saved to database. Your 4-pose biometric template is ready for Biometric Login (background AI pose refinement completes within 1 minute).';
 
 export const RegisterPage: React.FC = () => {
   const navigate = useNavigate();

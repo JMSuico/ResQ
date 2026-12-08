@@ -1,7 +1,7 @@
 // [Layer: UserRoles/Features/Pages/RespondersPanel]
 // Responsibility: Responder Incident Logs & Reports console strictly backed by PostgreSQL APIs
-// (/api/reports, /api/reports/mine, /api/reports/agency/{unit}, /api/reports/{id}/evidences, /api/responder-ops/pcr).
-// ZERO localStorage shadowing, ZERO baselineFixtures, ZERO fabricated PCR records, ZERO hardcoded IPs.
+// (/api/reports, /api/reports/mine, /api/reports/agency/{unit}, /api/reports/{id}/evidences).
+// ZERO localStorage shadowing, ZERO baselineFixtures, ZERO hardcoded IPs.
 // Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis.
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -16,12 +16,7 @@ import {
   TaggedColleagueItem,
   ClosureEvidenceSubmissionResult
 } from '@/Endpoints/reportsApi';
-import {
-  getPcrRecords,
-  submitPcrRecord,
-  PatientCareRecord,
-  ColleagueResponderItem
-} from '@/Endpoints/responderOpsApi';
+import { ColleagueResponderItem } from '@/Endpoints/responderOpsApi';
 import {
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
@@ -62,7 +57,6 @@ import {
   Clock,
   Activity,
   ShieldCheck,
-  HeartPulse,
   Lock,
   ChevronLeft,
   ChevronRight,
@@ -72,9 +66,9 @@ import {
   FileText,
   Layers,
   XCircle,
-  Trash2,
   Timer,
-  User
+  User,
+  Phone
 } from 'lucide-react';
 
 const MAX_EVIDENCE_PHOTOS = 40;
@@ -86,42 +80,6 @@ export interface EvidencePhotoItem {
   caption?: string;
   latitude?: number;
   longitude?: number;
-}
-
-export interface CasualtyVitalsEntry {
-  id: string;
-  patientName: string;
-  age: number;
-  gender: string;
-  triageTag?: string;
-  levelOfConsciousness: string;
-  bloodPressureSystolic: number;
-  bloodPressureDiastolic: number;
-  heartRateBpm: number;
-  respiratoryRate: number;
-  spO2Percent: number;
-  temperatureCelsius: number;
-  bloodGlucoseMgDl?: number;
-  chiefComplaint: string;
-  interventions: string[];
-  anatomicalInjuries?: string[];
-  narrative?: string;
-  recordedAt?: string;
-}
-
-interface DraftCasualtyInput {
-  id: string;
-  patientName: string;
-  age: string;
-  gender: string;
-  levelOfConsciousness: string;
-  bloodPressureSystolic: string;
-  bloodPressureDiastolic: string;
-  heartRateBpm: string;
-  respiratoryRate: string;
-  spO2Percent: string;
-  temperatureCelsius: string;
-  chiefComplaint: string;
 }
 
 export interface IncidentLogEntry {
@@ -141,11 +99,11 @@ export interface IncidentLogEntry {
   longitude: number;
   locationLabel: string;
   ipAddress: string;
+  reporterContactNumber?: string | null;
   responderName: string;
   responderId: string;
   unitCode: string;
   createdAt: string;
-  casualties: CasualtyVitalsEntry[];
   evidencePhotos: EvidencePhotoItem[];
   isHardwareGeolocated: boolean;
   aiAutoApproved?: boolean;
@@ -273,8 +231,6 @@ const getAgencyHeaderMeta = (unit: string): { eyebrow: string; title: string; ba
   };
 };
 
-const isSyntheticPcrLogId = (id: string): boolean => id.startsWith('pcr-log-');
-
 const isWorkingProgressStatus = (status: string): boolean => {
   const s = (status || '').trim().toLowerCase();
   return (
@@ -319,21 +275,6 @@ const isAwaitingVerificationStatus = (status: string): boolean => {
     s === 'immediate response'
   );
 };
-
-const createEmptyDraftCasualty = (): DraftCasualtyInput => ({
-  id: `cas-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-  patientName: '',
-  age: '',
-  gender: 'Male',
-  levelOfConsciousness: 'Alert',
-  bloodPressureSystolic: '',
-  bloodPressureDiastolic: '',
-  heartRateBpm: '',
-  respiratoryRate: '',
-  spO2Percent: '',
-  temperatureCelsius: '',
-  chiefComplaint: ''
-});
 
 export const MyReportsPage: React.FC = () => {
   const { session } = useSession();
@@ -393,7 +334,6 @@ export const MyReportsPage: React.FC = () => {
   const [newCategory, setNewCategory] = useState<string>(defaultCategoryForUnit);
   const [taggedColleagues, setTaggedColleagues] = useState<ColleagueResponderItem[]>([]);
   const [capturedPhotos, setCapturedPhotos] = useState<EvidencePhotoItem[]>([]);
-  const [newCasualties, setNewCasualties] = useState<DraftCasualtyInput[]>([]);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -443,17 +383,16 @@ export const MyReportsPage: React.FC = () => {
 
   const loadAllIncidentLogs = useCallback(async () => {
     try {
-      const [myReportsRes, agencyReportsRes, pcrRes] = await Promise.allSettled([
+      const [myReportsRes, agencyReportsRes] = await Promise.allSettled([
         getMyReports(),
-        getAgencyReports(session?.unit && session.unit !== 'None' ? session.unit : 'RHU'),
-        getPcrRecords()
+        getAgencyReports(session?.unit && session.unit !== 'None' ? session.unit : 'RHU')
       ]);
 
       const rawReports: ReportItem[] = [];
       const myReportIds = new Set<string>();
       if (myReportsRes.status === 'fulfilled' && Array.isArray(myReportsRes.value)) {
         myReportsRes.value.forEach((r) => {
-          if (r && r.id) myReportIds.add(r.id);
+          if (r && r.id) myReportIds.add(r.id.trim().toLowerCase());
         });
         rawReports.push(...myReportsRes.value);
       }
@@ -461,45 +400,19 @@ export const MyReportsPage: React.FC = () => {
         rawReports.push(...agencyReportsRes.value);
       }
 
-      const pcrList: PatientCareRecord[] =
-        pcrRes.status === 'fulfilled' && Array.isArray(pcrRes.value) ? pcrRes.value : [];
-
-      const pcrByReportId: Record<string, CasualtyVitalsEntry[]> = {};
-      pcrList.forEach((pcr) => {
-        const key = pcr.reportId || pcr.id;
-        if (!pcrByReportId[key]) pcrByReportId[key] = [];
-        pcrByReportId[key].push({
-          id: pcr.id,
-          patientName: pcr.patientName,
-          age: pcr.age,
-          gender: pcr.gender,
-          triageTag: pcr.spO2Percent < 92 || pcr.heartRateBpm > 120 ? 'RED — IMMEDIATE' : 'YELLOW — DELAYED',
-          levelOfConsciousness: pcr.levelOfConsciousness,
-          bloodPressureSystolic: pcr.bloodPressureSystolic,
-          bloodPressureDiastolic: pcr.bloodPressureDiastolic,
-          heartRateBpm: pcr.heartRateBpm,
-          respiratoryRate: pcr.respiratoryRate,
-          spO2Percent: pcr.spO2Percent,
-          temperatureCelsius: pcr.temperatureCelsius,
-          bloodGlucoseMgDl: pcr.bloodGlucoseMgDl,
-          chiefComplaint: pcr.chiefComplaint || pcr.narrative || '',
-          interventions: Array.isArray(pcr.interventions) ? pcr.interventions : [],
-          anatomicalInjuries: Array.isArray(pcr.anatomicalInjuries) ? pcr.anatomicalInjuries : [],
-          narrative: pcr.narrative,
-          recordedAt: formatEvidenceTimestampExact(pcr.createdAt)
-        });
-      });
-
       const deduplicatedMap = new Map<string, ReportItem>();
       rawReports.forEach((r) => {
-        if (r && r.id && !deduplicatedMap.has(r.id)) {
-          deduplicatedMap.set(r.id, r);
+        if (r && r.id) {
+          const normalizedReportId = r.id.trim().toLowerCase();
+          if (!deduplicatedMap.has(normalizedReportId)) {
+            deduplicatedMap.set(normalizedReportId, r);
+          }
         }
       });
 
       const uniqueReports = Array.from(deduplicatedMap.values()).filter(
         (r) =>
-          myReportIds.has(r.id) ||
+          myReportIds.has(r.id.trim().toLowerCase()) ||
           isIncidentVisibleToViewer(
             {
               id: r.id,
@@ -519,9 +432,9 @@ export const MyReportsPage: React.FC = () => {
         uniqueReports.slice(0, 25).map(async (r) => {
           try {
             const list = await getReportEvidences(r.id);
-            return [r.id, Array.isArray(list) ? list : []] as const;
+            return [r.id.trim().toLowerCase(), Array.isArray(list) ? list : []] as const;
           } catch {
-            return [r.id, [] as ReportEvidenceRecordDto[]] as const;
+            return [r.id.trim().toLowerCase(), [] as ReportEvidenceRecordDto[]] as const;
           }
         })
       );
@@ -530,6 +443,7 @@ export const MyReportsPage: React.FC = () => {
       const mergedById = new Map<string, IncidentLogEntry>();
 
       uniqueReports.forEach((r) => {
+        const normalizedReportId = r.id.trim().toLowerCase();
         const rawStatusLower = (r.status || '').trim().toLowerCase();
         const backendVerified =
           rawStatusLower === 'verified' ||
@@ -550,7 +464,7 @@ export const MyReportsPage: React.FC = () => {
             Boolean(r.resolvedAt || r.closedAt)
         );
 
-        const dbEvidences = evidencesByReportId.get(r.id) || [];
+        const dbEvidences = evidencesByReportId.get(normalizedReportId) || [];
         const mergedPhotos: EvidencePhotoItem[] = dbEvidences
           .map((ev, idx) => ({
             id: ev.id || `ev-${r.id}-${idx}`,
@@ -573,14 +487,13 @@ export const MyReportsPage: React.FC = () => {
           });
         }
 
-        const casualties = pcrByReportId[r.id] || [];
         const resolvedStreet = resolveDisplayLocationLabel(
           r.locationLabel,
           r.latitude,
           r.longitude
         );
 
-        mergedById.set(r.id, {
+        mergedById.set(normalizedReportId, {
           id: r.id,
           referenceCode: r.referenceCode || `RHU-${r.id.slice(0, 6).toUpperCase()}`,
           title: r.title || 'Incident Report',
@@ -598,11 +511,11 @@ export const MyReportsPage: React.FC = () => {
           longitude: r.longitude,
           locationLabel: resolvedStreet,
           ipAddress: r.submittedIpAddress || 'Unavailable',
+          reporterContactNumber: r.reporterContactNumber?.trim() || null,
           responderName: r.reporterName || session?.fullName || 'Responder',
           responderId: r.reporterId || session?.userId || '',
           unitCode: r.allocatedUnitCode || session?.unit || 'RHU',
           createdAt: r.createdAt,
-          casualties,
           evidencePhotos: mergedPhotos.slice(0, MAX_EVIDENCE_PHOTOS),
           isHardwareGeolocated: r.isHardwareGeolocated,
           aiAutoApproved: r.aiAutoApproved,
@@ -615,43 +528,13 @@ export const MyReportsPage: React.FC = () => {
         });
       });
 
-      pcrList.forEach((pcr) => {
-        const linkedId = pcr.reportId || `pcr-log-${pcr.id}`;
-        if (!mergedById.has(linkedId)) {
-          mergedById.set(linkedId, {
-            id: linkedId,
-            referenceCode: pcr.pcrReference || `PCR-${pcr.id.slice(0, 6).toUpperCase()}`,
-            title: `PCR Log: ${pcr.patientName}${pcr.chiefComplaint ? ` — ${pcr.chiefComplaint}` : ''}`,
-            note: pcr.narrative || '',
-            category: 'MedicalEmergency',
-            severity: pcr.spO2Percent < 92 ? 'Critical' : 'High',
-            status: 'Responded',
-            isVerified: false,
-            verifiedAt: null,
-            isClosed: false,
-            closedAt: null,
-            latitude: coords.latitude,
-            longitude: coords.longitude,
-            locationLabel: pcr.unitCode ? `Unit ${pcr.unitCode}` : 'Field Sector',
-            ipAddress: 'Unavailable',
-            responderName: pcr.medicName || session?.fullName || 'Responder',
-            responderId: pcr.responderUserId || session?.userId || '',
-            unitCode: pcr.unitCode || activeAgencyUnit,
-            createdAt: pcr.createdAt,
-            casualties: pcrByReportId[pcr.reportId || pcr.id] || [],
-            evidencePhotos: [],
-            isHardwareGeolocated: true
-          });
-        }
-      });
-
       setLogs(Array.from(mergedById.values()));
     } catch (err) {
       console.error('[MyReportsPage] Failed to load incident logs:', err);
     } finally {
       setLoading(false);
     }
-  }, [session, activeAgencyUnit, coords.latitude, coords.longitude]);
+  }, [session, activeAgencyUnit]);
 
   useValueRefreshAuto(loadAllIncidentLogs, {
     intervalMs: 8000,
@@ -740,12 +623,8 @@ export const MyReportsPage: React.FC = () => {
         const locMatch = String(l.locationLabel ?? '').toLowerCase().includes(q);
         const noteMatch = String(l.note ?? '').toLowerCase().includes(q);
         const medicMatch = String(l.responderName ?? '').toLowerCase().includes(q);
-        const casualtyMatch = l.casualties.some(
-          (c) =>
-            String(c.patientName ?? '').toLowerCase().includes(q) ||
-            String(c.chiefComplaint ?? '').toLowerCase().includes(q)
-        );
-        if (!refMatch && !titleMatch && !locMatch && !noteMatch && !medicMatch && !casualtyMatch) {
+        const contactMatch = String(l.reporterContactNumber ?? '').toLowerCase().includes(q);
+        if (!refMatch && !titleMatch && !locMatch && !noteMatch && !medicMatch && !contactMatch) {
           return false;
         }
       }
@@ -815,10 +694,6 @@ export const MyReportsPage: React.FC = () => {
       if (cameraTargetLogId) {
         const targetId = cameraTargetLogId;
         setCameraTargetLogId(null);
-        if (isSyntheticPcrLogId(targetId)) {
-          showToast('Standalone PCR logs cannot attach report photo evidence without a linked incident.');
-          return;
-        }
         try {
           await uploadReportEvidence(targetId, dataUrl, newPhoto.caption);
           await loadAllIncidentLogs();
@@ -834,42 +709,9 @@ export const MyReportsPage: React.FC = () => {
     [cameraTargetLogId, coords.latitude, coords.longitude, loadAllIncidentLogs, showToast]
   );
 
-  const handleAddCasualtyRow = useCallback(() => {
-    setNewCasualties((prev) => [...prev, createEmptyDraftCasualty()]);
-  }, []);
-
-  const handleUpdateDraftCasualty = (
-    id: string,
-    field: keyof DraftCasualtyInput,
-    value: string
-  ) => {
-    setNewCasualties((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, [field]: value } : c))
-    );
-  };
-
-  const handleRemoveDraftCasualty = (id: string) => {
-    setNewCasualties((prev) => prev.filter((c) => c.id !== id));
-  };
-
   const handleCreateLogSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
-
-    const incompletePcr = newCasualties.find(
-      (c) =>
-        !c.patientName.trim() ||
-        !c.age.trim() ||
-        !c.bloodPressureSystolic.trim() ||
-        !c.bloodPressureDiastolic.trim() ||
-        !c.heartRateBpm.trim() ||
-        !c.respiratoryRate.trim() ||
-        !c.spO2Percent.trim()
-    );
-    if (incompletePcr) {
-      showToast('Please complete all required PCR patient vitals or remove empty patient rows.');
-      return;
-    }
 
     setIsSubmitting(true);
     try {
@@ -911,25 +753,6 @@ export const MyReportsPage: React.FC = () => {
             photo.caption || `Field Evidence #${idx + 1}`
           );
         }
-
-        for (const c of newCasualties) {
-          await submitPcrRecord({
-            reportId: createdReportId,
-            patientName: c.patientName.trim(),
-            age: Number(c.age),
-            gender: c.gender,
-            levelOfConsciousness: c.levelOfConsciousness,
-            bloodPressureSystolic: Number(c.bloodPressureSystolic),
-            bloodPressureDiastolic: Number(c.bloodPressureDiastolic),
-            heartRateBpm: Number(c.heartRateBpm),
-            respiratoryRate: Number(c.respiratoryRate),
-            spO2Percent: Number(c.spO2Percent),
-            temperatureCelsius: c.temperatureCelsius.trim() ? Number(c.temperatureCelsius) : 0,
-            chiefComplaint: c.chiefComplaint.trim(),
-            medicName: session?.fullName || `${activeAgencyUnit} Responder`,
-            unitCode: activeAgencyUnit
-          });
-        }
       }
 
       await loadAllIncidentLogs();
@@ -942,7 +765,6 @@ export const MyReportsPage: React.FC = () => {
       setNewLocationLabel(autoResolvedStreet);
       setTaggedColleagues([]);
       setCapturedPhotos([]);
-      setNewCasualties([]);
     } catch {
       showToast('Failed to submit report to PostgreSQL.');
     } finally {
@@ -1157,7 +979,7 @@ export const MyReportsPage: React.FC = () => {
           <SearchBar
             value={searchQuery}
             onChange={setSearchQuery}
-            placeholder="Search ref, patient, location..."
+            placeholder="Search ref, title, location..."
             className="w-full sm:w-64"
           />
 
@@ -1179,7 +1001,6 @@ export const MyReportsPage: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {paginatedItems.map((log) => {
             const sevClass = getClaySeverityBadge(log.severity);
-            const isPcrOnly = isSyntheticPcrLogId(log.id) || !log.rawReport;
             const isRejected = log.status === 'Rejected';
             const isWorkingProgress = isWorkingProgressStatus(log.status);
             const effectivelyClosed = Boolean(
@@ -1189,14 +1010,14 @@ export const MyReportsPage: React.FC = () => {
                   log.status === 'Closed' ||
                   Boolean(log.resolvedAt || log.closedAt))
             );
-            const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
+            const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected;
             const isNonIncident = isLogNonIncident(log);
 
             return (
               <div
                 key={log.id}
                 onClick={() => setSelectedLogId(log.id)}
-                className={`clay-surface p-5 border rounded-2xl cursor-pointer group shadow-[0_14px_34px_rgba(74,4,26,0.2)] hover:-translate-y-0.5 flex flex-col justify-between transition-all duration-200 bg-[#F7F1EA] ${
+                className={`clay-surface min-w-0 p-5 border rounded-2xl cursor-pointer group shadow-[0_14px_34px_rgba(74,4,26,0.2)] hover:-translate-y-0.5 flex flex-col justify-between transition-all duration-200 bg-[#F7F1EA] ${
                   isRejected
                     ? 'border-[#670626]/40 opacity-85'
                     : effectivelyClosed
@@ -1206,9 +1027,9 @@ export const MyReportsPage: React.FC = () => {
                     : 'border-[#670626]/20 hover:border-[#670626]'
                 }`}
               >
-                <div>
-                  <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
-                    <div className="flex items-center gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-start justify-between gap-2 mb-3 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span className="font-mono text-sm font-black text-[#670626] group-hover:underline">
                         {log.referenceCode}
                       </span>
@@ -1252,42 +1073,37 @@ export const MyReportsPage: React.FC = () => {
                   <h3 className="text-lg font-black text-[#2B010E] line-clamp-1">{log.title}</h3>
                   <p className="text-sm text-[#5C313E] mt-1 line-clamp-2">{log.note || 'No notes.'}</p>
 
-                  <div className="flex flex-wrap items-center gap-2 mt-3 font-mono text-xs">
+                  <div className="flex flex-wrap items-center gap-2 mt-3 font-mono text-xs min-w-0">
                     <span className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#670626] font-bold inline-flex items-center gap-1.5">
-                      <HeartPulse className="w-3.5 h-3.5 text-[#A83B4D]" />
-                      <span>
-                        {log.casualties.length === 0
-                          ? '0 PCRs logged'
-                          : `${log.casualties.length} PCR`}
-                      </span>
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#670626] font-bold inline-flex items-center gap-1.5">
-                      <ImageIcon className="w-3.5 h-3.5 text-[#A83B4D]" />
+                      <ImageIcon className="w-3.5 h-3.5 text-[#A83B4D] shrink-0" />
                       <span>{log.evidencePhotos.length}/{MAX_EVIDENCE_PHOTOS} Photos</span>
                     </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#5C313E] inline-flex items-center gap-1.5">
-                      <Globe className="w-3.5 h-3.5 text-[#A83B4D]" />
-                      <span>{log.ipAddress}</span>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#5C313E] inline-flex items-center gap-1.5 max-w-full min-w-0">
+                      <Globe className="w-3.5 h-3.5 text-[#A83B4D] shrink-0" />
+                      <span className="break-all">{log.ipAddress}</span>
                     </span>
+                    {log.reporterContactNumber && (
+                      <a
+                        href={`tel:${log.reporterContactNumber.replace(/\s+/g, '')}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#670626] font-bold hover:underline inline-flex items-center gap-1.5 max-w-full min-w-0"
+                      >
+                        <Phone className="w-3.5 h-3.5 text-[#A83B4D] shrink-0" />
+                        <span className="break-words">Contact No.: {log.reporterContactNumber}</span>
+                      </a>
+                    )}
                   </div>
 
-                  <div className="mt-3.5 p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                  <div className="mt-3.5 p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 min-w-0">
                     {isRejected ? (
-                      <div className="flex items-center justify-between text-xs font-mono text-[#670626] font-bold">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#670626] font-bold">
                         <span>Report Rejected</span>
                         <span>{formatEvidenceTimestampExact(log.closedAt)}</span>
                       </div>
                     ) : effectivelyClosed ? (
-                      <div className="flex items-center justify-between text-xs font-mono text-emerald-900 font-bold">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-emerald-900 font-bold">
                         <span>Done · Removed from map</span>
                         <span>{formatEvidenceTimestampExact(log.closedAt || log.resolvedAt)}</span>
-                      </div>
-                    ) : isPcrOnly ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#5C313E] font-bold">
-                        <span>PCR Record Only</span>
-                        <span className="px-2.5 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626]">
-                          PCR Only
-                        </span>
                       </div>
                     ) : log.isVerified ? (
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#670626] font-bold">
@@ -1296,7 +1112,7 @@ export const MyReportsPage: React.FC = () => {
                             ? 'Working Progress'
                             : 'Approved · Ready for closure'}
                         </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           {log.rawReport && !isNonIncident && (
                             <button
                               type="button"
@@ -1317,7 +1133,7 @@ export const MyReportsPage: React.FC = () => {
                         <span className="text-xs font-mono text-amber-900 font-bold">
                           {awaitingVerification ? 'Pending Admin Review' : 'Pending Review'}
                         </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           {!awaitingVerification && log.rawReport && !isNonIncident && (
                             <button
                               type="button"
@@ -1337,12 +1153,12 @@ export const MyReportsPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="mt-3.5 pt-3 border-t border-[#670626]/12 flex items-center justify-between font-mono text-xs text-[#5C313E]">
-                  <span className="truncate max-w-[230px] inline-flex items-center gap-1.5">
+                <div className="mt-3.5 pt-3 border-t border-[#670626]/12 flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-[#5C313E] min-w-0">
+                  <span className="min-w-0 max-w-full sm:max-w-[230px] inline-flex items-center gap-1.5">
                     <MapPin className="w-4 h-4 text-[#670626] shrink-0" />
-                    <span>{formatGpsCoord(log.latitude, log.longitude)}</span>
+                    <span className="truncate">{formatGpsCoord(log.latitude, log.longitude)}</span>
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {log.evidencePhotos.length > 0 && (
                       <button
                         type="button"
@@ -1379,10 +1195,9 @@ export const MyReportsPage: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[#670626]/12 bg-[#F7F1EA]">
               {paginatedItems.map((log) => {
-                const isPcrOnly = isSyntheticPcrLogId(log.id) || !log.rawReport;
                 const isRejected = log.status === 'Rejected';
                 const isWorkingProgress = isWorkingProgressStatus(log.status);
-                const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected && !isPcrOnly;
+                const awaitingVerification = isAwaitingVerificationStatus(log.status) && !isRejected;
                 const isNonIncident = isLogNonIncident(log);
                 const effectivelyClosed = Boolean(
                   !isRejected &&
@@ -1409,7 +1224,13 @@ export const MyReportsPage: React.FC = () => {
                     <td className="p-4">
                       <div className="text-[#2B010E] font-sans font-bold line-clamp-1">{log.title}</div>
                       <div className="text-xs text-[#A83B4D] mt-0.5 flex flex-wrap items-center gap-1.5">
-                        <span>{log.casualties.length === 0 ? '0 PCR' : `${log.casualties.length} PCR`} · {log.unitCode}</span>
+                        <span>{log.unitCode}</span>
+                        {log.reporterContactNumber && (
+                          <span className="inline-flex items-center gap-1 text-[#670626] font-bold">
+                            <Phone className="w-3 h-3 text-[#A83B4D]" />
+                            <span>Contact No.: {log.reporterContactNumber}</span>
+                          </span>
+                        )}
                         {renderNonIncidentBadge(log)}
                       </div>
                     </td>
@@ -1450,9 +1271,7 @@ export const MyReportsPage: React.FC = () => {
                       )}
                     </td>
                     <td className="p-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                      {isPcrOnly ? (
-                        <span className="text-xs text-[#7A4E59] font-bold">PCR Only</span>
-                      ) : isRejected ? (
+                      {isRejected ? (
                         <span className="text-xs text-[#991B1B] font-bold">Rejected</span>
                       ) : effectivelyClosed ? (
                         <span className="text-xs text-emerald-800 font-bold">Done</span>
@@ -1535,7 +1354,6 @@ export const MyReportsPage: React.FC = () => {
       {/* Incident Log Details Modal */}
       {selectedLog && (() => {
         const modalRejected = selectedLog.status === 'Rejected';
-        const modalIsPcrOnly = isSyntheticPcrLogId(selectedLog.id) || !selectedLog.rawReport;
         const modalIsNonIncident = isLogNonIncident(selectedLog);
         const modalIsWorkingProgress = isWorkingProgressStatus(selectedLog.status);
         const modalClosed = Boolean(
@@ -1598,19 +1416,6 @@ export const MyReportsPage: React.FC = () => {
                 )}
               </div>
 
-              {!modalClosed && !modalRejected && modalIsPcrOnly && (
-                <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <span className="text-xs font-bold uppercase tracking-wider text-[#A83B4D] block">
-                      Standalone PCR Log
-                    </span>
-                    <span className="text-sm font-bold text-[#670626]">
-                      Patient care vitals record only — not linked to an incident report.
-                    </span>
-                  </div>
-                </div>
-              )}
-
               <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
                   <span className="text-sm font-bold text-[#670626] flex items-center gap-1.5">
@@ -1642,33 +1447,56 @@ export const MyReportsPage: React.FC = () => {
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="min-w-0 p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
                   <span className="text-[#A83B4D] block text-xs font-bold mb-0.5">Location</span>
-                  <span className="text-emerald-800 font-bold flex items-center gap-1.5">
-                    <Crosshair className="w-4 h-4" />
-                    <span>{formatGpsCoord(selectedLog.latitude, selectedLog.longitude)}</span>
+                  <span className="text-emerald-800 font-bold flex items-start gap-1.5 min-w-0">
+                    <Crosshair className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="break-words min-w-0">
+                      {formatGpsCoord(selectedLog.latitude, selectedLog.longitude)}
+                    </span>
                   </span>
-                  <span className="text-[#5C313E] text-xs block mt-0.5">{selectedLog.locationLabel}</span>
+                  <span className="text-[#5C313E] text-xs block mt-0.5 break-words">
+                    {selectedLog.locationLabel}
+                  </span>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                <div className="min-w-0 p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
                   <span className="text-[#A83B4D] block text-xs font-bold mb-0.5">IP Address</span>
-                  <span className="text-[#670626] font-bold flex items-center gap-1.5">
-                    <Globe className="w-4 h-4" />
-                    <span>{selectedLog.ipAddress}</span>
+                  <span className="text-[#670626] font-bold flex items-start gap-1.5 min-w-0">
+                    <Globe className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="break-all min-w-0">{selectedLog.ipAddress}</span>
                   </span>
-                  <span className="text-[#5C313E] text-xs block mt-0.5">
+                  <span className="text-[#5C313E] text-xs block mt-0.5 break-words">
                     {selectedLog.isHardwareGeolocated ? 'Hardware GPS' : 'Fallback GPS'}
                   </span>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                <div className="min-w-0 p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                  <span className="text-[#A83B4D] block text-xs font-bold mb-0.5">Contact No.</span>
+                  <span className="text-[#670626] font-bold flex items-start gap-1.5 min-w-0">
+                    <Phone className="w-4 h-4 shrink-0 mt-0.5" />
+                    {selectedLog.reporterContactNumber ? (
+                      <a
+                        href={`tel:${selectedLog.reporterContactNumber.replace(/\s+/g, '')}`}
+                        className="break-words min-w-0 hover:underline"
+                      >
+                        {selectedLog.reporterContactNumber}
+                      </a>
+                    ) : (
+                      <span className="break-words min-w-0 text-[#7A4E59] font-semibold">
+                        Not provided
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                <div className="min-w-0 p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
                   <span className="text-[#A83B4D] block text-xs font-bold mb-0.5">Logged At</span>
-                  <span className="text-[#2B010E] font-bold">
+                  <span className="text-[#2B010E] font-bold block break-words">
                     {formatEvidenceTimestampExact(selectedLog.createdAt)}
                   </span>
-                  <span className="text-[#5C313E] text-xs block mt-0.5">
+                  <span className="text-[#5C313E] text-xs block mt-0.5 break-words">
                     {selectedLog.responderName}
                   </span>
                 </div>
@@ -1684,97 +1512,6 @@ export const MyReportsPage: React.FC = () => {
                 </p>
               </div>
 
-              {/* Multi-Casualty PCR Vitals List */}
-              <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-sm font-bold text-[#670626] flex items-center gap-1.5">
-                    <HeartPulse className="w-4 h-4 text-[#A83B4D]" />
-                    <span>
-                      {selectedLog.casualties.length === 0
-                        ? '0 PCRs logged'
-                        : `PCR Vitals (${selectedLog.casualties.length})`}
-                    </span>
-                  </span>
-                </div>
-
-                {selectedLog.casualties.length === 0 ? (
-                  <div className="p-4 rounded-xl bg-[#F7F1EA] border border-dashed border-[#670626]/25 text-center text-[#7A4E59] text-xs">
-                    0 PCRs logged for this report in PostgreSQL.
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-3">
-                    {selectedLog.casualties.map((cas, idx) => (
-                      <div
-                        key={cas.id || idx}
-                        className="p-4 rounded-xl bg-[#F7F1EA] border border-[#670626]/15 flex flex-col gap-2.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#670626]/12 pb-2">
-                          <div className="flex items-center gap-2">
-                            <span className="px-2.5 py-0.5 rounded-lg bg-[#670626] text-[#F7F1EA] font-black text-xs">
-                              #{idx + 1}
-                            </span>
-                            <span className="text-[#2B010E] font-bold text-sm">{cas.patientName}</span>
-                            <span className="text-[#5C313E] text-xs">
-                              ({cas.age}yo · {cas.gender})
-                            </span>
-                          </div>
-                          <span className="px-2.5 py-0.5 rounded-lg bg-rose-100 border border-rose-700/30 text-rose-900 text-xs font-bold">
-                            {cas.triageTag || 'PCR'}
-                          </span>
-                        </div>
-
-                        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
-                          <div className="p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/12">
-                            <span className="text-[#A83B4D] block text-xs">BP</span>
-                            <span className="text-[#2B010E] font-bold text-sm">
-                              {cas.bloodPressureSystolic}/{cas.bloodPressureDiastolic}
-                            </span>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/12">
-                            <span className="text-[#A83B4D] block text-xs">HR</span>
-                            <span className="text-rose-800 font-bold text-sm">{cas.heartRateBpm} bpm</span>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/12">
-                            <span className="text-[#A83B4D] block text-xs">RR</span>
-                            <span className="text-[#670626] font-bold text-sm">{cas.respiratoryRate}/min</span>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/12">
-                            <span className="text-[#A83B4D] block text-xs">SpO2</span>
-                            <span className="text-emerald-800 font-bold text-sm">{cas.spO2Percent}%</span>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/12">
-                            <span className="text-[#A83B4D] block text-xs">Temp</span>
-                            <span className="text-amber-800 font-bold text-sm">{cas.temperatureCelsius}°C</span>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/12">
-                            <span className="text-[#A83B4D] block text-xs">AVPU</span>
-                            <span className="text-[#670626] font-bold text-sm">{cas.levelOfConsciousness}</span>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1">
-                          <span className="text-[#2B010E]">
-                            <strong className="text-[#670626]">Complaint:</strong> {cas.chiefComplaint || 'N/A'}
-                          </span>
-                          {cas.interventions && cas.interventions.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5">
-                              {cas.interventions.map((intv, i) => (
-                                <span
-                                  key={i}
-                                  className="px-2.5 py-0.5 rounded-lg bg-emerald-100 border border-emerald-700/30 text-emerald-900 text-xs font-semibold"
-                                >
-                                  {intv}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
               {/* Evidence Gallery */}
               <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -1785,7 +1522,7 @@ export const MyReportsPage: React.FC = () => {
                     </span>
                   </span>
 
-                  {!modalIsPcrOnly && selectedLog.evidencePhotos.length < MAX_EVIDENCE_PHOTOS && (
+                  {selectedLog.evidencePhotos.length < MAX_EVIDENCE_PHOTOS && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1834,7 +1571,7 @@ export const MyReportsPage: React.FC = () => {
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-2 border-t border-[#670626]/15">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#670626]/15">
                 {!modalClosed &&
                   !modalRejected &&
                   !modalIsNonIncident &&
@@ -1951,131 +1688,6 @@ export const MyReportsPage: React.FC = () => {
                   <option value="Low">Low</option>
                 </select>
               </div>
-            </div>
-
-            {/* PCR Vitals Builder (empty by default, requires real input when added) */}
-            <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
-              <div className="flex items-center justify-between mb-2.5">
-                <span className="text-[#670626] font-bold">
-                  PCR Vitals ({newCasualties.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={handleAddCasualtyRow}
-                  className="px-3 py-1.5 rounded-lg bg-[#670626] hover:bg-[#4A041A] text-[#F7F1EA] font-bold text-xs cursor-pointer"
-                >
-                  + Add Patient
-                </button>
-              </div>
-              {newCasualties.length === 0 ? (
-                <p className="text-xs text-[#5C313E]">
-                  0 PCRs added. Click + Add Patient to attach real patient vitals.
-                </p>
-              ) : (
-                <div className="flex flex-col gap-3 max-h-64 overflow-y-auto">
-                  {newCasualties.map((c, i) => (
-                    <div
-                      key={c.id}
-                      className="p-3 rounded-lg bg-[#F7F1EA] border border-[#670626]/15 flex flex-col gap-2 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-[#670626]">Patient #{i + 1}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveDraftCasualty(c.id)}
-                          className="text-[#991B1B] hover:underline inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Remove</span>
-                        </button>
-                      </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        <input
-                          type="text"
-                          required
-                          placeholder="Patient Name *"
-                          value={c.patientName}
-                          onChange={(e) => handleUpdateDraftCasualty(c.id, 'patientName', e.target.value)}
-                          className="col-span-2 px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <input
-                          type="number"
-                          required
-                          min={0}
-                          placeholder="Age *"
-                          value={c.age}
-                          onChange={(e) => handleUpdateDraftCasualty(c.id, 'age', e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <select
-                          value={c.gender}
-                          onChange={(e) => handleUpdateDraftCasualty(c.id, 'gender', e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        >
-                          <option value="Male">Male</option>
-                          <option value="Female">Female</option>
-                          <option value="Unknown">Unknown</option>
-                        </select>
-                        <input
-                          type="number"
-                          required
-                          placeholder="BP Sys *"
-                          value={c.bloodPressureSystolic}
-                          onChange={(e) =>
-                            handleUpdateDraftCasualty(c.id, 'bloodPressureSystolic', e.target.value)
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <input
-                          type="number"
-                          required
-                          placeholder="BP Dia *"
-                          value={c.bloodPressureDiastolic}
-                          onChange={(e) =>
-                            handleUpdateDraftCasualty(c.id, 'bloodPressureDiastolic', e.target.value)
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <input
-                          type="number"
-                          required
-                          placeholder="HR BPM *"
-                          value={c.heartRateBpm}
-                          onChange={(e) => handleUpdateDraftCasualty(c.id, 'heartRateBpm', e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <input
-                          type="number"
-                          required
-                          placeholder="SpO2 % *"
-                          value={c.spO2Percent}
-                          onChange={(e) => handleUpdateDraftCasualty(c.id, 'spO2Percent', e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <input
-                          type="number"
-                          required
-                          placeholder="RR /min *"
-                          value={c.respiratoryRate}
-                          onChange={(e) =>
-                            handleUpdateDraftCasualty(c.id, 'respiratoryRate', e.target.value)
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                        <input
-                          type="text"
-                          placeholder="Chief Complaint"
-                          value={c.chiefComplaint}
-                          onChange={(e) =>
-                            handleUpdateDraftCasualty(c.id, 'chiefComplaint', e.target.value)
-                          }
-                          className="col-span-3 px-2.5 py-1.5 rounded-lg bg-[#FFFBF7] border border-[#D8C1B5]"
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
 
             <div className="flex flex-col gap-1.5">

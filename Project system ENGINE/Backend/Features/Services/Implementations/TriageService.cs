@@ -9,6 +9,7 @@ using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
+using Backend.Features.DBInfrastructure;
 using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Repositories.Implementations;
 using Backend.Features.Repositories.Interfaces;
@@ -141,6 +142,8 @@ public class TriageService(
             if (!autoDispatchEnabled)
                 return;
 
+            await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct);
+
             List<string> involvedAgencies = ReportService.ToInvolvedAgencies(report.VisibilityScope);
 
             await standbyDispatchStrategy.SelectAndDispatchOptimalUnitAsync(
@@ -188,6 +191,8 @@ public class TriageService(
 
         if (report.Status is ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected)
             return (false, $"Cannot allocate a unit to a report that is already {report.Status}.");
+
+        await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct);
 
         List<DutyUnit>? cachedUnits = null;
         var resolvedUnits = new List<DutyUnit>();
@@ -437,6 +442,9 @@ public class TriageService(
                 .Distinct()
                 .ToList();
         }
+
+        if (requestedAddIds.Count > 0)
+            await DatabaseSeeder.EnsureDefaultFieldUnitsSeededAsync(db, ct);
 
         List<DutyUnit>? cachedUnits = null;
         var unitsToAdd = new List<DutyUnit>();

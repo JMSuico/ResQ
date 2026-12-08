@@ -34,6 +34,11 @@ public class MultiLayerBiometricLoginStrategy(
     public const double MinimumLivenessThreshold = 0.70;
     private const int HybridTopKCandidates = 12;
     private const int MaxConcurrentClaudeComparisons = 3;
+    private const long MaxFallbackFaceCaptureBytes = 5L * 1024 * 1024;
+    private const long MaxEncryptedFallbackDiskBytes = MaxFallbackFaceCaptureBytes + 64L;
+    private const double StrongCosineFallbackThreshold = 0.85;
+    private const string DefaultMissingEnrollmentMessage =
+        "No active biometric enrollment found for this account. Please sign in with password.";
 
     private static readonly string[] GeometricComparisonKeys =
     [
@@ -225,7 +230,29 @@ public class MultiLayerBiometricLoginStrategy(
             }
             else
             {
-                layer3FailureReason = await ResolveTargetedLayer3FailureReasonAsync(targetUser.Id, nowUtc, ct);
+                string? blockingReason = await TryGetTargetedNonReadyReasonAsync(targetUser.Id, nowUtc, ct);
+                if (blockingReason != null)
+                {
+                    layer3FailureReason = blockingReason;
+                }
+                else if (targetUser.Status == AccountStatus.Verified &&
+                         IsPortalOriginAllowed(targetUser.Role, context.PortalOrigin))
+                {
+                    BiometricEnrollment? fallbackEnrollment =
+                        await TryBuildFallbackEnrollmentFromUserFacePathAsync(targetUser, ct);
+                    if (fallbackEnrollment != null && IsUsableEnrollment(fallbackEnrollment))
+                    {
+                        candidateEnrollments.Add(fallbackEnrollment);
+                    }
+                    else
+                    {
+                        layer3FailureReason = DefaultMissingEnrollmentMessage;
+                    }
+                }
+                else
+                {
+                    layer3FailureReason = DefaultMissingEnrollmentMessage;
+                }
             }
         }
         else
@@ -323,7 +350,7 @@ public class MultiLayerBiometricLoginStrategy(
             Score = layer3Passed ? 1.0 : 0.0,
             Detail = layer3Passed
                 ? $"Loaded {candidateEnrollments.Count} active trained biometric template(s) ({poseGalleryCount} with cached 4-pose gallery; {(normalizedEmail != null ? "1:1 Targeted" : "1:N Identification")})."
-                : layer3FailureReason ?? "No active biometric enrollment found for this account. Please sign in with password."
+                : layer3FailureReason ?? DefaultMissingEnrollmentMessage
         });
 
         if (!layer3Passed)
@@ -467,6 +494,23 @@ public class MultiLayerBiometricLoginStrategy(
                     isOneToOne: true,
                     deterministicThreshold,
                     roboflowSuffix);
+            }
+
+            if (claudeResult.IsLiveHuman &&
+                !IsExplicitSpoofVerdict(claudeResult) &&
+                claudeResult.Similarity >= 0.45 &&
+                liveVector is { Length: > 0 } &&
+                target.Enrollment.EncryptedTemplateData is { Length: > 0 } &&
+                target.LocalCosine >= StrongCosineFallbackThreshold)
+            {
+                double cosineScore = Math.Round(Math.Clamp(target.LocalCosine, 0.0, 1.0), 4);
+                return new Layer4VerificationOutcome(
+                    Passed: true,
+                    UsedHybridMode: true,
+                    FinalScore: cosineScore,
+                    EffectiveThreshold: StrongCosineFallbackThreshold,
+                    MatchedEnrollment: target.Enrollment,
+                    Detail: $"128-D Cosine strong fallback verified ({cosineScore:F4} >= {StrongCosineFallbackThreshold:F2}) after borderline Claude lighting/pose check ({claudeResult.Similarity:F2}).{roboflowSuffix}");
             }
 
             double rejectedScore = Math.Round(Math.Clamp(claudeResult.Similarity, 0.0, 1.0), 4);
@@ -647,7 +691,9 @@ public class MultiLayerBiometricLoginStrategy(
         bool passed = bestEnrollment != null && maxSimilarity >= threshold;
         string detail = passed
             ? $"128-D Cosine similarity {clampedSimilarity:F4} >= {threshold:F2} threshold verified.{roboflowSuffix}"
-            : $"Biometric {(isOneToOne ? "1:1" : "1:N")} verification failed: Cosine similarity ({clampedSimilarity:F4}) is below the {threshold:F2} security threshold. Identity mismatch rejected.{roboflowSuffix}";
+            : bestEnrollment == null
+                ? $"Biometric {(isOneToOne ? "1:1" : "1:N")} verification failed: No 128-D enrolled template available for deterministic cosine verification and hybrid Claude Vision pose verification is unavailable.{roboflowSuffix}"
+                : $"Biometric {(isOneToOne ? "1:1" : "1:N")} verification failed: Cosine similarity ({clampedSimilarity:F4}) is below the {threshold:F2} security threshold. Identity mismatch rejected.{roboflowSuffix}";
 
         return new Layer4VerificationOutcome(
             Passed: passed,
@@ -798,6 +844,11 @@ public class MultiLayerBiometricLoginStrategy(
         return centerSlice;
     }
 
+    private static bool IsExplicitSpoofVerdict(ClaudeBiometricIdentityResult? result) =>
+        result is not null &&
+        (!result.IsLiveHuman ||
+         string.Equals(result.ErrorCode?.Trim(), "LIVENESS_SPOOF_REJECTED", StringComparison.OrdinalIgnoreCase));
+
     private static bool IsTransientClaudeFailure(ClaudeBiometricIdentityResult? result)
     {
         if (result == null || string.IsNullOrWhiteSpace(result.ErrorCode))
@@ -923,7 +974,7 @@ public class MultiLayerBiometricLoginStrategy(
         return $"Biometric {modeLabel} hybrid verification failed: Claude cached-pose identity mismatch (similarity: {sim:F4} < {claudeThreshold:F2}). {claudeResult?.Reason}".Trim();
     }
 
-    private async Task<string> ResolveTargetedLayer3FailureReasonAsync(
+    private async Task<string?> TryGetTargetedNonReadyReasonAsync(
         Guid userId,
         DateTime nowUtc,
         CancellationToken ct)
@@ -943,8 +994,171 @@ public class MultiLayerBiometricLoginStrategy(
             .Take(5)
             .ToListAsync(ct);
 
-        return TryClassifyNonReadyEnrollmentReason(activeRows, nowUtc)
-            ?? "No active biometric enrollment found for this account. Please sign in with password.";
+        return TryClassifyNonReadyEnrollmentReason(activeRows, nowUtc);
+    }
+
+    private static async Task<BiometricEnrollment?> TryBuildFallbackEnrollmentFromUserFacePathAsync(
+        User targetUser,
+        CancellationToken ct)
+    {
+        string? safePath = ResolveSafeFaceCapturePath(targetUser.FaceCapturePath);
+        if (safePath == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var fileInfo = new FileInfo(safePath);
+            if (!fileInfo.Exists ||
+                fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                fileInfo.Length <= 0 ||
+                fileInfo.Length > MaxEncryptedFallbackDiskBytes)
+            {
+                return null;
+            }
+
+            byte[] rawBytes = await File.ReadAllBytesAsync(safePath, ct);
+            byte[] imageBytes;
+
+            if (IsEncryptedCapturePayload(rawBytes))
+            {
+                var (decryptedBytes, _) = await CaptureStorageHelper.ReadCaptureFileAsync(safePath, ct);
+                if (rawBytes.Length > 200 &&
+                    decryptedBytes.AsSpan().SequenceEqual(CaptureStorageHelper.GenerateSyntheticFallbackPng()))
+                {
+                    return null;
+                }
+
+                imageBytes = decryptedBytes;
+            }
+            else
+            {
+                imageBytes = rawBytes;
+            }
+
+            if (imageBytes.Length == 0 || imageBytes.Length > MaxFallbackFaceCaptureBytes)
+            {
+                return null;
+            }
+
+            string? mime = InferFallbackImageMime(imageBytes, safePath);
+            if (mime == null)
+            {
+                return null;
+            }
+
+            string dataUrl = $"data:{mime};base64,{Convert.ToBase64String(imageBytes)}";
+            string poseFramesJson = JsonSerializer.Serialize(new
+            {
+                bestFrames = new Dictionary<string, string> { ["CENTER"] = dataUrl }
+            });
+
+            return new BiometricEnrollment
+            {
+                UserId = targetUser.Id,
+                User = targetUser,
+                EnrollmentStatus = "ACTIVE",
+                TrainingStatus = "READY",
+                PoseFramesJson = poseFramesJson,
+                EncryptedTemplateData = [],
+                TemplateFormat = "FACE_CAPTURE_FALLBACK_POSE",
+                EnrolledAtUtc = targetUser.UpdatedAt != default ? targetUser.UpdatedAt : DateTime.UtcNow
+            };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ResolveSafeFaceCapturePath(string? rawFaceCapturePath)
+    {
+        if (string.IsNullOrWhiteSpace(rawFaceCapturePath) || rawFaceCapturePath.IndexOf('\0') >= 0)
+        {
+            return null;
+        }
+
+        string trimmed = rawFaceCapturePath.Trim();
+        if (trimmed.Contains("://", StringComparison.Ordinal) ||
+            trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        List<string> candidatePaths = [];
+        if (Path.IsPathRooted(trimmed))
+        {
+            candidatePaths.Add(trimmed);
+        }
+        else
+        {
+            string[] segments = trimmed.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Any(s => s == ".."))
+            {
+                return null;
+            }
+
+            candidatePaths.Add(Path.Combine(Directory.GetCurrentDirectory(), trimmed));
+            candidatePaths.Add(Path.Combine(AppContext.BaseDirectory, trimmed));
+        }
+
+        foreach (string candidate in candidatePaths)
+        {
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(candidate);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (CaptureStorageHelper.IsPathWithinAllowedRoots(fullPath) && File.Exists(fullPath))
+            {
+                return fullPath;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsEncryptedCapturePayload(byte[] bytes) =>
+        bytes.Length >= 4 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x51 &&
+        bytes[2] == 0x54 &&
+        bytes[3] == 0x43;
+
+    private static string? InferFallbackImageMime(byte[] imageBytes, string filePath)
+    {
+        if (CaptureStorageHelper.ValidatePngHeader(imageBytes))
+        {
+            return "image/png";
+        }
+
+        if (CaptureStorageHelper.ValidateJpegHeader(imageBytes))
+        {
+            return "image/jpeg";
+        }
+
+        if (CaptureStorageHelper.ValidateWebpHeader(imageBytes))
+        {
+            return "image/webp";
+        }
+
+        string effectivePath = filePath.EndsWith(".enc", StringComparison.OrdinalIgnoreCase)
+            ? filePath[..^4]
+            : filePath;
+
+        return Path.GetExtension(effectivePath).ToLowerInvariant() switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".webp" => "image/webp",
+            _ => null
+        };
     }
 
     private async Task<string> ResolveIdentificationLayer3FailureReasonAsync(

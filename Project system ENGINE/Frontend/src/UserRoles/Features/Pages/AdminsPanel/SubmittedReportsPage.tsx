@@ -15,7 +15,7 @@ import {
   FileText,
   Check,
   X,
-  HeartPulse,
+  Phone,
   MapPin,
   RefreshCw,
   Activity,
@@ -45,7 +45,6 @@ import {
 } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
-import { getPcrRecords, PatientCareRecord } from '@/Endpoints/responderOpsApi';
 import {
   SearchBar,
   Dropdown,
@@ -76,26 +75,6 @@ import {
   type InvestigationStatusGroup
 } from './Shared/adminCommandHelpers';
 
-export interface PcrCasualtyItem {
-  id: string;
-  patientName: string;
-  age: number;
-  gender: string;
-  levelOfConsciousness: string;
-  bpSystolic: number;
-  bpDiastolic: number;
-  heartRate: number;
-  respiratoryRate: number;
-  spO2: number;
-  glucose: number;
-  temp: number;
-  receivingHospital: string;
-  chiefComplaint: string;
-  narrative: string;
-  interventions: string[];
-  recordedAt: string;
-}
-
 interface ReportEvidenceApiItem {
   id?: string;
   url?: string;
@@ -105,26 +84,6 @@ interface ReportEvidenceApiItem {
   createdAtUtc?: string;
   taggedColleagues?: TaggedColleagueItem[];
 }
-
-const mapPcrToCasualty = (p: PatientCareRecord): PcrCasualtyItem => ({
-  id: p.id,
-  patientName: p.patientName || 'Unidentified Patient',
-  age: p.age ?? 0,
-  gender: p.gender || 'Unspecified',
-  levelOfConsciousness: p.levelOfConsciousness || 'Alert',
-  bpSystolic: p.bloodPressureSystolic ?? 0,
-  bpDiastolic: p.bloodPressureDiastolic ?? 0,
-  heartRate: p.heartRateBpm ?? 0,
-  respiratoryRate: p.respiratoryRate ?? 0,
-  spO2: p.spO2Percent ?? 0,
-  glucose: p.bloodGlucoseMgDl ?? 0,
-  temp: p.temperatureCelsius ?? 0,
-  receivingHospital: p.unitCode || 'Katipunan Rural Health Unit (RHU)',
-  chiefComplaint: p.chiefComplaint || '',
-  narrative: p.narrative || '',
-  interventions: Array.isArray(p.interventions) ? p.interventions : [],
-  recordedAt: p.createdAt || ''
-});
 
 export interface SubmittedReportRecord {
   id: string;
@@ -137,6 +96,7 @@ export interface SubmittedReportRecord {
   latitude: number;
   longitude: number;
   ipAddress: string;
+  reporterContactNumber?: string | null;
   reporterRole?: string;
   responderName: string;
   responderUnit: string;
@@ -152,7 +112,6 @@ export interface SubmittedReportRecord {
   isRejected?: boolean;
   allocatedUnitCode?: string | null;
   evidencePhotos: Array<{ url: string; timestamp?: string; caption?: string }>;
-  casualties: PcrCasualtyItem[];
   notes?: string;
   roboflowModelId?: string | null;
   roboflowPrediction?: string | null;
@@ -208,7 +167,6 @@ const getAgencyVisibilityTokens = (r: SubmittedReportRecord): string[] => {
 
 export const SubmittedReportsPage: FC = () => {
   const [reports, setReports] = useState<SubmittedReportRecord[]>([]);
-  const [dossierPcrByReportId, setDossierPcrByReportId] = useState<Record<string, PcrCasualtyItem[]>>({});
   const [dossierEvidencesByReportId, setDossierEvidencesByReportId] = useState<
     Record<string, Array<{ url: string; timestamp?: string; caption?: string }>>
   >({});
@@ -238,80 +196,78 @@ export const SubmittedReportsPage: FC = () => {
   const loadSubmittedReports = useCallback(async (): Promise<void> => {
     try {
       const backendReports = await getAllReports();
-      if (!Array.isArray(backendReports)) {
-        setReports([]);
-        return;
-      }
 
-      const mapped: SubmittedReportRecord[] = backendReports
-        .filter((rep): rep is ReportItem => Boolean(rep && rep.id))
-        .map((rep) => {
-          const s = (rep.status || 'Reported').toLowerCase();
-          const isRejected = s === 'rejected' || s === 'declined';
-          const isClosed =
-            s === 'resolved' ||
-            s === 'completed' ||
-            s === 'closed' ||
-            s === 'done' ||
-            Boolean(rep.closedAt) ||
-            Boolean(rep.resolvedAt);
-          const isVerified =
-            !isRejected &&
-            !isClosed &&
-            (Boolean(rep.verifiedAt) || s === 'verified' || Boolean(rep.isVerified));
-          const safePhoto = rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : null;
-          const refCode = rep.referenceCode || `RESQ-${rep.id.slice(0, 8).toUpperCase()}`;
-          const rawLat = Number(rep.currentLatitude ?? rep.latitude);
-          const rawLng = Number(rep.currentLongitude ?? rep.longitude);
-          const safeLat = Number.isFinite(rawLat) ? rawLat : KATIPUNAN_BASE_COORDS.latitude;
-          const safeLng = Number.isFinite(rawLng) ? rawLng : KATIPUNAN_BASE_COORDS.longitude;
-          const resolvedLocation = resolveDisplayLocationLabel(rep.locationLabel, safeLat, safeLng);
+      const safeReports: ReportItem[] = Array.isArray(backendReports)
+        ? backendReports.filter((rep): rep is ReportItem => Boolean(rep && rep.id))
+        : [];
 
-          return {
-            id: rep.id,
-            referenceCode: refCode,
-            title: rep.title || 'Field Incident Report',
-            category: rep.category || 'VehicularAccident',
-            severity: rep.severity || 'Medium',
-            status: rep.status || 'Reported',
-            locationLabel: resolvedLocation,
-            latitude: safeLat,
-            longitude: safeLng,
-            ipAddress: rep.submittedIpAddress || 'Unavailable',
-            reporterRole: rep.reporterRole || undefined,
-            responderName: rep.reporterName || 'Unknown Reporter',
-            responderUnit: rep.allocatedUnitCode || rep.recommendedAgencyUnit || 'UNASSIGNED',
-            recommendedAgencyUnit: rep.recommendedAgencyUnit ?? null,
-            visibilityScope: rep.visibilityScope,
-            involvedAgencies: Array.isArray(rep.involvedAgencies) ? rep.involvedAgencies : undefined,
-            submittedAt: rep.createdAt || new Date().toISOString(),
-            isVerified,
-            verifiedAt: rep.verifiedAt || null,
-            verifiedBy: isVerified ? 'LDRRMO Admin Command' : undefined,
-            isClosed,
-            closedAt: rep.closedAt || rep.resolvedAt || null,
-            isRejected,
-            allocatedUnitCode: rep.allocatedUnitCode,
-            evidencePhotos: safePhoto ? [{ url: safePhoto, timestamp: rep.createdAt, caption: 'Attached Evidence' }] : [],
-            casualties: [],
-            notes: rep.note || '',
-            roboflowModelId: rep.roboflowModelId,
-            roboflowPrediction: rep.roboflowPrediction,
-            roboflowConfidence: rep.roboflowConfidence,
-            roboflowNeedsReview: rep.roboflowNeedsReview,
-            claudeModelUsed: rep.claudeModelUsed,
-            claudeSituationSummary: rep.claudeSituationSummary,
-            claudeVisibleHazards: rep.claudeVisibleHazards,
-            pointerIconType: rep.pointerIconType,
-            aiAutoApproved: Boolean(rep.aiAutoApproved),
-            aiVerificationStatus: rep.aiVerificationStatus ?? null,
-            closureSummary: rep.closureSummary ?? null,
-            closureApprovalMode: rep.closureApprovalMode ?? null,
-            investigationStatus: rep.investigationStatus ?? 'Unspecified',
-            investigationStatusUpdatedAt: rep.investigationStatusUpdatedAt ?? null,
-            taggedColleagues: Array.isArray(rep.taggedColleagues) ? rep.taggedColleagues : []
-          };
-        });
+      const mapped: SubmittedReportRecord[] = safeReports.map((rep) => {
+        const s = (rep.status || 'Reported').toLowerCase();
+        const isRejected = s === 'rejected' || s === 'declined';
+        const isClosed =
+          s === 'resolved' ||
+          s === 'completed' ||
+          s === 'closed' ||
+          s === 'done' ||
+          Boolean(rep.closedAt) ||
+          Boolean(rep.resolvedAt);
+        const isVerified =
+          !isRejected &&
+          !isClosed &&
+          (Boolean(rep.verifiedAt) || s === 'verified' || Boolean(rep.isVerified));
+        const safePhoto = rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : null;
+        const refCode = rep.referenceCode || `RESQ-${rep.id.slice(0, 8).toUpperCase()}`;
+        const rawLat = Number(rep.currentLatitude ?? rep.latitude);
+        const rawLng = Number(rep.currentLongitude ?? rep.longitude);
+        const safeLat = Number.isFinite(rawLat) ? rawLat : KATIPUNAN_BASE_COORDS.latitude;
+        const safeLng = Number.isFinite(rawLng) ? rawLng : KATIPUNAN_BASE_COORDS.longitude;
+        const resolvedLocation = resolveDisplayLocationLabel(rep.locationLabel, safeLat, safeLng);
+
+        return {
+          id: rep.id,
+          referenceCode: refCode,
+          title: rep.title || 'Field Incident Report',
+          category: rep.category || 'VehicularAccident',
+          severity: rep.severity || 'Medium',
+          status: rep.status || 'Reported',
+          locationLabel: resolvedLocation,
+          latitude: safeLat,
+          longitude: safeLng,
+          ipAddress: rep.submittedIpAddress || 'Unavailable',
+          reporterContactNumber: rep.reporterContactNumber?.trim() || null,
+          reporterRole: rep.reporterRole || undefined,
+          responderName: rep.reporterName || 'Unknown Reporter',
+          responderUnit: rep.allocatedUnitCode || rep.recommendedAgencyUnit || 'UNASSIGNED',
+          recommendedAgencyUnit: rep.recommendedAgencyUnit ?? null,
+          visibilityScope: rep.visibilityScope,
+          involvedAgencies: Array.isArray(rep.involvedAgencies) ? rep.involvedAgencies : undefined,
+          submittedAt: rep.createdAt || new Date().toISOString(),
+          isVerified,
+          verifiedAt: rep.verifiedAt || null,
+          verifiedBy: isVerified ? 'LDRRMO Admin Command' : undefined,
+          isClosed,
+          closedAt: rep.closedAt || rep.resolvedAt || null,
+          isRejected,
+          allocatedUnitCode: rep.allocatedUnitCode,
+          evidencePhotos: safePhoto ? [{ url: safePhoto, timestamp: rep.createdAt, caption: 'Attached Evidence' }] : [],
+          notes: rep.note || '',
+          roboflowModelId: rep.roboflowModelId,
+          roboflowPrediction: rep.roboflowPrediction,
+          roboflowConfidence: rep.roboflowConfidence,
+          roboflowNeedsReview: rep.roboflowNeedsReview,
+          claudeModelUsed: rep.claudeModelUsed,
+          claudeSituationSummary: rep.claudeSituationSummary,
+          claudeVisibleHazards: rep.claudeVisibleHazards,
+          pointerIconType: rep.pointerIconType,
+          aiAutoApproved: Boolean(rep.aiAutoApproved),
+          aiVerificationStatus: rep.aiVerificationStatus ?? null,
+          closureSummary: rep.closureSummary ?? null,
+          closureApprovalMode: rep.closureApprovalMode ?? null,
+          investigationStatus: rep.investigationStatus ?? 'Unspecified',
+          investigationStatusUpdatedAt: rep.investigationStatusUpdatedAt ?? null,
+          taggedColleagues: Array.isArray(rep.taggedColleagues) ? rep.taggedColleagues : []
+        };
+      });
 
       setReports(mapped);
     } catch (err) {
@@ -325,17 +281,7 @@ export const SubmittedReportsPage: FC = () => {
     setIsLoadingDossier(true);
 
     try {
-      const [pcrs, evidences] = await Promise.all([
-        getPcrRecords(reportId).catch(() => [] as PatientCareRecord[]),
-        getReportEvidences(reportId).catch(() => [] as ReportEvidenceApiItem[])
-      ]);
-
-      if (Array.isArray(pcrs)) {
-        setDossierPcrByReportId((prev) => ({
-          ...prev,
-          [reportId]: pcrs.map(mapPcrToCasualty)
-        }));
-      }
+      const evidences = await getReportEvidences(reportId).catch(() => [] as ReportEvidenceApiItem[]);
 
       if (Array.isArray(evidences)) {
         const mappedEvidences = evidences
@@ -378,6 +324,16 @@ export const SubmittedReportsPage: FC = () => {
 
   useEffect(() => {
     void loadSubmittedReports();
+  }, [loadSubmittedReports]);
+
+  useEffect(() => {
+    const handleReportEvent = (): void => {
+      void loadSubmittedReports();
+    };
+    window.addEventListener('resqtrack:report', handleReportEvent);
+    return () => {
+      window.removeEventListener('resqtrack:report', handleReportEvent);
+    };
   }, [loadSubmittedReports]);
 
   useValueRefreshAuto(loadSubmittedReports, { intervalMs: 8000 });
@@ -958,6 +914,7 @@ export const SubmittedReportsPage: FC = () => {
           String(r.responderName ?? '').toLowerCase().includes(query) ||
           String(r.responderUnit ?? '').toLowerCase().includes(query) ||
           String(r.locationLabel ?? '').toLowerCase().includes(query) ||
+          String(r.reporterContactNumber ?? '').toLowerCase().includes(query) ||
           String(r.category ?? '').toLowerCase().includes(query)
       );
     }
@@ -999,7 +956,6 @@ export const SubmittedReportsPage: FC = () => {
     const base = reports.find((r) => r.id === selectedReportId) || null;
     if (!base) return null;
 
-    const dossierCasualties = dossierPcrByReportId[base.id];
     const dossierEvidences = dossierEvidencesByReportId[base.id] || [];
     const mergedEvidences = [...base.evidencePhotos];
     dossierEvidences.forEach((ev) => {
@@ -1019,11 +975,10 @@ export const SubmittedReportsPage: FC = () => {
 
     return {
       ...base,
-      casualties: dossierCasualties ?? base.casualties,
       evidencePhotos: mergedEvidences,
       taggedColleagues: Array.from(colleagueMap.values())
     };
-  }, [reports, selectedReportId, dossierPcrByReportId, dossierEvidencesByReportId, dossierColleaguesByReportId]);
+  }, [reports, selectedReportId, dossierEvidencesByReportId, dossierColleaguesByReportId]);
 
   const selectedInvestigationBadge = useMemo(
     () => (selectedReport ? formatInvestigationStatusBadge(selectedReport.investigationStatus) : null),
@@ -1203,7 +1158,6 @@ export const SubmittedReportsPage: FC = () => {
                 <tr>
                   <th className="py-3.5 px-4">Ref Code & Incident</th>
                   <th className="py-3.5 px-4">Responding Unit / Reporter</th>
-                  <th className="py-3.5 px-4">Casualties / PCR</th>
                   <th className="py-3.5 px-4">Evidence</th>
                   <th className="py-3.5 px-4">Status &amp; AI Triage</th>
                   <th className="py-3.5 px-4 text-right">Actions</th>
@@ -1296,24 +1250,15 @@ export const SubmittedReportsPage: FC = () => {
                       <td className="py-4 px-4 font-sans">
                         <p className="text-[#670626] text-sm font-bold">{r.responderName}</p>
                         <p className="text-xs font-mono text-[#A83B4D] font-bold mt-0.5">{r.responderUnit}</p>
+                        {r.reporterContactNumber && (
+                          <p className="text-xs font-mono text-[#670626] font-bold mt-0.5 flex items-center gap-1">
+                            <Phone className="w-3 h-3 text-[#A83B4D] flex-shrink-0" />
+                            <span>Contact: {r.reporterContactNumber}</span>
+                          </p>
+                        )}
                         <p className="text-xs font-mono text-[#670626]/75 mt-0.5">
                           {formatDateTimeWithSecondsAmPm(r.submittedAt)}
                         </p>
-                      </td>
-
-                      <td className="py-4 px-4">
-                        {r.casualties.length > 0 ? (
-                          <div>
-                            <span className="px-2.5 py-0.5 rounded bg-[#F7F1EA] text-[#670626] border border-[#670626]/20 font-bold text-xs">
-                              {r.casualties.length} CASUALTIES
-                            </span>
-                            <p className="text-xs text-[#A83B4D] font-sans mt-1 truncate max-w-[160px]">
-                              {r.casualties.map((c) => c.patientName).join(', ')}
-                            </p>
-                          </div>
-                        ) : (
-                          <span className="text-[#A83B4D] text-xs">0 Recorded</span>
-                        )}
                       </td>
 
                       <td className="py-4 px-4">
@@ -1522,21 +1467,23 @@ export const SubmittedReportsPage: FC = () => {
                   </p>
 
                   <div className={`${CLAY_WELL} mt-3 p-3 text-xs font-mono space-y-1.5`}>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#A83B4D]">Responder:</span>
-                      <span className="font-bold text-[#670626]">{r.responderName}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#A83B4D] flex-shrink-0">Responder:</span>
+                      <span className="font-bold text-[#670626] min-w-0 truncate text-right">{r.responderName}</span>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#A83B4D]">Unit:</span>
-                      <span className="font-bold text-[#670626]">{r.responderUnit}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#A83B4D] flex-shrink-0">Unit:</span>
+                      <span className="font-bold text-[#670626] min-w-0 truncate text-right">{r.responderUnit}</span>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#A83B4D]">Casualties:</span>
-                      <span className="font-bold text-[#670626]">{r.casualties.length} recorded</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#A83B4D] flex-shrink-0">Contact No.:</span>
+                      <span className="font-bold text-[#670626] min-w-0 truncate text-right">
+                        {r.reporterContactNumber || 'Not provided'}
+                      </span>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#A83B4D]">Submitted:</span>
-                      <span className="text-[#670626]">{formatDateTimeWithSecondsAmPm(r.submittedAt)}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#A83B4D] flex-shrink-0">Submitted:</span>
+                      <span className="text-[#670626] min-w-0 truncate text-right">{formatDateTimeWithSecondsAmPm(r.submittedAt)}</span>
                     </div>
                   </div>
 
@@ -1592,83 +1539,83 @@ export const SubmittedReportsPage: FC = () => {
                   </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {isNonIncident && (
-                      <AdminButton
-                        variant="warning"
-                        size="xs"
-                        isLoading={sendingWarningId === r.id}
-                        onClick={() => void handleSendNonIncidentWarning(r.id)}
-                        icon={<AlertTriangle className="w-3 h-3" />}
-                      >
-                        Send Warning
-                      </AdminButton>
-                    )}
-                    {!isNonIncident && isVerifyEligible && isResponder ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
-                        <ShieldCheck className="w-3 h-3" />
-                        Admin Manual Approval
-                      </span>
-                    ) : (
-                      !isNonIncident &&
-                      isVerifyEligible &&
-                      r.evidencePhotos.length > 0 && (
+                      {isNonIncident && (
                         <AdminButton
-                          variant="primary"
+                          variant="warning"
                           size="xs"
-                          disabled={aiProcessingId === r.id}
-                          onClick={() => void handleAiAutoApprove(r.id)}
-                          icon={
-                            aiProcessingId === r.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Sparkles className="w-3 h-3" />
-                            )
-                          }
+                          isLoading={sendingWarningId === r.id}
+                          onClick={() => void handleSendNonIncidentWarning(r.id)}
+                          icon={<AlertTriangle className="w-3 h-3" />}
                         >
-                          {aiProcessingId === r.id ? 'Processing…' : 'AI Auto-Approve'}
+                          Send Warning
                         </AdminButton>
-                      )
-                    )}
-                    {isVerifyEligible && (
-                      <>
-                        {!isNonIncident && (
+                      )}
+                      {!isNonIncident && isVerifyEligible && isResponder ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
+                          <ShieldCheck className="w-3 h-3" />
+                          Admin Manual Approval
+                        </span>
+                      ) : (
+                        !isNonIncident &&
+                        isVerifyEligible &&
+                        r.evidencePhotos.length > 0 && (
                           <AdminButton
-                            variant="success"
+                            variant="primary"
                             size="xs"
-                            onClick={() => void handleVerifyOrRejectReport(r.id, 'Verified')}
+                            disabled={aiProcessingId === r.id}
+                            onClick={() => void handleAiAutoApprove(r.id)}
+                            icon={
+                              aiProcessingId === r.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Sparkles className="w-3 h-3" />
+                              )
+                            }
                           >
-                            Verify
+                            {aiProcessingId === r.id ? 'Processing…' : 'AI Auto-Approve'}
                           </AdminButton>
-                        )}
+                        )
+                      )}
+                      {isVerifyEligible && (
+                        <>
+                          {!isNonIncident && (
+                            <AdminButton
+                              variant="success"
+                              size="xs"
+                              onClick={() => void handleVerifyOrRejectReport(r.id, 'Verified')}
+                            >
+                              Verify
+                            </AdminButton>
+                          )}
+                          <AdminButton
+                            variant="danger"
+                            size="xs"
+                            onClick={() => void handleVerifyOrRejectReport(r.id, 'Rejected')}
+                          >
+                            Reject
+                          </AdminButton>
+                        </>
+                      )}
+                      {!isNonIncident && hasClosureEvidencePending && (
                         <AdminButton
-                          variant="danger"
+                          variant="success"
                           size="xs"
-                          onClick={() => void handleVerifyOrRejectReport(r.id, 'Rejected')}
+                          disabled={closureProcessingId === r.id}
+                          onClick={() => void handleApproveClosure(r.id, false)}
+                          icon={<ShieldCheck className="w-3 h-3" />}
                         >
-                          Reject
+                          Approve Done
                         </AdminButton>
-                      </>
-                    )}
-                    {!isNonIncident && hasClosureEvidencePending && (
-                      <AdminButton
-                        variant="success"
-                        size="xs"
-                        disabled={closureProcessingId === r.id}
-                        onClick={() => void handleApproveClosure(r.id, false)}
-                        icon={<ShieldCheck className="w-3 h-3" />}
-                      >
-                        Approve Done
-                      </AdminButton>
-                    )}
-                    {!isNonIncident && !r.isClosed && !r.isRejected && (
-                      <AdminButton
-                        variant="outline"
-                        size="xs"
-                        onClick={() => void handleManualClose(r.id)}
-                      >
-                        Close
-                      </AdminButton>
-                    )}
+                      )}
+                      {!isNonIncident && !r.isClosed && !r.isRejected && (
+                        <AdminButton
+                          variant="outline"
+                          size="xs"
+                          onClick={() => void handleManualClose(r.id)}
+                        >
+                          Close
+                        </AdminButton>
+                      )}
                   </div>
                 </div>
               </div>
@@ -1716,39 +1663,45 @@ export const SubmittedReportsPage: FC = () => {
           className="max-w-4xl max-h-[90vh] overflow-y-auto"
         >
           <div className="space-y-6 text-sm text-[#670626]">
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
-              <div className={`${CLAY_WELL} p-3.5`}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Severity</span>
                 <p className="text-base font-black text-[#670626] mt-1">
                   {normalizeIncidentSeverity(selectedReport.severity)}
                 </p>
               </div>
-              <div className={`${CLAY_WELL} p-3.5`}>
+              <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Status</span>
-                <p className="text-base font-black text-[#670626] mt-1">
+                <p className="text-base font-black text-[#670626] mt-1 break-words">
                   {formatIncidentStatusBadge(selectedReport.status, selectedReport.allocatedUnitCode, selectedReport.verifiedAt, selectedReport.closedAt).label}
                 </p>
               </div>
-              <div className={`${CLAY_WELL} p-3.5`}>
+              <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Investigation</span>
                 <div className="mt-1.5">
                   {selectedInvestigationBadge && (
                     <span
-                      className={`inline-block px-2.5 py-0.5 rounded-md text-xs font-mono font-bold ${selectedInvestigationBadge.pillClass}`}
+                      className={`inline-block max-w-full whitespace-normal break-words px-2.5 py-0.5 rounded-md text-xs font-mono font-bold ${selectedInvestigationBadge.pillClass}`}
                     >
                       {selectedInvestigationBadge.label}
                     </span>
                   )}
                 </div>
               </div>
-              <div className={`${CLAY_WELL} p-3.5`}>
+              <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Terminal IP</span>
-                <p className="text-base font-mono font-bold text-[#670626] mt-1">{selectedReport.ipAddress}</p>
+                <p className="text-base font-mono font-bold text-[#670626] mt-1 break-all">{selectedReport.ipAddress}</p>
               </div>
-              <div className={`${CLAY_WELL} p-3.5`}>
+              <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Submitted At</span>
-                <p className="text-xs font-mono text-[#670626] mt-1">
+                <p className="text-xs font-mono text-[#670626] mt-1 break-words">
                   {formatDateTimeWithSecondsAmPm(selectedReport.submittedAt)}
+                </p>
+              </div>
+              <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
+                <span className="text-xs font-mono text-[#A83B4D] uppercase">Contact Number</span>
+                <p className="text-base font-mono font-bold text-[#670626] mt-1 break-all">
+                  {selectedReport.reporterContactNumber || 'Not provided'}
                 </p>
               </div>
             </div>
@@ -1791,76 +1744,6 @@ export const SubmittedReportsPage: FC = () => {
                         alt={`Evidence ${idx + 1}`}
                         className="w-full h-28 object-cover"
                       />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <h4 className="text-sm font-bold text-[#670626] uppercase tracking-wider flex items-center gap-1.5 font-mono mb-2.5">
-                <HeartPulse className="w-4 h-4 text-[#A83B4D]" />
-                Patient Care Records ({selectedReport.casualties.length})
-              </h4>
-
-              {isLoadingDossier && selectedReport.casualties.length === 0 ? (
-                <div className={`${CLAY_WELL} p-6 text-center text-[#A83B4D] font-mono text-sm flex items-center justify-center gap-2`}>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Loading PCRs…</span>
-                </div>
-              ) : selectedReport.casualties.length === 0 ? (
-                <div className={`${CLAY_WELL} p-6 text-center text-[#A83B4D] font-mono text-sm`}>
-                  No PCRs recorded.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {selectedReport.casualties.map((c, i) => (
-                    <div key={c.id || i} className={`${CLAY_WELL} p-4 space-y-3`}>
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#670626]/15 pb-2.5">
-                        <div className="flex items-center gap-2">
-                          <span className="w-6 h-6 rounded-full bg-[#670626] text-[#F7F1EA] font-mono text-xs font-bold flex items-center justify-center">
-                            #{i + 1}
-                          </span>
-                          <span className="font-bold text-[#670626] text-sm">{c.patientName}</span>
-                          <span className="text-[#A83B4D] font-mono text-xs">
-                            ({c.gender}, {c.age} yrs)
-                          </span>
-                        </div>
-                        <span className="text-xs font-mono text-[#670626] font-bold px-2.5 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20">
-                          {c.levelOfConsciousness || 'Conscious'}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center font-mono text-xs">
-                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
-                          <span className="text-[#A83B4D] text-xs block">BP (mmHg)</span>
-                          <span className="font-bold text-[#670626] text-sm mt-0.5 block">
-                            {c.bpSystolic}/{c.bpDiastolic}
-                          </span>
-                        </div>
-                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
-                          <span className="text-[#A83B4D] text-xs block">HR (BPM)</span>
-                          <span className="font-bold text-[#670626] text-sm mt-0.5 block">{c.heartRate}</span>
-                        </div>
-                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
-                          <span className="text-[#A83B4D] text-xs block">SpO2</span>
-                          <span className="font-bold text-emerald-800 text-sm mt-0.5 block">{c.spO2}%</span>
-                        </div>
-                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
-                          <span className="text-[#A83B4D] text-xs block">Resp Rate</span>
-                          <span className="font-bold text-[#670626] text-sm mt-0.5 block">{c.respiratoryRate}/min</span>
-                        </div>
-                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
-                          <span className="text-[#A83B4D] text-xs block">Temp (°C)</span>
-                          <span className="font-bold text-[#670626] text-sm mt-0.5 block">{c.temp}°C</span>
-                        </div>
-                      </div>
-
-                      <div className="text-xs space-y-1">
-                        <p><strong>Receiving Facility:</strong> {c.receivingHospital}</p>
-                        <p><strong>Chief Complaint:</strong> {c.chiefComplaint}</p>
-                        {c.narrative && <p><strong>Clinical Narrative:</strong> {c.narrative}</p>}
-                      </div>
                     </div>
                   ))}
                 </div>
@@ -2040,18 +1923,20 @@ export const SubmittedReportsPage: FC = () => {
                     Approve Done
                   </AdminButton>
                 )}
-              {!isNonIncidentReport(selectedReport) && !selectedReport.isClosed && !selectedReport.isRejected && (
-                <AdminButton
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    void handleManualClose(selectedReport.id);
-                    setIsDetailModalOpen(false);
-                  }}
-                >
-                  Close
-                </AdminButton>
-              )}
+              {!isNonIncidentReport(selectedReport) &&
+                !selectedReport.isClosed &&
+                !selectedReport.isRejected && (
+                  <AdminButton
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      void handleManualClose(selectedReport.id);
+                      setIsDetailModalOpen(false);
+                    }}
+                  >
+                    Close
+                  </AdminButton>
+                )}
               <AdminButton variant="outline" size="sm" onClick={() => setIsDetailModalOpen(false)}>
                 Dismiss
               </AdminButton>

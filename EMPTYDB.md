@@ -11,7 +11,7 @@ Reference commands for emptying `ResQTrackDb` in **Docker (PostgreSQL)** or **Lo
 Make sure Docker Desktop is running and the containers are up (`docker compose up -d`).
 
 ### Option A: Empty Everything **Except the Default Admin** (`ldrrmo.admin@resqtrack.gov.ph`)
-Wipes all reports, dispatches, duty units, biometric enrollments, alert read states, tokens, audit logs, and all non-admin users while keeping `ldrrmo.admin@resqtrack.gov.ph` (`Role = 1`):
+Wipes all reports, dispatches, biometric enrollments, alert read states, tokens, audit logs, and all non-admin users while keeping `ldrrmo.admin@resqtrack.gov.ph` (`Role = 1`) **AND** preserving operational `DutyUnits`, `IncidentFixtures`, and `Settings` (resetting unit statuses back to `OnDuty = 1` so Responder Roster, Admin Dispatch, Map Hydrants, and Auto-Dispatch keep working cleanly):
 
 ```powershell
 @'
@@ -21,17 +21,20 @@ BEGIN
   FOR r IN (
     SELECT tablename FROM pg_tables
     WHERE schemaname = 'public'
-      AND tablename NOT IN ('__EFMigrationsHistory', 'Users', 'Settings')
+      AND tablename NOT IN ('__EFMigrationsHistory', 'Users', 'Settings', 'DutyUnits', 'IncidentFixtures')
   ) LOOP
     EXECUTE 'TRUNCATE TABLE "' || r.tablename || '" RESTART IDENTITY CASCADE;';
   END LOOP;
 END $$;
 
+UPDATE "DutyUnits" SET "Status" = 1;
 DELETE FROM "Users" WHERE "Email" <> 'ldrrmo.admin@resqtrack.gov.ph' OR "Role" <> 1;
 '@ | docker exec -i resqtrack-postgres-primary psql -U postgres -d ResQTrackDb
 
 docker exec resqtrack-redis-cache redis-cli FLUSHALL
 ```
+
+> **Biometric Note After Emptying DB:** Because Option A truncates `BiometricEnrollments`, the default Admin (`ldrrmo.admin@resqtrack.gov.ph`) can sign in via email/password on `:1996/admin/login`, and any new Civilian or Responder must complete Registration (or Admin verification if offline) before signing in with Biometric Login.
 
 Verify only the default Admin remains:
 

@@ -373,6 +373,120 @@ export const isFourPoseComplete = (
   );
 };
 
+const computeCenteredFaceOvalFallbackVector = (
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): number[] => {
+  const roiW = Math.max(8, Math.round(width * 0.5));
+  const roiH = Math.max(8, Math.round(height * 0.6));
+  const roiX = Math.max(0, Math.floor((width - roiW) * 0.5));
+  const roiY = Math.max(0, Math.floor((height - roiH) * 0.5));
+  const ovalCx = roiX + roiW * 0.5;
+  const ovalCy = roiY + roiH * 0.5;
+  const ovalRx = Math.max(1, roiW * 0.5);
+  const ovalRy = Math.max(1, roiH * 0.5);
+
+  const grayRoi = new Float32Array(roiW * roiH);
+  const insideOval = new Uint8Array(roiW * roiH);
+  let sumGray = 0;
+  let sumSqGray = 0;
+  let count = 0;
+
+  for (let dy = 0; dy < roiH; dy++) {
+    const py = roiY + dy;
+    const ny = (py + 0.5 - ovalCy) / ovalRy;
+    const ny2 = ny * ny;
+    for (let dx = 0; dx < roiW; dx++) {
+      const px = roiX + dx;
+      const nx = (px + 0.5 - ovalCx) / ovalRx;
+      if (nx * nx + ny2 <= 1.0) {
+        const rgbaIdx = (py * width + px) * 4;
+        const r = rgba[rgbaIdx] ?? 128;
+        const g = rgba[rgbaIdx + 1] ?? 128;
+        const b = rgba[rgbaIdx + 2] ?? 128;
+        const gray = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        const localIdx = dy * roiW + dx;
+        grayRoi[localIdx] = gray;
+        insideOval[localIdx] = 1;
+        sumGray += gray;
+        sumSqGray += gray * gray;
+        count++;
+      }
+    }
+  }
+
+  const vector = new Array<number>(128).fill(0);
+  if (count === 0) {
+    vector[0] = 1.0;
+    return vector;
+  }
+
+  const mean = sumGray / count;
+  const variance = Math.max(0, sumSqGray / count - mean * mean);
+  const stdDev = Math.sqrt(variance);
+  if (stdDev <= 1e-4) {
+    vector[0] = 1.0;
+    return vector;
+  }
+
+  const cols = 8;
+  const rows = 16;
+  for (let row = 0; row < rows; row++) {
+    const v = ((row + 0.5) / rows) * 2 - 1;
+    for (let col = 0; col < cols; col++) {
+      const u = ((col + 0.5) / cols) * 2 - 1;
+      let radius = 0;
+      let phi = 0;
+      if (Math.abs(u) > Math.abs(v)) {
+        radius = u;
+        phi = (Math.PI / 4) * (v / u);
+      } else if (Math.abs(v) > 0) {
+        radius = v;
+        phi = Math.PI / 2 - (Math.PI / 4) * (u / v);
+      }
+      const diskX = radius * Math.cos(phi) * 0.92;
+      const diskY = radius * Math.sin(phi) * 0.92;
+      const centerDx = Math.max(0, Math.min(roiW - 1, Math.round(roiW * 0.5 + diskX * (roiW * 0.5))));
+      const centerDy = Math.max(0, Math.min(roiH - 1, Math.round(roiH * 0.5 + diskY * (roiH * 0.5))));
+
+      let patchSum = 0;
+      let patchCount = 0;
+      for (let oy = -1; oy <= 1; oy++) {
+        const sy = centerDy + oy;
+        if (sy < 0 || sy >= roiH) continue;
+        for (let ox = -1; ox <= 1; ox++) {
+          const sx = centerDx + ox;
+          if (sx < 0 || sx >= roiW) continue;
+          const localIdx = sy * roiW + sx;
+          if (insideOval[localIdx] > 0) {
+            patchSum += (grayRoi[localIdx] - mean) / stdDev;
+            patchCount++;
+          }
+        }
+      }
+
+      const dimIdx = row * cols + col;
+      if (patchCount > 0) {
+        vector[dimIdx] = patchSum / patchCount;
+      } else {
+        const fallbackIdx = centerDy * roiW + centerDx;
+        vector[dimIdx] = (grayRoi[fallbackIdx] - mean) / stdDev;
+      }
+    }
+  }
+
+  let norm = 0;
+  for (let i = 0; i < 128; i++) norm += vector[i] * vector[i];
+  norm = Math.sqrt(norm);
+  if (norm > 1e-6) {
+    for (let i = 0; i < 128; i++) vector[i] = Number((vector[i] / norm).toFixed(4));
+  } else {
+    vector[0] = 1.0;
+  }
+  return vector;
+};
+
 /**
  * Loads an image data URL, extracts skin facial features, and computes the 128-D normalized biometric vector.
  * If face detection is inconclusive (e.g. synthetic test frame), falls back to deterministic high-entropy projection.
@@ -441,25 +555,8 @@ export const extractBiometricFeatureVectorDetailed = async (
       return { vector: arr, isTrackedRealFace: Boolean(skinRes?.isValidFace), hasFaceSkin };
     }
 
-    // Deterministic fallback from pixel sampling (guaranteed 128-D normalized vector)
-    const vector = new Array<number>(128).fill(0);
-    const step = Math.floor(imgData.data.length / (128 * 4));
-    for (let i = 0; i < 128; i++) {
-      const idx = i * step * 4;
-      const r = imgData.data[idx] ?? 128;
-      const g = imgData.data[idx + 1] ?? 128;
-      const b = imgData.data[idx + 2] ?? 128;
-      const gray = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-      vector[i] = gray - 0.5;
-    }
-    let norm = 0;
-    for (let i = 0; i < 128; i++) norm += vector[i] * vector[i];
-    norm = Math.sqrt(norm);
-    if (norm > 1e-6) {
-      for (let i = 0; i < 128; i++) vector[i] = Number((vector[i] / norm).toFixed(4));
-    } else {
-      vector[0] = 1.0;
-    }
+    // Deterministic fallback cropped to centered 50% width x 60% height face oval ROI with mean-variance grayscale illumination normalization
+    const vector = computeCenteredFaceOvalFallbackVector(imgData.data, targetW, targetH);
     return { vector, isTrackedRealFace: false, hasFaceSkin };
   } catch {
     const fallback = new Array<number>(128).fill(0);
