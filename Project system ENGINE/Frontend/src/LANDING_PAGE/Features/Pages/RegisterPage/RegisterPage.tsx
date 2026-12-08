@@ -123,7 +123,7 @@ const MAX_IMAGE_DIM = 8192;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const POST_REGISTER_LEARNING_STORAGE_KEY = 'resqtrack_post_register_learning_notice';
 const AI_LEARNING_REMINDER_TEXT =
-  'Account and facial frames saved to database. AI is studying your oval, forward, left, right, and blink poses with your ID details — please wait up to 5 minutes before signing in via Biometric Login.';
+  'Account and facial frames saved to database. AI is studying your oval, forward, left, right, and blink poses with your ID details — please wait up to 1 minute before signing in via Biometric Login.';
 
 export const RegisterPage: React.FC = () => {
   const navigate = useNavigate();
@@ -1122,7 +1122,7 @@ export const RegisterPage: React.FC = () => {
       className="min-h-screen flex flex-col items-center justify-center p-3 sm:p-6 w-full overflow-y-auto relative"
       style={{ background: 'linear-gradient(145deg, #4A041A 0%, #670626 55%, #3B0315 100%)' }}
     >
-      {/* Prominent 5-Minute AI Learning Toast Notification */}
+      {/* Prominent 1-Minute AI Learning Toast Notification */}
       {learningToastMessage && (
         <div
           id="registration-ai-learning-toast"
@@ -1135,7 +1135,7 @@ export const RegisterPage: React.FC = () => {
           </div>
           <div className="flex-1 space-y-1">
             <div className="font-mono text-xs font-bold uppercase tracking-wider text-[#A83B4D]">
-              Biometric Enrollment Persisted // 5-Minute AI Study Active
+              Biometric Enrollment Persisted // 1-Minute AI Study Active
             </div>
             <p className="font-sans text-xs sm:text-sm font-semibold text-[#670626] leading-relaxed m-0">
               {learningToastMessage}
@@ -3166,7 +3166,7 @@ export const RegisterPage: React.FC = () => {
               </div>
             )}
 
-            {/* Multi-Frame Persistence Confirmation & 5-Min AI Learning Banner */}
+            {/* Multi-Frame Persistence Confirmation & 1-Min AI Learning Banner */}
             {isSuccess && persistenceConfirmation && (
               <div
                 id="registration-persistence-banner"
@@ -3180,7 +3180,7 @@ export const RegisterPage: React.FC = () => {
                     <span>Multi-Frame Biometric Persistence Confirmed</span>
                   </span>
                   <span className="px-2.5 py-0.5 rounded-md bg-[#670626] text-[#F7F1EA]">
-                    {persistenceConfirmation.biometricTrainingStatus || 'AI_LEARNING_5MIN'}
+                    {persistenceConfirmation.biometricTrainingStatus || 'AI_LEARNING_1MIN'}
                     {typeof persistenceConfirmation.trainedFrameCount === 'number'
                       ? ` · ${persistenceConfirmation.trainedFrameCount} frames`
                       : ''}

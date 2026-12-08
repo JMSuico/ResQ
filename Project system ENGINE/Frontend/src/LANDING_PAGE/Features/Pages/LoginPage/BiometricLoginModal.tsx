@@ -65,23 +65,44 @@ interface ExtendedBiometricLoginPayload extends BiometricLoginPayload {
 
 const TERMINAL_AUTH_FAILURE_TOKENS: readonly string[] = [
   'pending',
+  'approval',
   'suspended',
+  'restricted',
   'not found',
   'invalid credentials',
   'access denied',
   'blocked',
   'forbidden',
-  'learning'
+  'learning',
+  'training failed',
+  'learning failed',
+  'portal mismatch',
+  'command portal',
+  'no active biometric',
+  'no active enrollment',
+  'not enrolled'
 ];
 
 const LAYER3_FAILURE_TOKENS: readonly string[] = [
   'pending',
+  'approval',
   'suspended',
+  'restricted',
   'access denied',
+  'portal mismatch',
+  'command portal',
+  'port 1996',
   'invalid credentials',
   'not found',
   'no active biometric',
-  'learning'
+  'no active enrollment',
+  'not enrolled',
+  'learning',
+  'remaining seconds',
+  'training failed',
+  'learning failed',
+  'database',
+  'repository'
 ];
 
 const isTerminalAuthFailure = (msg: string): boolean => {
@@ -99,6 +120,88 @@ const formatRemainingCountdown = (totalSeconds: number): string => {
   const mins = Math.floor(clamped / 60);
   const secs = clamped % 60;
   return `${mins}:${String(secs).padStart(2, '0')}`;
+};
+
+const formatLearningProgressLabel = (totalSeconds: number): string =>
+  `AI Learning in progress (${formatRemainingCountdown(totalSeconds)} remaining) — Please wait up to 1 minute after registration`;
+
+const isSkippedLayerDetail = (detail?: string | null): boolean =>
+  typeof detail === 'string' && detail.toLowerCase().includes('skipped due to prior layer');
+
+const isGenericBiometricErrorMessage = (text: string): boolean => {
+  const lower = text.trim().toLowerCase();
+  return (
+    !lower ||
+    lower === 'biometric verification failed.' ||
+    lower === 'biometric verification failed' ||
+    lower === 'invalid credentials.' ||
+    lower === 'invalid credentials' ||
+    lower === 'unauthorized' ||
+    lower === 'forbidden' ||
+    lower.startsWith('http ')
+  );
+};
+
+const resolveBackendBiometricFailureReason = (err: unknown): string => {
+  const fallbackMsg =
+    'Biometric 1:1 verification failed: Cosine similarity is below the 0.82 security threshold.';
+  const rawMsg =
+    err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : fallbackMsg;
+
+  if (!(err instanceof BiometricLoginApiError)) {
+    return rawMsg;
+  }
+
+  const layers = err.validationLayers ?? [];
+  const layer3 = layers.find(
+    (b) =>
+      b.layerNumber === 3 ||
+      b.layer === 3 ||
+      b.layerCode === 'DATABASE_TRAINED_KNOWLEDGE_LOOKUP' ||
+      b.name === 'DATABASE_TRAINED_KNOWLEDGE_LOOKUP'
+  );
+  const layer3Status = String(layer3?.status || '').trim().toUpperCase();
+  const layer3Failed = Boolean(
+    layer3 && (layer3.passed === false || layer3Status === 'FAILED')
+  );
+  const layer3Detail =
+    layer3Failed && typeof layer3?.detail === 'string' && !isSkippedLayerDetail(layer3.detail)
+      ? layer3.detail.trim()
+      : '';
+
+  const firstFailedLayerDetail =
+    layers
+      .filter((b) => {
+        const num = b.layerNumber ?? b.layer ?? 0;
+        const status = String(b.status || '').trim().toUpperCase();
+        return (
+          num > 0 &&
+          num < 5 &&
+          (b.passed === false || status === 'FAILED') &&
+          typeof b.detail === 'string' &&
+          b.detail.trim().length > 0 &&
+          !isSkippedLayerDetail(b.detail)
+        );
+      })
+      .map((b) => (b.detail ?? '').trim())[0] ?? '';
+
+  const apiFailureReason =
+    typeof err.failureReason === 'string' ? err.failureReason.trim() : '';
+
+  const exactReason = layer3Detail || apiFailureReason || firstFailedLayerDetail;
+  if (!exactReason) {
+    return rawMsg;
+  }
+
+  if (
+    !isGenericBiometricErrorMessage(rawMsg) &&
+    !exactReason.toLowerCase().includes(rawMsg.toLowerCase()) &&
+    !rawMsg.toLowerCase().includes(exactReason.toLowerCase())
+  ) {
+    return `${exactReason} (${rawMsg})`;
+  }
+
+  return exactReason;
 };
 
 const computeFrameSharpnessAndContrast = (
@@ -256,7 +359,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     claudeCacheActive: boolean;
   }>({ confidence: null, cacheHit: false, claudeCacheActive: false });
   const [trainingStatusUi, setTrainingStatusUi] = useState<{
-    state: 'idle' | 'ready' | 'learning';
+    state: 'idle' | 'ready' | 'learning' | 'failed';
     label: string;
   }>({ state: 'idle', label: '' });
   const [trainingReadyTargetMs, setTrainingReadyTargetMs] = useState<number | null>(null);
@@ -404,6 +507,17 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
           setTrainingStatusUi({ state: 'idle', label: '' });
           return 'idle';
         }
+        if (statusNorm === 'FAILED' || statusNorm === 'TRAINING_FAILED') {
+          prevTrainingStateRef.current = 'idle';
+          trainingTargetMsRef.current = null;
+          setTrainingReadyTargetMs(null);
+          setRemainingSeconds(0);
+          setTrainingStatusUi({
+            state: 'failed',
+            label: res.message?.trim() || 'Training failed — Please sign in with password or re-register.'
+          });
+          return 'idle';
+        }
         const isReady =
           res.isReady === true ||
           res.ready === true ||
@@ -450,9 +564,9 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
         ) {
           resolvedTargetMs = nowMs + res.remainingMinutes * 60 * 1000;
         } else if (Number.isFinite(parsedTargetMs)) {
-          resolvedTargetMs = nowMs + 5000;
+          resolvedTargetMs = nowMs + 2000;
         } else {
-          resolvedTargetMs = nowMs + 5 * 60 * 1000;
+          resolvedTargetMs = nowMs + 60 * 1000;
         }
 
         const existingTarget = trainingTargetMsRef.current;
@@ -473,11 +587,10 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             : Math.max(1, Math.ceil((stableTargetMs - nowMs) / 1000));
         setRemainingSeconds(secsLeft);
 
-        const mins = Math.max(1, Math.ceil(secsLeft / 60));
         prevTrainingStateRef.current = 'learning';
         setTrainingStatusUi({
           state: 'learning',
-          label: `AI Learning in progress (~${mins} min remaining) — Please wait up to 5 minutes after registration`
+          label: formatLearningProgressLabel(secsLeft)
         });
         return 'learning';
       } catch {
@@ -516,14 +629,13 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
         const nowMs = Date.now();
         if (Number.isFinite(parsedSeedMs) && parsedSeedMs > nowMs) {
           const secsLeft = Math.max(1, Math.ceil((parsedSeedMs - nowMs) / 1000));
-          const mins = Math.max(1, Math.ceil(secsLeft / 60));
           prevTrainingStateRef.current = 'learning';
           trainingTargetMsRef.current = parsedSeedMs;
           setTrainingReadyTargetMs(parsedSeedMs);
           setRemainingSeconds(secsLeft);
           setTrainingStatusUi({
             state: 'learning',
-            label: `AI Learning in progress (~${mins} min remaining) — Please wait up to 5 minutes after registration`
+            label: formatLearningProgressLabel(secsLeft)
           });
         }
       }
@@ -570,7 +682,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
     const countdownIntervalId = window.setInterval(updateCountdown, 1000);
     const pollIntervalId = window.setInterval(() => {
       void refreshTrainingStatus(clean);
-    }, 5000);
+    }, 2000);
 
     let readyTimeoutId: number | null = null;
     if (trainingReadyTargetMs !== null) {
@@ -772,10 +884,14 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
                   : resolvedStatus === 'FAILED'
                   ? 0
                   : liveLayer.score;
+              const matchedDetail =
+                typeof matched.detail === 'string' ? matched.detail.trim() : '';
               const resolvedDetail =
-                matched.detail ||
+                matchedDetail ||
                 (liveLayer.layerNumber === 5
                   ? `Verdict: ${matched.verdict || 'INVALID'} // ${errorDetail}`
+                  : resolvedStatus === 'FAILED'
+                  ? errorDetail
                   : liveLayer.detail);
 
               return {
@@ -789,6 +905,16 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
               };
             }
 
+            if (liveLayer.layerNumber === 3 && isLayer3LookupFailureMessage(errorDetail)) {
+              seenFailed = true;
+              return {
+                ...liveLayer,
+                status: 'FAILED',
+                passed: false,
+                score: 0,
+                detail: errorDetail
+              };
+            }
             if (liveLayer.layerNumber === 5) {
               return {
                 ...liveLayer,
@@ -963,10 +1089,7 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
         if (!isMountedRef.current) return;
 
         const apiErr = err instanceof BiometricLoginApiError ? err : null;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Biometric 1:1 verification failed: Cosine similarity is below the 0.82 security threshold.';
+        const msg = resolveBackendBiometricFailureReason(err);
         markPipelineFailure(msg, apiErr?.validationLayers, liveEvaluation.layers);
         setStatusMessage(msg);
         setStatusTone('bad');
@@ -1598,6 +1721,8 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
               email.trim().includes('@') && trainingStatusUi.state !== 'idle'
                 ? trainingStatusUi.state === 'ready'
                   ? 'bg-emerald-50 border-emerald-600/35 text-emerald-800'
+                  : trainingStatusUi.state === 'failed'
+                  ? 'bg-[#670626]/10 border-[#670626]/45 text-[#670626]'
                   : 'bg-[#E9D9D0] border-[#A83B4D]/45 text-[#670626]'
                 : 'bg-[#EFE4DD] border-[#D5BEB3] text-[#670626]'
             }`}
@@ -1605,13 +1730,17 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             <div className="flex items-center gap-2">
               {email.trim().includes('@') && trainingStatusUi.state === 'learning' ? (
                 <Cpu className="w-4 h-4 text-[#A83B4D] shrink-0 animate-pulse" />
+              ) : email.trim().includes('@') && trainingStatusUi.state === 'failed' ? (
+                <AlertTriangle className="w-4 h-4 text-[#670626] shrink-0" />
               ) : (
                 <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
               )}
               <span>
                 {email.trim().includes('@') && trainingStatusUi.state !== 'idle'
-                  ? trainingStatusUi.state === 'learning' && remainingSeconds > 0
-                    ? `AI Learning in progress (${formatRemainingCountdown(remainingSeconds)} remaining) — Please wait up to 5 minutes after registration`
+                  ? trainingStatusUi.state === 'learning'
+                    ? remainingSeconds > 0
+                      ? formatLearningProgressLabel(remainingSeconds)
+                      : 'AI Learning finalizing (0:00 remaining) — Please wait up to 1 minute after registration'
                     : trainingStatusUi.label
                   : 'Roboflow face Workflow + Claude Cached Pose Gallery Ready'}
               </span>
@@ -1881,56 +2010,85 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              {pipelineLayers.map((layer) => {
-                const scorePct =
-                  layer.score > 0
-                    ? Math.min(100, Math.round(layer.score <= 1 ? layer.score * 100 : layer.score))
-                    : 0;
-                return (
-                  <div
-                    key={layer.layerCode}
-                    data-layer-code={layer.layerCode}
-                    className="flex items-center justify-between text-xs font-mono px-2.5 py-1.5 rounded-xl bg-[#F7F1EA] border border-[#D5BEB3]"
-                  >
-                    <div className="flex items-center gap-2 truncate pr-2">
-                      <CheckCircle2
-                        className={`w-3.5 h-3.5 shrink-0 ${
-                          layer.status === 'PASSED'
-                            ? 'text-emerald-700'
-                            : layer.status === 'FAILED'
-                            ? 'text-[#670626]'
-                            : layer.status === 'RUNNING'
-                            ? 'text-[#A83B4D] animate-pulse'
-                            : 'text-[#A83B4D]/50'
-                        }`}
-                      />
-                      <span className="text-[#670626] font-medium truncate">
-                        {COMPACT_LAYER_LABELS[layer.layerCode] || layer.layerName}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {scorePct > 0 && (
-                        <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#EFE4DD] border border-[#D5BEB3] text-[#670626] tabular-nums">
-                          {scorePct}%
-                        </span>
-                      )}
-                      <span
-                        className={`text-xs font-bold px-1.5 py-0.5 rounded ${
-                          layer.status === 'PASSED'
-                            ? 'text-emerald-700'
-                            : layer.status === 'FAILED'
-                            ? 'text-[#670626]'
-                            : layer.status === 'RUNNING'
-                            ? 'text-[#A83B4D]'
-                            : 'text-[#A83B4D]/70'
-                        }`}
-                      >
-                        {layer.status}
-                      </span>
-                    </div>
-                  </div>
+              {(() => {
+                const hasSpecificPreVerdictFailure = pipelineLayers.some(
+                  (l) =>
+                    l.layerNumber < 5 &&
+                    l.status === 'FAILED' &&
+                    typeof l.detail === 'string' &&
+                    l.detail.trim().length > 0 &&
+                    !isSkippedLayerDetail(l.detail)
                 );
-              })}
+
+                return pipelineLayers.map((layer) => {
+                  const scorePct =
+                    layer.score > 0
+                      ? Math.min(100, Math.round(layer.score <= 1 ? layer.score * 100 : layer.score))
+                      : 0;
+                  const trimmedDetail = typeof layer.detail === 'string' ? layer.detail.trim() : '';
+                  const showFailureDetail =
+                    layer.status === 'FAILED' &&
+                    trimmedDetail.length > 0 &&
+                    !isSkippedLayerDetail(trimmedDetail) &&
+                    (layer.layerNumber < 5 || !hasSpecificPreVerdictFailure);
+
+                  return (
+                    <div
+                      key={layer.layerCode}
+                      data-layer-code={layer.layerCode}
+                      className={`text-xs font-mono px-2.5 py-1.5 rounded-xl border ${
+                        showFailureDetail
+                          ? 'bg-[#670626]/10 border-[#670626]/45'
+                          : 'bg-[#F7F1EA] border-[#D5BEB3]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 truncate pr-2">
+                          <CheckCircle2
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              layer.status === 'PASSED'
+                                ? 'text-emerald-700'
+                                : layer.status === 'FAILED'
+                                ? 'text-[#670626]'
+                                : layer.status === 'RUNNING'
+                                ? 'text-[#A83B4D] animate-pulse'
+                                : 'text-[#A83B4D]/50'
+                            }`}
+                          />
+                          <span className="text-[#670626] font-medium truncate">
+                            {COMPACT_LAYER_LABELS[layer.layerCode] || layer.layerName}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {scorePct > 0 && (
+                            <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#EFE4DD] border border-[#D5BEB3] text-[#670626] tabular-nums">
+                              {scorePct}%
+                            </span>
+                          )}
+                          <span
+                            className={`text-xs font-bold px-1.5 py-0.5 rounded ${
+                              layer.status === 'PASSED'
+                                ? 'text-emerald-700'
+                                : layer.status === 'FAILED'
+                                ? 'text-[#670626]'
+                                : layer.status === 'RUNNING'
+                                ? 'text-[#A83B4D]'
+                                : 'text-[#A83B4D]/70'
+                            }`}
+                          >
+                            {layer.status}
+                          </span>
+                        </div>
+                      </div>
+                      {showFailureDetail && (
+                        <p className="mt-1 pl-5 font-sans text-[11px] font-semibold text-[#670626] leading-snug break-words">
+                          {trimmedDetail}
+                        </p>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
             </div>
           </div>
 
@@ -1938,6 +2096,40 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             <div className="w-full mt-2.5 p-2.5 rounded-xl bg-[#670626]/10 border border-[#670626]/40 text-[#670626] font-mono text-xs sm:text-sm flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-[#670626] shrink-0" />
               <span>{cameraError}</span>
+            </div>
+          )}
+
+          {statusMessage && (
+            <div id="biometric-status-banner" className="w-full mt-2.5 space-y-2">
+              <div
+                role="alert"
+                className={`font-mono text-xs sm:text-sm p-2.5 rounded-xl border font-semibold flex items-center justify-center gap-2 text-center ${
+                  statusTone === 'ok'
+                    ? 'bg-emerald-50 border-emerald-600/40 text-emerald-800'
+                    : statusTone === 'bad'
+                    ? 'bg-[#670626] border-[#4A041A] text-[#F7F1EA]'
+                    : 'bg-[#E9D9D0] border-[#D5BEB3] text-[#670626]'
+                }`}
+              >
+                {statusTone === 'bad' && (
+                  <AlertTriangle className="w-4 h-4 text-[#F7F1EA] shrink-0" />
+                )}
+                <span>{statusMessage}</span>
+              </div>
+              {statusTone === 'bad' &&
+                email.trim().includes('@') &&
+                (statusMessage.toLowerCase().includes('no active biometric enrollment') ||
+                  statusMessage.toLowerCase().includes('no active enrollment')) && (
+                  <button
+                    type="button"
+                    id="btn-fallback-1ton-scan"
+                    onClick={handleDirect1ToNScan}
+                    className="w-full !h-[38px] rounded-xl border border-emerald-600/45 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-mono text-xs sm:text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <ScanFace className="w-4 h-4 text-emerald-700" />
+                    <span>Switch to 1:N Face Scan (Find My Account)</span>
+                  </button>
+                )}
             </div>
           )}
 
@@ -2001,36 +2193,6 @@ export const BiometricLoginModal: FC<BiometricLoginModalProps> = ({
             </button>
           </div>
         </div>
-
-        {statusMessage && (
-          <div className="mt-3 space-y-2">
-            <p
-              role="alert"
-              className={`font-mono text-xs sm:text-sm text-center p-2.5 rounded-xl border font-semibold ${
-                statusTone === 'ok'
-                  ? 'bg-emerald-50 border-emerald-600/40 text-emerald-800'
-                  : statusTone === 'bad'
-                  ? 'bg-[#670626] border-[#4A041A] text-[#F7F1EA]'
-                  : 'bg-[#E9D9D0] border-[#D5BEB3] text-[#670626]'
-              }`}
-            >
-              {statusMessage}
-            </p>
-            {statusTone === 'bad' &&
-              email.trim().includes('@') &&
-              statusMessage.toLowerCase().includes('no active biometric enrollment') && (
-                <button
-                  type="button"
-                  id="btn-fallback-1ton-scan"
-                  onClick={handleDirect1ToNScan}
-                  className="w-full !h-[38px] rounded-xl border border-emerald-600/45 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-mono text-xs sm:text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                >
-                  <ScanFace className="w-4 h-4 text-emerald-700" />
-                  <span>Switch to 1:N Face Scan (Find My Account)</span>
-                </button>
-              )}
-          </div>
-        )}
       </div>
     </div>
   );

@@ -1113,7 +1113,7 @@ public class IdentityAiService : IIdentityAiService
                     : "Biometric template training failed. Please re-enroll your facial biometrics.")
                 : remainingSeconds <= 0 && !hasUsableTemplate
                     ? "Biometric enrollment has no usable facial template or pose frames for verification."
-                    : $"Biometric template training in progress ({remainingMinutes} min remaining).";
+                    : $"Biometric template training in progress ({remainingSeconds}s remaining — ready within 1 minute).";
 
         return new BiometricTrainingStatusDto(
             Email: normalizedEmail,

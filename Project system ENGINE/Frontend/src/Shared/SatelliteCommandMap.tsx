@@ -343,6 +343,27 @@ const GOOGLE_LAYER_LYRS_MAP: Record<GoogleMapLayerMode, string> = {
 const buildGoogleTileUrl = (lyrs: string): string =>
   `https://{s}.google.com/vt/lyrs=${lyrs}&x={x}&y={y}&z={z}`;
 
+const GOOGLE_TILE_SUBDOMAINS: string[] = ['mt0', 'mt1', 'mt2', 'mt3'];
+
+const createOptimizedGoogleTileLayer = (
+  lyrs: string,
+  opacity: number,
+  zIndex: number,
+  attribution: string
+): L.TileLayer =>
+  L.tileLayer(buildGoogleTileUrl(lyrs), {
+    subdomains: GOOGLE_TILE_SUBDOMAINS,
+    maxNativeZoom: MAX_KATIPUNAN_ZOOM,
+    maxZoom: MAX_KATIPUNAN_ZOOM,
+    keepBuffer: 4,
+    updateWhenIdle: false,
+    updateWhenZooming: false,
+    detectRetina: false,
+    opacity,
+    zIndex,
+    attribution
+  });
+
 // Katipunan, Zamboanga del Norte (7109) Municipal Sector Geofence & Strategic Bounding Box
 // (Matching exact territorial boundary from Nabilid/Tuburan on the West to Malugas/Punta on the East)
 export const KATIPUNAN_SECTOR_BOUNDS: [[number, number], [number, number]] = [
@@ -391,7 +412,7 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
-  const baseTileLayerRef = useRef<L.TileLayer | null>(null);
+  const baseTileLayersRef = useRef<Partial<Record<GoogleMapLayerMode, L.TileLayer>>>({});
   const trafficTileLayerRef = useRef<L.TileLayer | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const accuracyCirclesLayerRef = useRef<L.LayerGroup | null>(null);
@@ -1116,15 +1137,13 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
     map.attributionControl.setPosition('bottomleft');
     map.setMaxBounds(initialMaxBounds);
 
-    const baseTileLayer = L.tileLayer(
-      buildGoogleTileUrl(GOOGLE_LAYER_LYRS_MAP.hybrid),
-      {
-        subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
-        maxZoom: MAX_KATIPUNAN_ZOOM,
-        attribution: 'Map data &copy; Google'
-      }
+    const initialBaseLayer = createOptimizedGoogleTileLayer(
+      GOOGLE_LAYER_LYRS_MAP[mapLayerMode],
+      1,
+      2,
+      'Map data &copy; Google'
     ).addTo(map);
-    baseTileLayerRef.current = baseTileLayer;
+    baseTileLayersRef.current = { [mapLayerMode]: initialBaseLayer };
 
     const accuracyCirclesLayer = L.layerGroup().addTo(map);
     const dispatchRoutesLayer = L.layerGroup().addTo(map);
@@ -1186,51 +1205,56 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
         // Safe disposal
       }
       mapInstanceRef.current = null;
-      baseTileLayerRef.current = null;
+      baseTileLayersRef.current = {};
       trafficTileLayerRef.current = null;
     };
   }, []);
 
-  // Swap Google Maps base layer cleanly without recreating Leaflet map
+  // Swap Google Maps base layer cleanly using cached tile layers (instant opacity switch)
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
-    const lyrs = GOOGLE_LAYER_LYRS_MAP[mapLayerMode];
-    const nextUrl = buildGoogleTileUrl(lyrs);
-    if (baseTileLayerRef.current) {
-      baseTileLayerRef.current.setUrl(nextUrl);
-    } else {
-      const baseLayer = L.tileLayer(nextUrl, {
-        subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
-        maxZoom: MAX_KATIPUNAN_ZOOM,
-        attribution: 'Map data &copy; Google'
-      }).addTo(map);
-      baseLayer.bringToBack();
-      baseTileLayerRef.current = baseLayer;
+    let targetLayer = baseTileLayersRef.current[mapLayerMode];
+    if (!targetLayer) {
+      targetLayer = createOptimizedGoogleTileLayer(
+        GOOGLE_LAYER_LYRS_MAP[mapLayerMode],
+        1,
+        2,
+        'Map data &copy; Google'
+      ).addTo(map);
+      baseTileLayersRef.current[mapLayerMode] = targetLayer;
     }
+
+    (Object.keys(baseTileLayersRef.current) as GoogleMapLayerMode[]).forEach((modeKey) => {
+      const layer = baseTileLayersRef.current[modeKey];
+      if (!layer) return;
+      const isSelected = modeKey === mapLayerMode;
+      layer.setOpacity(isSelected ? 1 : 0);
+      layer.setZIndex(isSelected ? 2 : 1);
+    });
+
     if (trafficTileLayerRef.current) {
-      trafficTileLayerRef.current.bringToFront();
+      trafficTileLayerRef.current.setZIndex(5);
     }
   }, [mapLayerMode]);
 
-  // Toggle Google Maps real-time Traffic overlay without recreating map
+  // Toggle Google Maps real-time Traffic overlay without destroying cached traffic tiles
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
-    if (showTrafficLayer) {
-      if (!trafficTileLayerRef.current) {
-        const trafficLayer = L.tileLayer(buildGoogleTileUrl('h,traffic'), {
-          subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
-          maxZoom: MAX_KATIPUNAN_ZOOM,
-          opacity: 0.9,
-          attribution: 'Traffic &copy; Google'
-        }).addTo(map);
-        trafficTileLayerRef.current = trafficLayer;
+    if (showTrafficLayer && !trafficTileLayerRef.current) {
+      trafficTileLayerRef.current = createOptimizedGoogleTileLayer(
+        'h,traffic',
+        0.9,
+        5,
+        'Traffic &copy; Google'
+      ).addTo(map);
+    }
+    if (trafficTileLayerRef.current) {
+      trafficTileLayerRef.current.setOpacity(showTrafficLayer ? 0.9 : 0);
+      if (showTrafficLayer) {
+        trafficTileLayerRef.current.setZIndex(5);
       }
-      trafficTileLayerRef.current.bringToFront();
-    } else if (trafficTileLayerRef.current) {
-      map.removeLayer(trafficTileLayerRef.current);
-      trafficTileLayerRef.current = null;
     }
   }, [showTrafficLayer]);
 

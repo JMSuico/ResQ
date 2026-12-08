@@ -1754,6 +1754,118 @@ public class PerformChallengeAndRegressionTests
         Assert.Equal("ZAMBOANGA DEL NORTE", prov2);
     }
 
+    [Fact]
+    public async Task BiometricTrainingBackgroundService_ExtractPoseFrames_AcceptsArrayAndImageDataUrl_AndPromotesUsableFailedRowToReady()
+    {
+        using var db = CreateInMemoryDbContext();
+        User resident = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.RHU, "rhu.arrayframe@resqtrack.gov.ph");
+
+        string rootArrayPoseFrames = JsonSerializer.Serialize(new object[]
+        {
+            new { pose = "CENTER", imageDataUrl = TinyPngDataUrl },
+            new { pose = "LEFT", imageDataUrl = TinyPngDataUrl }
+        });
+
+        var extracted = BiometricTrainingBackgroundService.ExtractPoseFrames(rootArrayPoseFrames);
+        Assert.NotEmpty(extracted);
+        Assert.Contains(extracted, f => f.PoseKey == "CENTER");
+
+        float[] enrolledVec = CreateNormalized128DVector(seed: 77);
+        var enrollment = new BiometricEnrollment
+        {
+            UserId = resident.Id,
+            EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(ToFloatBytes(enrolledVec)),
+            PoseFramesJson = rootArrayPoseFrames,
+            EnrollmentStatus = "ACTIVE",
+            TrainingStatus = "FAILED",
+            TrainingStartedAtUtc = DateTime.UtcNow.AddSeconds(-10),
+            TrainingReadyTargetUtc = DateTime.UtcNow.AddSeconds(50),
+            TrainingNotes = "Legacy false-failed row prior to array parser fix."
+        };
+        db.BiometricEnrollments.Add(enrollment);
+        await db.SaveChangesAsync();
+
+        await BiometricTrainingBackgroundService.ProcessEnrollmentAsync(db, enrollment.Id, CancellationToken.None);
+
+        BiometricEnrollment updated = await db.BiometricEnrollments.AsNoTracking().FirstAsync(b => b.Id == enrollment.Id);
+        Assert.Equal("READY", updated.TrainingStatus);
+        Assert.NotNull(updated.TrainingCompletedAtUtc);
+        Assert.True(updated.TrainedFrameCount >= 1);
+    }
+
+    [Fact]
+    public async Task BiometricOneMinuteWindow_TrainingStatusAndLayer3Diagnostics_ReportWithinOneMinuteAndSurfaceClearFailureReasons()
+    {
+        using var db = CreateInMemoryDbContext();
+        User learningUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.RHU, "rhu.learning1m@resqtrack.gov.ph");
+        User failedUser = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.failed@resqtrack.gov.ph");
+        User pendingUser = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.pending@resqtrack.gov.ph", status: AccountStatus.Pending);
+
+        float[] vec1 = CreateNormalized128DVector(seed: 11);
+        float[] vec2 = CreateNormalized128DVector(seed: 22);
+        db.BiometricEnrollments.AddRange(
+            new BiometricEnrollment
+            {
+                UserId = learningUser.Id,
+                EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(ToFloatBytes(vec1)),
+                EnrollmentStatus = "ACTIVE",
+                TrainingStatus = "LEARNING",
+                TrainingStartedAtUtc = DateTime.UtcNow,
+                TrainingReadyTargetUtc = DateTime.UtcNow.AddSeconds(45)
+            },
+            new BiometricEnrollment
+            {
+                UserId = failedUser.Id,
+                EncryptedTemplateData = [],
+                EnrollmentStatus = "ACTIVE",
+                TrainingStatus = "FAILED",
+                TrainingNotes = "Zero valid pose frames."
+            },
+            new BiometricEnrollment
+            {
+                UserId = pendingUser.Id,
+                EncryptedTemplateData = CaptureStorageHelper.EncryptBiometricTemplateBytes(ToFloatBytes(vec2)),
+                EnrollmentStatus = "ACTIVE",
+                TrainingStatus = "READY"
+            });
+        await db.SaveChangesAsync();
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>()).Build();
+        var identityAiService = new IdentityAiService(
+            new TestHttpClientFactory(),
+            config,
+            NullLogger<IdentityAiService>.Instance,
+            db: db);
+
+        BiometricTrainingStatusDto statusDto = await identityAiService.GetBiometricTrainingStatusAsync(learningUser.Email);
+        Assert.False(statusDto.IsReady);
+        Assert.Equal("LEARNING", statusDto.TrainingStatus);
+        Assert.InRange(statusDto.RemainingSeconds, 1, 60);
+        Assert.Contains("1 minute", statusDto.Message, StringComparison.OrdinalIgnoreCase);
+
+        var strategy = new MultiLayerBiometricLoginStrategy(db);
+
+        BiometricMultiLayerEvaluationResult failedEval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = failedUser.Email,
+            LiveDescriptorVector = vec1,
+            LivenessScore = 0.95,
+            PortalOrigin = "ResponderCivilian"
+        });
+        Assert.False(failedEval.IsValidated);
+        Assert.Contains("failed", failedEval.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        BiometricMultiLayerEvaluationResult pendingEval = await strategy.ExecuteLayersAsync(new BiometricMultiLayerContext
+        {
+            Email = pendingUser.Email,
+            LiveDescriptorVector = vec2,
+            LivenessScore = 0.95,
+            PortalOrigin = "ResponderCivilian"
+        });
+        Assert.False(pendingEval.IsValidated);
+        Assert.Contains("pending", pendingEval.FailureReason, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class FlamingCarMultiAgencyVisionStrategy : IIncidentSceneAiAnalysisStrategy
     {
         public Task<IncidentImageAiAnalysisResponseDto> AnalyzeAsync(
