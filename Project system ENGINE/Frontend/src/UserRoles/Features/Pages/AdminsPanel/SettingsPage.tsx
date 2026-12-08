@@ -21,7 +21,9 @@ import {
   Eye,
   Radio,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Edit2,
+  X
 } from 'lucide-react';
 import { RadioButton } from '@/Shared';
 import { usePagination } from '@/Hooks';
@@ -39,6 +41,15 @@ import { AdminButton } from './Shared/AdminButton';
 import { CLAY_SURFACE, CLAY_WELL, CLAY_INPUT, CLAY_SELECT } from './Shared/adminCommandHelpers';
 
 type AdminProfileDto = UserProfileDto;
+
+interface AdminProfileSnapshot {
+  fullName: string;
+  email: string;
+  phone: string;
+  rank: string;
+  employeeId: string;
+  avatarUrl: string;
+}
 
 export interface CryptographicAuditItem {
   id: string;
@@ -76,6 +87,15 @@ export const SettingsPage: FC = () => {
   const [employeeId, setEmployeeId] = useState<string>('');
   const [avatarUrl, setAvatarUrl] = useState<string>('');
   const [isCliProtectedSuperAdmin, setIsCliProtectedSuperAdmin] = useState<boolean>(false);
+  const [isEditingProfile, setIsEditingProfile] = useState<boolean>(false);
+  const [savedProfileSnapshot, setSavedProfileSnapshot] = useState<AdminProfileSnapshot>({
+    fullName: '',
+    email: '',
+    phone: '',
+    rank: '',
+    employeeId: '',
+    avatarUrl: ''
+  });
 
   const [broadcastRadius, setBroadcastRadius] = useState<string>('15km');
   const [laplacianThreshold, setLaplacianThreshold] = useState<number>(DEFAULT_LAPLACIAN_VALUE);
@@ -152,11 +172,27 @@ export const SettingsPage: FC = () => {
       if (session.email) setEmail((prev) => prev || session.email);
       if (session.rankOrTitle) setRank((prev) => prev || session.rankOrTitle || '');
       if (session.employeeOrResidentId) setEmployeeId((prev) => prev || session.employeeOrResidentId || '');
+      setSavedProfileSnapshot((prev) => ({
+        fullName: prev.fullName || session.fullName || '',
+        email: prev.email || session.email || '',
+        phone: prev.phone || '',
+        rank: prev.rank || session.rankOrTitle || '',
+        employeeId: prev.employeeId || session.employeeOrResidentId || '',
+        avatarUrl: prev.avatarUrl || ''
+      }));
     }
 
     try {
       const profile: AdminProfileDto = await getMyProfile();
       if (profile) {
+        const nextFullName = profile.fullName !== undefined ? profile.fullName || '' : session?.fullName || '';
+        const nextEmail = profile.email !== undefined ? profile.email || '' : session?.email || '';
+        const nextPhone = profile.phoneNumber !== undefined ? profile.phoneNumber || '' : '';
+        const nextRank = profile.rankOrTitle !== undefined ? profile.rankOrTitle || '' : session?.rankOrTitle || '';
+        const nextEmployeeId =
+          profile.employeeOrResidentId !== undefined
+            ? profile.employeeOrResidentId || ''
+            : session?.employeeOrResidentId || '';
         if (profile.fullName !== undefined) setFullName(profile.fullName || '');
         if (profile.email !== undefined) setEmail(profile.email || '');
         if (profile.phoneNumber !== undefined) setPhone(profile.phoneNumber || '');
@@ -165,6 +201,14 @@ export const SettingsPage: FC = () => {
         setIsCliProtectedSuperAdmin(Boolean(profile.isCliProtectedSuperAdmin));
         const resolvedAvatar = profile.avatarDataUrl || profile.avatarUrl || '';
         setAvatarUrl(resolvedAvatar);
+        setSavedProfileSnapshot({
+          fullName: nextFullName,
+          email: nextEmail,
+          phone: nextPhone,
+          rank: nextRank,
+          employeeId: nextEmployeeId,
+          avatarUrl: resolvedAvatar
+        });
       }
     } catch (err: unknown) {
       console.warn('[SettingsPage] Could not hydrate profile from /api/profile:', err);
@@ -177,9 +221,26 @@ export const SettingsPage: FC = () => {
     void loadAuditTrail();
   }, [loadProfile, loadPlatformSettings, loadAuditTrail]);
 
+  const handleToggleEditProfile = () => {
+    if (isCliProtectedSuperAdmin) return;
+    if (isEditingProfile) {
+      setFullName(savedProfileSnapshot.fullName);
+      setEmail(savedProfileSnapshot.email);
+      setPhone(savedProfileSnapshot.phone);
+      setRank(savedProfileSnapshot.rank);
+      setEmployeeId(savedProfileSnapshot.employeeId);
+      setAvatarUrl(savedProfileSnapshot.avatarUrl);
+      setIsEditingProfile(false);
+      return;
+    }
+    setIsEditingProfile(true);
+  };
+
   const handleAvatarChange = (e: ChangeEvent<HTMLInputElement>) => {
-    if (isCliProtectedSuperAdmin) {
-      showToast('CLI-created Superadmin accounts cannot be edited in the UI. Use Docker CLI (useredit).');
+    if (!isEditingProfile || isCliProtectedSuperAdmin) {
+      if (isCliProtectedSuperAdmin) {
+        showToast('CLI-created Superadmin accounts cannot be edited in the UI. Use Docker CLI (useredit).');
+      }
       return;
     }
     const file = e.target.files?.[0];
@@ -199,6 +260,7 @@ export const SettingsPage: FC = () => {
         try {
           await updateMyProfile({ avatarDataUrl: result });
           setAvatarUrl(result);
+          setSavedProfileSnapshot((prev) => ({ ...prev, avatarUrl: result }));
           window.dispatchEvent(new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: result } }));
           await refreshSession();
           showToast('Profile photo saved to database.');
@@ -211,17 +273,21 @@ export const SettingsPage: FC = () => {
       })();
     };
     reader.readAsDataURL(file);
+    e.target.value = '';
   };
 
   const handleResetAvatar = async (): Promise<void> => {
-    if (isCliProtectedSuperAdmin) {
-      showToast('CLI-created Superadmin accounts cannot be edited in the UI. Use Docker CLI (useredit).');
+    if (!isEditingProfile || isCliProtectedSuperAdmin) {
+      if (isCliProtectedSuperAdmin) {
+        showToast('CLI-created Superadmin accounts cannot be edited in the UI. Use Docker CLI (useredit).');
+      }
       return;
     }
     setIsSaving(true);
     try {
       await updateMyProfile({ avatarDataUrl: null, clearAvatar: true });
       setAvatarUrl('');
+      setSavedProfileSnapshot((prev) => ({ ...prev, avatarUrl: '' }));
       window.dispatchEvent(new CustomEvent('resqtrack:avatar-updated', { detail: { avatar: null } }));
       await refreshSession();
       showToast('Profile photo cleared.');
@@ -235,8 +301,10 @@ export const SettingsPage: FC = () => {
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
-    if (isCliProtectedSuperAdmin) {
-      showToast('CLI-created Superadmin accounts cannot be edited in the UI. Use Docker CLI (useredit).');
+    if (!isEditingProfile || isCliProtectedSuperAdmin) {
+      if (isCliProtectedSuperAdmin) {
+        showToast('CLI-created Superadmin accounts cannot be edited in the UI. Use Docker CLI (useredit).');
+      }
       return;
     }
     setIsSaving(true);
@@ -270,6 +338,7 @@ export const SettingsPage: FC = () => {
           }
         })
       );
+      setIsEditingProfile(false);
       showToast('Profile saved.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to save profile.';
@@ -380,9 +449,37 @@ export const SettingsPage: FC = () => {
                 Port 1996 clearance
               </p>
             </div>
-            <AdminButton variant="primary" size="sm" type="submit" disabled={isSaving || isCliProtectedSuperAdmin} icon={<Save className="w-3.5 h-3.5" />}>
-              {isCliProtectedSuperAdmin ? 'CLI-Protected (Read-Only)' : isSaving ? 'Saving…' : 'Save Changes'}
-            </AdminButton>
+            <div className="flex flex-wrap items-center gap-2">
+              {!isCliProtectedSuperAdmin ? (
+                <>
+                  <AdminButton
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    disabled={isSaving}
+                    onClick={handleToggleEditProfile}
+                    icon={isEditingProfile ? <X className="w-3.5 h-3.5" /> : <Edit2 className="w-3.5 h-3.5" />}
+                  >
+                    {isEditingProfile ? 'Cancel' : 'Edit Profile'}
+                  </AdminButton>
+                  {isEditingProfile && (
+                    <AdminButton
+                      variant="primary"
+                      size="sm"
+                      type="submit"
+                      disabled={isSaving}
+                      icon={isSaving ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    >
+                      {isSaving ? 'Saving…' : 'Save Profile'}
+                    </AdminButton>
+                  )}
+                </>
+              ) : (
+                <AdminButton variant="outline" size="sm" type="button" disabled icon={<ShieldAlert className="w-3.5 h-3.5" />}>
+                  CLI-Protected (Read-Only)
+                </AdminButton>
+              )}
+            </div>
           </div>
 
           {isCliProtectedSuperAdmin && (
@@ -414,18 +511,24 @@ export const SettingsPage: FC = () => {
               <h3 className="text-base font-bold text-[#670626]">Profile Photo</h3>
               <p className="text-xs text-[#A83B4D]">PNG or JPG, max 2MB.</p>
               <div className="flex items-center gap-3 pt-1">
-                {!isCliProtectedSuperAdmin ? (
+                {isEditingProfile && !isCliProtectedSuperAdmin ? (
                   <>
                     <label className="cursor-pointer px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-xs font-mono font-bold text-[#F7F1EA] transition-all inline-block">
                       Upload Photo
-                      <input type="file" accept="image/*" onChange={handleAvatarChange} className="hidden" />
+                      <input
+                        type="file"
+                        accept="image/*"
+                        disabled={!isEditingProfile || isCliProtectedSuperAdmin || isSaving}
+                        onChange={handleAvatarChange}
+                        className="hidden"
+                      />
                     </label>
                     {avatarUrl && (
                       <button
                         type="button"
                         onClick={() => void handleResetAvatar()}
-                        disabled={isSaving}
-                        className="text-xs text-[#A83B4D] hover:text-[#670626] font-mono font-bold cursor-pointer"
+                        disabled={isSaving || !isEditingProfile || isCliProtectedSuperAdmin}
+                        className="text-xs text-[#A83B4D] hover:text-[#670626] font-mono font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Reset to Default
                       </button>
@@ -433,7 +536,9 @@ export const SettingsPage: FC = () => {
                   </>
                 ) : (
                   <span className="text-xs font-mono font-bold text-[#670626]">
-                    Locked by CLI Governance Policy
+                    {isCliProtectedSuperAdmin
+                      ? 'Locked by CLI Governance Policy'
+                      : 'Click "Edit Profile" to update photo'}
                   </span>
                 )}
               </div>
@@ -443,23 +548,23 @@ export const SettingsPage: FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Full Legal Name</label>
-              <input type="text" value={fullName} disabled={isCliProtectedSuperAdmin} onChange={(e) => setFullName(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <input type="text" value={fullName} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setFullName(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div>
               <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Command Email</label>
-              <input type="email" value={email} disabled={isCliProtectedSuperAdmin} onChange={(e) => setEmail(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <input type="email" value={email} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setEmail(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div>
               <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Personal Contact Phone</label>
-              <input type="text" value={phone} disabled={isCliProtectedSuperAdmin} onChange={(e) => setPhone(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <input type="text" value={phone} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setPhone(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div>
               <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Executive Rank / Position</label>
-              <input type="text" value={rank} disabled={isCliProtectedSuperAdmin} onChange={(e) => setRank(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <input type="text" value={rank} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setRank(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div className="sm:col-span-2">
               <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Employee / Plantilla Clearance ID</label>
-              <input type="text" value={employeeId} disabled={isCliProtectedSuperAdmin} onChange={(e) => setEmployeeId(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <input type="text" value={employeeId} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setEmployeeId(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
           </div>
         </form>

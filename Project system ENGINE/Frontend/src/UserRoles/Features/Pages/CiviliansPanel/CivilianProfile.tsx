@@ -74,22 +74,25 @@ interface AccountIdentityMeta {
 
 export type { UpdateOwnProfilePayload };
 
+const DEFAULT_MEDICAL_PROFILE: EmergencyMedicalProfile = {
+  reporterContactNumber: '',
+  bloodType: 'O+',
+  allergies: '',
+  medicalConditions: '',
+  isOrganDonor: false,
+  emergencyContactName: '',
+  emergencyContactRelation: 'Spouse',
+  emergencyContactPhone: '',
+  secondaryContactName: '',
+  secondaryContactPhone: '',
+  barangay: ''
+};
+
 export const CivilianProfile: React.FC = () => {
   const { session, refreshSession } = useSession();
 
-  const [profile, setProfile] = useState<EmergencyMedicalProfile>({
-    reporterContactNumber: '',
-    bloodType: 'O+',
-    allergies: '',
-    medicalConditions: '',
-    isOrganDonor: false,
-    emergencyContactName: '',
-    emergencyContactRelation: 'Spouse',
-    emergencyContactPhone: '',
-    secondaryContactName: '',
-    secondaryContactPhone: '',
-    barangay: ''
-  });
+  const [profile, setProfile] = useState<EmergencyMedicalProfile>(DEFAULT_MEDICAL_PROFILE);
+  const [savedProfile, setSavedProfile] = useState<EmergencyMedicalProfile>(DEFAULT_MEDICAL_PROFILE);
 
   const [accountMeta, setAccountMeta] = useState<AccountIdentityMeta>({
     fullName: '',
@@ -126,7 +129,7 @@ export const CivilianProfile: React.FC = () => {
         departmentOrBarangay: data.departmentOrBarangay || data.barangay || ''
       });
 
-      setProfile({
+      const nextProfile: EmergencyMedicalProfile = {
         reporterContactNumber: data.phoneNumber || '',
         bloodType: data.bloodType || 'O+',
         allergies: data.allergies || '',
@@ -138,7 +141,9 @@ export const CivilianProfile: React.FC = () => {
         secondaryContactName: data.secondaryContactName || '',
         secondaryContactPhone: data.secondaryContactPhone || '',
         barangay: data.barangay || data.departmentOrBarangay || ''
-      });
+      };
+      setProfile(nextProfile);
+      setSavedProfile(nextProfile);
 
       const nextAvatar = data.avatarUrl || data.avatarDataUrl || fallbackAvatar || null;
       setAvatarLoadFailed(false);
@@ -181,6 +186,7 @@ export const CivilianProfile: React.FC = () => {
   }, [hydrateFromOwnProfile]);
 
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isEditing) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -229,6 +235,7 @@ export const CivilianProfile: React.FC = () => {
   };
 
   const handleResetAvatar = async () => {
+    if (!isEditing) return;
     setProfileError(null);
     setIsSubmitting(true);
     try {
@@ -262,8 +269,24 @@ export const CivilianProfile: React.FC = () => {
     }
   };
 
+  const handleCancelEdit = () => {
+    setProfile(savedProfile);
+    setProfileError(null);
+    setIsEditing(false);
+  };
+
+  const handleToggleEdit = () => {
+    if (isEditing) {
+      handleCancelEdit();
+      return;
+    }
+    setProfileError(null);
+    setIsEditing(true);
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isEditing) return;
     setIsSubmitting(true);
     setProfileError(null);
     setSaveSuccessToast(null);
@@ -323,7 +346,7 @@ export const CivilianProfile: React.FC = () => {
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => setIsEditing((prev) => !prev)}
+          onClick={handleToggleEdit}
           icon={<Edit2 className="w-4 h-4" />}
           className="self-start sm:self-auto"
         >
@@ -352,7 +375,9 @@ export const CivilianProfile: React.FC = () => {
       <div className="clay-surface p-6 rounded-2xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 flex flex-col gap-6 shadow-[0_16px_38px_rgba(74,4,26,0.24)]">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-6 border-b border-[#670626]/15">
           <div className="flex items-center gap-4">
-            <div className="relative group w-20 h-20 rounded-2xl overflow-hidden border-2 border-[#670626]/25 bg-[#E9D9D0] flex items-center justify-center flex-shrink-0">
+            <div
+              className={`relative ${isEditing ? 'group ' : ''}w-20 h-20 rounded-2xl overflow-hidden border-2 border-[#670626]/25 bg-[#E9D9D0] flex items-center justify-center flex-shrink-0`}
+            >
               {resolvedAvatarUrl && !avatarLoadFailed ? (
                 <img
                   src={resolvedAvatarUrl}
@@ -366,19 +391,21 @@ export const CivilianProfile: React.FC = () => {
                 </div>
               )}
 
-              <label
-                className="absolute inset-0 bg-[#4A041A]/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-[#F7F1EA] text-xs font-mono font-bold"
-                title="Upload Photo"
-              >
-                <Camera className="w-5 h-5 mb-0.5 text-[#F7F1EA]" />
-                <span>Photo</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleAvatarUpload}
-                  className="hidden"
-                />
-              </label>
+              {isEditing && (
+                <label
+                  className="absolute inset-0 bg-[#4A041A]/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-[#F7F1EA] text-xs font-mono font-bold"
+                  title="Upload Photo"
+                >
+                  <Camera className="w-5 h-5 mb-0.5 text-[#F7F1EA]" />
+                  <span>Photo</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleAvatarUpload}
+                    className="hidden"
+                  />
+                </label>
+              )}
             </div>
 
             <div>
@@ -401,27 +428,29 @@ export const CivilianProfile: React.FC = () => {
                 {accountMeta.email || session?.email || 'Not provided'}
               </p>
 
-              <div className="flex items-center gap-4 mt-2">
-                <label className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
-                  <Camera className="w-4 h-4" />
-                  <span>Upload Photo</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleAvatarUpload}
-                    className="hidden"
-                  />
-                </label>
-                {avatarSourceUrl && (
-                  <button
-                    type="button"
-                    onClick={handleResetAvatar}
-                    className="text-xs font-mono text-[#A83B4D] hover:text-[#670626] underline transition-colors cursor-pointer"
-                  >
-                    Reset Photo
-                  </button>
-                )}
-              </div>
+              {isEditing && (
+                <div className="flex items-center gap-4 mt-2">
+                  <label className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
+                    <Camera className="w-4 h-4" />
+                    <span>Upload Photo</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleAvatarUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {avatarSourceUrl && (
+                    <button
+                      type="button"
+                      onClick={handleResetAvatar}
+                      className="text-xs font-mono text-[#A83B4D] hover:text-[#670626] underline transition-colors cursor-pointer"
+                    >
+                      Reset Photo
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -705,7 +734,7 @@ export const CivilianProfile: React.FC = () => {
                 type="button"
                 variant="outline"
                 size="md"
-                onClick={() => setIsEditing(false)}
+                onClick={handleCancelEdit}
               >
                 Cancel
               </CivilianButton>

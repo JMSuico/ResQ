@@ -4,7 +4,7 @@
 // Universal Lucide icon standard with strict typing (ZERO any) and universal arrow syntax (=>).
 
 import React, { useState, useEffect } from 'react';
-import { Camera, Radar, Eye, Palette, Check, Shield, Radio } from 'lucide-react';
+import { Camera, Radar, Eye, Palette, Check, Shield, Radio, Edit2 } from 'lucide-react';
 import { useSession } from '@/Hooks/useSession';
 import { useAuthenticatedImageUrl } from '@/Hooks/useAuthenticatedImageUrl';
 import { Button, RadioButton } from '@/Shared';
@@ -57,7 +57,9 @@ const getAgencyBadgeClass = (unit?: string): string => {
 export const ResponderProfile: React.FC = () => {
   const { session } = useSession();
   const [profileData, setProfileData] = useState<OwnProfileDto | null>(null);
+  const [isEditing, setIsEditing] = useState<boolean>(false);
   const [radioFreq, setRadioFreq] = useState<string>('');
+  const [savedRadioFreq, setSavedRadioFreq] = useState<string>('');
   const [apparatusPlate, setApparatusPlate] = useState<string>('');
   const [emergencyPhone, setEmergencyPhone] = useState<string>('');
   const [avatarSourceUrl, setAvatarSourceUrl] = useState<string | null>(null);
@@ -145,6 +147,7 @@ export const ResponderProfile: React.FC = () => {
     nextHideNonMedic: boolean,
     notifyLabel?: string
   ) => {
+    if (!isEditing) return;
     setPaleNonMedicEnabled(nextPaleEnabled);
     setHideNonMedicWhenSorted(nextHideNonMedic);
     const payload = buildPointerSettingsPayload(nextPaleEnabled, nextHideNonMedic);
@@ -161,7 +164,20 @@ export const ResponderProfile: React.FC = () => {
     }
   };
 
+  const handleCancelEdit = () => {
+    setRadioFreq(savedRadioFreq);
+    setApparatusPlate(profileData?.departmentOrBarangay || '');
+    setEmergencyPhone(profileData?.phoneNumber || '');
+    setAvatarSourceUrl(profileData?.avatarUrl || profileData?.avatarDataUrl || null);
+    setAvatarLoadFailed(false);
+    setIsEditing(false);
+  };
+
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isEditing) {
+      e.target.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -181,10 +197,14 @@ export const ResponderProfile: React.FC = () => {
         const res = await updateOwnProfile({ avatarDataUrl: dataUrl });
         const nextVersion = Date.now();
         setAvatarVersion(nextVersion);
+        const nextAvatar = res.user?.avatarUrl || res.user?.avatarDataUrl || dataUrl;
         if (res.user) {
           setProfileData(res.user);
+        } else {
+          setProfileData((prev) =>
+            prev ? { ...prev, avatarUrl: nextAvatar, avatarDataUrl: nextAvatar } : prev
+          );
         }
-        const nextAvatar = res.user?.avatarUrl || res.user?.avatarDataUrl || dataUrl;
         setAvatarSourceUrl(nextAvatar);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
@@ -205,6 +225,7 @@ export const ResponderProfile: React.FC = () => {
   };
 
   const handleResetAvatar = async () => {
+    if (!isEditing) return;
     const previousAvatarUrl = avatarSourceUrl;
     const nextVersion = Date.now();
     setAvatarVersion(nextVersion);
@@ -214,6 +235,10 @@ export const ResponderProfile: React.FC = () => {
       const res = await updateOwnProfile({ avatarDataUrl: null, clearAvatar: true });
       if (res.user) {
         setProfileData(res.user);
+      } else {
+        setProfileData((prev) =>
+          prev ? { ...prev, avatarUrl: null, avatarDataUrl: null } : prev
+        );
       }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
@@ -232,6 +257,7 @@ export const ResponderProfile: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isEditing) return;
     setIsSaving(true);
     try {
       const profilePayload: UpdateOwnProfilePayload = {
@@ -258,6 +284,8 @@ export const ResponderProfile: React.FC = () => {
         await updateDutyStatus('OnDuty', undefined, apparatusPlate.trim()).catch(() => undefined);
       }
 
+      setSavedRadioFreq(radioFreq);
+      setIsEditing(false);
       setIsSaved(true);
       showToast('Responder profile saved to PostgreSQL.');
       window.setTimeout(() => setIsSaved(false), 3000);
@@ -287,13 +315,32 @@ export const ResponderProfile: React.FC = () => {
       )}
 
       {/* Page Header: Profile Settings */}
-      <div className="border-b border-[#F7F1EA]/20 pb-4">
-        <span className="text-xs font-mono font-bold uppercase tracking-widest text-[#E9D9D0]">
-          Responder Account &amp; Telemetry
-        </span>
-        <h1 className="text-2xl md:text-3xl font-black text-[#F7F1EA] tracking-tight mt-0.5">
-          Profile Settings
-        </h1>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#F7F1EA]/20 pb-4">
+        <div>
+          <span className="text-xs font-mono font-bold uppercase tracking-widest text-[#E9D9D0]">
+            Responder Account &amp; Telemetry
+          </span>
+          <h1 className="text-2xl md:text-3xl font-black text-[#F7F1EA] tracking-tight mt-0.5">
+            Profile Settings
+          </h1>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            if (isEditing) {
+              handleCancelEdit();
+            } else {
+              setIsEditing(true);
+            }
+          }}
+          icon={<Edit2 className="w-4 h-4" />}
+          className="self-start sm:self-auto"
+        >
+          {isEditing ? 'Cancel' : 'Edit Profile'}
+        </Button>
       </div>
 
       {/* Responder Credentials & Apparatus Config Card */}
@@ -313,19 +360,22 @@ export const ResponderProfile: React.FC = () => {
               </div>
             )}
 
-            <label
-              className="absolute inset-0 bg-[#4A041A]/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-[#F7F1EA] text-xs font-mono font-bold"
-              title="Upload Officer Photo"
-            >
-              <Camera className="w-5 h-5 mb-0.5 text-[#F7F1EA]" />
-              <span>Photo</span>
-              <input
-                type="file"
-                accept="image/*"
-                onChange={handleAvatarUpload}
-                className="hidden"
-              />
-            </label>
+            {isEditing && (
+              <label
+                className="absolute inset-0 bg-[#4A041A]/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-[#F7F1EA] text-xs font-mono font-bold"
+                title="Upload Officer Photo"
+              >
+                <Camera className="w-5 h-5 mb-0.5 text-[#F7F1EA]" />
+                <span>Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={!isEditing}
+                  onChange={handleAvatarUpload}
+                  className="hidden"
+                />
+              </label>
+            )}
           </div>
 
           <div>
@@ -351,27 +401,31 @@ export const ResponderProfile: React.FC = () => {
               {displayEmail}
             </p>
 
-            <div className="flex items-center gap-4 mt-2">
-              <label className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
-                <Camera className="w-4 h-4" />
-                <span>Upload Photo</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleAvatarUpload}
-                  className="hidden"
-                />
-              </label>
-              {avatarSourceUrl && (
-                <button
-                  type="button"
-                  onClick={() => void handleResetAvatar()}
-                  className="text-xs font-mono text-[#A83B4D] hover:text-[#670626] underline transition-colors cursor-pointer"
-                >
-                  Reset Photo
-                </button>
-              )}
-            </div>
+            {isEditing && (
+              <div className="flex items-center gap-4 mt-2">
+                <label className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
+                  <Camera className="w-4 h-4" />
+                  <span>Upload Photo</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={!isEditing}
+                    onChange={handleAvatarUpload}
+                    className="hidden"
+                  />
+                </label>
+                {avatarSourceUrl && (
+                  <button
+                    type="button"
+                    disabled={!isEditing}
+                    onClick={() => void handleResetAvatar()}
+                    className="text-xs font-mono text-[#A83B4D] hover:text-[#670626] underline transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    Reset Photo
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -432,9 +486,10 @@ export const ResponderProfile: React.FC = () => {
               <input
                 type="text"
                 value={radioFreq}
+                disabled={!isEditing}
                 onChange={(e) => setRadioFreq(e.target.value)}
                 placeholder="Enter assigned frequency"
-                className="p-3 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 font-bold"
+                className="p-3 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 font-bold disabled:opacity-60 disabled:cursor-not-allowed"
               />
             </div>
 
@@ -443,9 +498,10 @@ export const ResponderProfile: React.FC = () => {
               <input
                 type="text"
                 value={apparatusPlate}
+                disabled={!isEditing}
                 onChange={(e) => setApparatusPlate(e.target.value)}
                 placeholder="Enter station or call sign"
-                className="p-3 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 font-bold"
+                className="p-3 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 font-bold disabled:opacity-60 disabled:cursor-not-allowed"
               />
             </div>
 
@@ -454,18 +510,38 @@ export const ResponderProfile: React.FC = () => {
               <input
                 type="text"
                 value={emergencyPhone}
+                disabled={!isEditing}
                 onChange={(e) => setEmergencyPhone(e.target.value)}
                 placeholder="Enter contact number"
-                className="p-3 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 font-bold"
+                className="p-3 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#2B010E] placeholder-[#9B727D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 font-bold disabled:opacity-60 disabled:cursor-not-allowed"
               />
             </div>
           </div>
 
-          <div className="flex justify-end pt-2">
-            <Button type="submit" variant="primary" size="md" isLoading={isSaving} className="font-bold text-sm">
-              Save Settings
-            </Button>
-          </div>
+          {isEditing && (
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="md"
+                onClick={handleCancelEdit}
+                disabled={isSaving}
+                className="font-bold text-sm"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                isLoading={isSaving}
+                disabled={!isEditing || isSaving}
+                className="font-bold text-sm"
+              >
+                Save Settings
+              </Button>
+            </div>
+          )}
         </form>
       </div>
 
@@ -509,23 +585,28 @@ export const ResponderProfile: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
             <div
-              onClick={() =>
+              aria-disabled={!isEditing}
+              onClick={() => {
+                if (!isEditing) return;
                 syncPointerSettings(
                   true,
                   hideNonMedicWhenSorted,
                   'Non-medic pin dimming enabled'
-                )
-              }
-              className={`p-4 rounded-xl border transition-all cursor-pointer ${
+                );
+              }}
+              className={`p-4 rounded-xl border transition-all ${
+                !isEditing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 paleNonMedicEnabled
                   ? 'bg-[#F7F1EA] border-[#670626] shadow-sm ring-1 ring-[#A83B4D]/35'
-                  : 'bg-[#F7F1EA]/65 border-[#D8C1B5] hover:border-[#A83B4D]'
+                  : `bg-[#F7F1EA]/65 border-[#D8C1B5] ${isEditing ? 'hover:border-[#A83B4D]' : ''}`
               }`}
             >
               <RadioButton
                 id="radio-pale-color-enabled"
                 name="nonMedicPaleColorIndication"
                 checked={paleNonMedicEnabled}
+                disabled={!isEditing}
                 onChange={() =>
                   syncPointerSettings(
                     true,
@@ -539,23 +620,28 @@ export const ResponderProfile: React.FC = () => {
             </div>
 
             <div
-              onClick={() =>
+              aria-disabled={!isEditing}
+              onClick={() => {
+                if (!isEditing) return;
                 syncPointerSettings(
                   false,
                   hideNonMedicWhenSorted,
                   'Non-medic pin dimming disabled'
-                )
-              }
-              className={`p-4 rounded-xl border transition-all cursor-pointer ${
+                );
+              }}
+              className={`p-4 rounded-xl border transition-all ${
+                !isEditing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 !paleNonMedicEnabled
                   ? 'bg-[#F7F1EA] border-[#670626] shadow-sm ring-1 ring-[#A83B4D]/35'
-                  : 'bg-[#F7F1EA]/65 border-[#D8C1B5] hover:border-[#A83B4D]'
+                  : `bg-[#F7F1EA]/65 border-[#D8C1B5] ${isEditing ? 'hover:border-[#A83B4D]' : ''}`
               }`}
             >
               <RadioButton
                 id="radio-pale-color-disabled"
                 name="nonMedicPaleColorIndication"
                 checked={!paleNonMedicEnabled}
+                disabled={!isEditing}
                 onChange={() =>
                   syncPointerSettings(
                     false,
@@ -594,23 +680,28 @@ export const ResponderProfile: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
             <div
-              onClick={() =>
+              aria-disabled={!isEditing}
+              onClick={() => {
+                if (!isEditing) return;
                 syncPointerSettings(
                   paleNonMedicEnabled,
                   false,
                   'Showing dimmed non-medic pins'
-                )
-              }
-              className={`p-4 rounded-xl border transition-all cursor-pointer ${
+                );
+              }}
+              className={`p-4 rounded-xl border transition-all ${
+                !isEditing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 !hideNonMedicWhenSorted
                   ? 'bg-[#F7F1EA] border-emerald-700 shadow-sm ring-1 ring-emerald-700/25'
-                  : 'bg-[#F7F1EA]/65 border-[#D8C1B5] hover:border-[#A83B4D]'
+                  : `bg-[#F7F1EA]/65 border-[#D8C1B5] ${isEditing ? 'hover:border-[#A83B4D]' : ''}`
               }`}
             >
               <RadioButton
                 id="radio-visibility-show-pale"
                 name="nonMedicPointerVisibilityWhenSorted"
                 checked={!hideNonMedicWhenSorted}
+                disabled={!isEditing}
                 onChange={() =>
                   syncPointerSettings(
                     paleNonMedicEnabled,
@@ -624,23 +715,28 @@ export const ResponderProfile: React.FC = () => {
             </div>
 
             <div
-              onClick={() =>
+              aria-disabled={!isEditing}
+              onClick={() => {
+                if (!isEditing) return;
                 syncPointerSettings(
                   paleNonMedicEnabled,
                   true,
                   'Hiding non-medic pins'
-                )
-              }
-              className={`p-4 rounded-xl border transition-all cursor-pointer ${
+                );
+              }}
+              className={`p-4 rounded-xl border transition-all ${
+                !isEditing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 hideNonMedicWhenSorted
                   ? 'bg-[#F7F1EA] border-[#670626] shadow-sm ring-1 ring-[#A83B4D]/35'
-                  : 'bg-[#F7F1EA]/65 border-[#D8C1B5] hover:border-[#A83B4D]'
+                  : `bg-[#F7F1EA]/65 border-[#D8C1B5] ${isEditing ? 'hover:border-[#A83B4D]' : ''}`
               }`}
             >
               <RadioButton
                 id="radio-visibility-hide-non-medic"
                 name="nonMedicPointerVisibilityWhenSorted"
                 checked={hideNonMedicWhenSorted}
+                disabled={!isEditing}
                 onChange={() =>
                   syncPointerSettings(
                     paleNonMedicEnabled,
