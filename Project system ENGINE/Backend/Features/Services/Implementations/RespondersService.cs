@@ -21,7 +21,10 @@ public class RespondersService(
 {
     public async Task<List<DutyUnitResponse>> GetRosterAsync(ResponderUnitType? agency, CancellationToken ct = default) =>
         (await unitRepo.GetAllAsync(ct))
-            .Where(d => agency == null || agency == ResponderUnitType.None || d.Agency == agency.Value)
+            .Where(d =>
+                d.Agency != ResponderUnitType.LDRRMO &&
+                d.Agency != ResponderUnitType.None &&
+                (agency == null || agency == ResponderUnitType.None || d.Agency == agency.Value))
             .Select(MapDutyUnitToResponse)
             .ToList();
 

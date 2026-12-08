@@ -28,7 +28,9 @@ import {
   Users,
   Cpu,
   Check,
-  User
+  User,
+  Tag,
+  Info
 } from 'lucide-react';
 import { ApiError } from '@/Endpoints/apiClient';
 import {
@@ -37,10 +39,13 @@ import {
   CreateReportPayload,
   IncidentImageAiAnalysisResponse,
   IncidentPointerIconType,
-  ReportItem
+  ReportItem,
+  ResponderVisibilityScope,
+  sendNonIncidentWarning
 } from '@/Endpoints/reportsApi';
 import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
 import { CameraCaptureModal, CameraCaptureMetadata, CanonicalResponderAgency } from '@/Shared/CameraCaptureModal';
+import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
 import {
   resolveAccuratePointerIconKey,
   normalizeIncidentSeverity,
@@ -52,6 +57,7 @@ import { useSession } from '@/Hooks/useSession';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
 import { useDistressBeacon } from '@/Hooks/useDistressBeacon';
 import {
+  ensurePlusCodePrefix,
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
   resolveDisplayLocationLabel,
@@ -82,46 +88,132 @@ const ACTIVE_CATEGORY_LABELS: Record<string, string> = {
 const RESPONDER_AGENCY_OPTIONS: ReadonlyArray<{
   code: CanonicalResponderAgency;
   label: string;
+  roleSummary: string;
 }> = [
-  { code: 'RHU', label: 'RHU Medic' },
-  { code: 'FIRE', label: 'BFP Fire' },
-  { code: 'PNP', label: 'PNP Police' },
-  { code: 'LDRRMO', label: 'LDRRMO Rescue' }
+  { code: 'RHU', label: 'MEDIC (RHU)', roleSummary: 'Medics / Paramedics / Triage' },
+  { code: 'FIRE', label: 'FIRE (BFP)', roleSummary: 'Fire Suppression / Rescue' },
+  { code: 'PNP', label: 'PNP (Police)', roleSummary: 'Traffic / Patrol / Security' }
 ];
 
-interface ActiveCategoryOption {
-  key: string;
-  label: string;
-  agencies: string;
-  iconType: IncidentPointerIconType;
+interface ResponderTagLegendRow {
+  incidentType: string;
+  tagsLabel: string;
+  agencies: ReadonlyArray<CanonicalResponderAgency>;
 }
 
-const ACTIVE_CATEGORY_OPTIONS: ActiveCategoryOption[] = [
+const RESPONDER_TAG_LEGEND: ReadonlyArray<ResponderTagLegendRow> = [
   {
-    key: 'VehicularAccident',
-    label: 'Vehicular Accident',
-    agencies: 'RHU (Medics), PNP (Traffic)',
-    iconType: 'car-crash'
+    incidentType: 'Vehicular Accident',
+    tagsLabel: 'MEDIC (RHU) + PNP (Traffic)',
+    agencies: ['RHU', 'PNP']
   },
   {
-    key: 'MedicalEmergency',
-    label: 'Medical Emergency',
-    agencies: 'RHU (Paramedics)',
-    iconType: 'medical'
+    incidentType: 'Medical Emergency',
+    tagsLabel: 'MEDIC (RHU / Paramedics)',
+    agencies: ['RHU']
   },
   {
-    key: 'StructuralFire',
-    label: 'Structural Fire',
-    agencies: 'BFP (Fire), RHU (Triage)',
-    iconType: 'fire'
+    incidentType: 'Structural Fire',
+    tagsLabel: 'FIRE (BFP) + MEDIC (Triage)',
+    agencies: ['FIRE', 'RHU']
   },
   {
-    key: 'CrimeOrSecurity',
-    label: 'Crime / Security Incident',
-    agencies: 'PNP (Patrol)',
-    iconType: 'crime'
+    incidentType: 'Crime / Security',
+    tagsLabel: 'PNP (Patrol)',
+    agencies: ['PNP']
+  },
+  {
+    incidentType: 'Multi-Hazard (e.g., Flaming Car)',
+    tagsLabel: 'FIRE + MEDIC + PNP',
+    agencies: ['FIRE', 'RHU', 'PNP']
   }
 ];
+
+const normalizeCanonicalAgencies = (
+  raw?: ReadonlyArray<string> | null
+): CanonicalResponderAgency[] => {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<CanonicalResponderAgency>();
+  const result: CanonicalResponderAgency[] = [];
+  for (const item of raw) {
+    const upper = (item || '').trim().toUpperCase();
+    if (!upper || upper.includes('LDRRMO')) continue;
+    let mapped: CanonicalResponderAgency | null = null;
+    if (upper === 'RHU' || upper === 'MEDIC' || upper === 'MEDICS' || upper === 'PARAMEDICS') {
+      mapped = 'RHU';
+    } else if (upper === 'FIRE' || upper === 'BFP') {
+      mapped = 'FIRE';
+    } else if (upper === 'PNP' || upper === 'POLICE') {
+      mapped = 'PNP';
+    }
+    if (mapped && !seen.has(mapped)) {
+      seen.add(mapped);
+      result.push(mapped);
+    }
+  }
+  return result;
+};
+
+const getDefaultAgenciesForCategory = (catKey: string): CanonicalResponderAgency[] => {
+  switch (catKey) {
+    case 'MedicalEmergency':
+      return ['RHU'];
+    case 'StructuralFire':
+      return ['FIRE', 'RHU'];
+    case 'CrimeOrSecurity':
+      return ['PNP'];
+    case 'VehicularAccident':
+    default:
+      return ['RHU', 'PNP'];
+  }
+};
+
+const computeVisibilityScopeFromAgencies = (
+  agencies: ReadonlyArray<CanonicalResponderAgency>
+): ResponderVisibilityScope => {
+  const hasMedic = agencies.includes('RHU');
+  const hasFire = agencies.includes('FIRE');
+  const hasPnp = agencies.includes('PNP');
+
+  if (hasMedic && hasFire && hasPnp) return 'AllResponders';
+  if (hasFire && hasMedic) return 'FireAndMedic';
+  if (hasPnp && hasMedic) return 'PnpAndMedic';
+  if (hasFire && hasPnp) return 'FireAndPnp';
+  if (hasMedic) return 'MedicOnly';
+  if (hasFire) return 'FireOnly';
+  if (hasPnp) return 'PnpOnly';
+  return 'UnassignedOrAdminOnly';
+};
+
+const deriveCategoryFromAgencies = (
+  agencies: ReadonlyArray<CanonicalResponderAgency>,
+  fallbackCategory = 'VehicularAccident'
+): string => {
+  const hasMedic = agencies.includes('RHU');
+  const hasFire = agencies.includes('FIRE');
+  const hasPnp = agencies.includes('PNP');
+
+  if (hasFire) return 'StructuralFire';
+  if (hasMedic && hasPnp) return 'VehicularAccident';
+  if (hasMedic) return 'MedicalEmergency';
+  if (hasPnp) return 'CrimeOrSecurity';
+  return fallbackCategory;
+};
+
+const formatAgencyTagLabel = (code: CanonicalResponderAgency): string =>
+  RESPONDER_AGENCY_OPTIONS.find((opt) => opt.code === code)?.label || code;
+
+const renderAgencyTagIcon = (code: CanonicalResponderAgency, isActive: boolean): React.ReactNode => {
+  const colorClass = isActive ? 'text-white' : 'text-[#670626]';
+  switch (code) {
+    case 'FIRE':
+      return <Flame className={`w-4 h-4 ${colorClass}`} />;
+    case 'RHU':
+      return <HeartPulse className={`w-4 h-4 ${colorClass}`} />;
+    case 'PNP':
+      return <ShieldAlert className={`w-4 h-4 ${colorClass}`} />;
+  }
+};
 
 type ExtendedAiAnalysisResponse = IncidentImageAiAnalysisResponse & {
   autoApproveEligible?: boolean;
@@ -275,9 +367,63 @@ export const ReportAccidentPage: React.FC = () => {
     ? coords.longitude
     : KATIPUNAN_BASE_COORDS.longitude;
 
+  const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
+  const [captureMetadata, setCaptureMetadata] = useState<CameraCaptureMetadata | null>(null);
+  const [evidenceMode, setEvidenceMode] = useState<'NONE' | 'LIVE_CAMERA' | 'MANUAL_UPLOAD'>('NONE');
+  const [responderSelectionMode, setResponderSelectionMode] = useState<'AI_AUTO' | 'MANUAL'>('AI_AUTO');
+  const [selectedResponderAgencies, setSelectedResponderAgencies] = useState<CanonicalResponderAgency[]>([
+    'RHU',
+    'PNP'
+  ]);
+  const [selectedResponderUnitIds, setSelectedResponderUnitIds] = useState<string[]>([]);
+  const [availableDutyUnits, setAvailableDutyUnits] = useState<DutyUnit[]>([]);
+  const [isCameraOpen, setIsCameraOpen] = useState<boolean>(false);
+  const [isAnalyzingAi, setIsAnalyzingAi] = useState<boolean>(false);
+  const [aiAnalysis, setAiAnalysis] = useState<ExtendedAiAnalysisResponse | null>(null);
+  const [aiAnalysisUnavailable, setAiAnalysisUnavailable] = useState<string | null>(null);
+  const [isNonIncidentModalOpen, setIsNonIncidentModalOpen] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sessionExpiredError, setSessionExpiredError] = useState<boolean>(false);
+  const [isResyncing, setIsResyncing] = useState<boolean>(false);
+  const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
+  const [submittedReport, setSubmittedReport] = useState<ExtendedReportItem | null>(null);
+
+  const hasCaptureHardwareCoords = Boolean(
+    captureMetadata &&
+      captureMetadata.isHardwareGeolocated &&
+      isValidGeoCoords(captureMetadata.latitude, captureMetadata.longitude)
+  );
+
+  const effectiveCoords = useMemo(
+    () =>
+      hasCaptureHardwareCoords && captureMetadata
+        ? {
+            latitude: captureMetadata.latitude,
+            longitude: captureMetadata.longitude,
+            accuracy: captureMetadata.accuracyMeters,
+            isFallback: false
+          }
+        : {
+            latitude: safeLat,
+            longitude: safeLng,
+            accuracy: coords.accuracy,
+            isFallback: !isHardwareGeolocated || coords.isFallback
+          },
+    [
+      hasCaptureHardwareCoords,
+      captureMetadata,
+      safeLat,
+      safeLng,
+      coords.accuracy,
+      isHardwareGeolocated,
+      coords.isFallback
+    ]
+  );
+
   const autoResolvedStreet = useMemo(
-    () => resolveDisplayLocationLabel(resolvedAddress, safeLat, safeLng),
-    [resolvedAddress, safeLat, safeLng]
+    () => resolveDisplayLocationLabel(resolvedAddress, effectiveCoords.latitude, effectiveCoords.longitude),
+    [resolvedAddress, effectiveCoords.latitude, effectiveCoords.longitude]
   );
 
   const [title, setTitle] = useState<string>('');
@@ -296,32 +442,42 @@ export const ReportAccidentPage: React.FC = () => {
       trimmed &&
       (hasEditedLocation ||
         (!isRawCoordinateLabel(trimmed) &&
-          !isStaleOrGenericAddressForCoords(trimmed, safeLat, safeLng)))
+          !isStaleOrGenericAddressForCoords(trimmed, effectiveCoords.latitude, effectiveCoords.longitude)))
     ) {
       return trimmed;
     }
-    return autoResolvedStreet || resolveStreetAddressSync(safeLat, safeLng);
-  }, [locationLabel, hasEditedLocation, safeLat, safeLng, autoResolvedStreet]);
+    return autoResolvedStreet || resolveStreetAddressSync(effectiveCoords.latitude, effectiveCoords.longitude);
+  }, [
+    locationLabel,
+    hasEditedLocation,
+    effectiveCoords.latitude,
+    effectiveCoords.longitude,
+    autoResolvedStreet
+  ]);
+
+  const uploadPreviewMarkers = useMemo<MapMarker[]>(
+    () => [
+      {
+        id: 'citizen-gps',
+        lat: effectiveCoords.latitude,
+        lng: effectiveCoords.longitude,
+        title: 'Your Current Position',
+        locationLabel: effectiveStreetAddress,
+        type: 'gps',
+        gpsAccuracyMeters: effectiveCoords.accuracy
+      }
+    ],
+    [
+      effectiveCoords.latitude,
+      effectiveCoords.longitude,
+      effectiveCoords.accuracy,
+      effectiveStreetAddress
+    ]
+  );
+
   const [reporterContactNumber, setReporterContactNumber] = useState<string>(() =>
     getInitialStoredContact()
   );
-  const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
-  const [captureMetadata, setCaptureMetadata] = useState<CameraCaptureMetadata | null>(null);
-  const [evidenceMode, setEvidenceMode] = useState<'NONE' | 'LIVE_CAMERA' | 'MANUAL_UPLOAD'>('NONE');
-  const [responderSelectionMode, setResponderSelectionMode] = useState<'AI_AUTO' | 'MANUAL'>('AI_AUTO');
-  const [selectedResponderAgencies, setSelectedResponderAgencies] = useState<string[]>([]);
-  const [selectedResponderUnitIds, setSelectedResponderUnitIds] = useState<string[]>([]);
-  const [availableDutyUnits, setAvailableDutyUnits] = useState<DutyUnit[]>([]);
-  const [isCameraOpen, setIsCameraOpen] = useState<boolean>(false);
-  const [isAnalyzingAi, setIsAnalyzingAi] = useState<boolean>(false);
-  const [aiAnalysis, setAiAnalysis] = useState<ExtendedAiAnalysisResponse | null>(null);
-  const [aiAnalysisUnavailable, setAiAnalysisUnavailable] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
-  const [sessionExpiredError, setSessionExpiredError] = useState<boolean>(false);
-  const [isResyncing, setIsResyncing] = useState<boolean>(false);
-  const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
-  const [submittedReport, setSubmittedReport] = useState<ExtendedReportItem | null>(null);
 
   const isSubmittedReportActive = Boolean(
     submittedReport?.id &&
@@ -341,26 +497,27 @@ export const ReportAccidentPage: React.FC = () => {
   const stepTriageRef = useRef<HTMLDivElement>(null);
   const fileUploadInputRef = useRef<HTMLInputElement>(null);
   const prevCoordsRef = useRef<{ latitude: number; longitude: number; isFallback: boolean }>({
-    latitude: coords.latitude,
-    longitude: coords.longitude,
-    isFallback: coords.isFallback
+    latitude: effectiveCoords.latitude,
+    longitude: effectiveCoords.longitude,
+    isFallback: effectiveCoords.isFallback
   });
   const lastAutoLiveTitleRef = useRef<string>('');
+  const lastWarnedNonIncidentKeyRef = useRef<string | null>(null);
 
   const isLiveCameraMode =
     evidenceMode === 'LIVE_CAMERA' || captureMetadata?.captureSource === 'LIVE_CAMERA';
 
   useEffect(() => {
     const prev = prevCoordsRef.current;
-    const isFallbackTransition = prev.isFallback && !coords.isFallback;
+    const isFallbackTransition = prev.isFallback && !effectiveCoords.isFallback;
     const hasMovedSignificantly =
-      Math.abs(coords.latitude - prev.latitude) > 0.0005 ||
-      Math.abs(coords.longitude - prev.longitude) > 0.0005;
+      Math.abs(effectiveCoords.latitude - prev.latitude) > 0.0005 ||
+      Math.abs(effectiveCoords.longitude - prev.longitude) > 0.0005;
 
     prevCoordsRef.current = {
-      latitude: coords.latitude,
-      longitude: coords.longitude,
-      isFallback: coords.isFallback
+      latitude: effectiveCoords.latitude,
+      longitude: effectiveCoords.longitude,
+      isFallback: effectiveCoords.isFallback
     };
 
     const shouldResetManualEdit = isFallbackTransition || hasMovedSignificantly;
@@ -372,9 +529,9 @@ export const ReportAccidentPage: React.FC = () => {
       setLocationLabel(autoResolvedStreet);
     }
   }, [
-    coords.latitude,
-    coords.longitude,
-    coords.isFallback,
+    effectiveCoords.latitude,
+    effectiveCoords.longitude,
+    effectiveCoords.isFallback,
     hasEditedLocation,
     autoResolvedStreet
   ]);
@@ -397,7 +554,13 @@ export const ReportAccidentPage: React.FC = () => {
       try {
         const units = await getDutyRoster();
         if (isMounted && Array.isArray(units)) {
-          setAvailableDutyUnits(units.filter((u) => u.status !== 'OffDuty'));
+          setAvailableDutyUnits(
+            units.filter((u) => {
+              if (u.status === 'OffDuty') return false;
+              const agencyUpper = (u.agency || '').trim().toUpperCase();
+              return agencyUpper !== 'LDRRMO' && !agencyUpper.includes('LDRRMO');
+            })
+          );
         }
       } catch {
         // Civilians may receive 401/403 on responder roster endpoint; fail gracefully
@@ -416,10 +579,17 @@ export const ReportAccidentPage: React.FC = () => {
     ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const toggleResponderAgency = (agencyCode: string): void => {
-    setSelectedResponderAgencies((prev) =>
-      prev.includes(agencyCode) ? prev.filter((item) => item !== agencyCode) : [...prev, agencyCode]
-    );
+  const toggleResponderAgency = (agencyCode: CanonicalResponderAgency): void => {
+    setHasUserSelectedCategory(true);
+    setSelectedResponderAgencies((prev) => {
+      const next = prev.includes(agencyCode)
+        ? prev.filter((item) => item !== agencyCode)
+        : [...prev, agencyCode];
+      if (next.length > 0) {
+        setCategory(deriveCategoryFromAgencies(next, category));
+      }
+      return next;
+    });
   };
 
   const toggleResponderUnit = (unitId: string): void => {
@@ -430,15 +600,16 @@ export const ReportAccidentPage: React.FC = () => {
 
   const applyAiAnalysisResult = (
     res: ExtendedAiAnalysisResponse,
-    isLiveCameraOverride?: boolean
+    isLiveCameraOverride?: boolean,
+    explicitCapturedAgencies?: CanonicalResponderAgency[]
   ): void => {
     setAiAnalysisUnavailable(null);
     setAiAnalysis(res);
 
-    const nonIncident = isAiNonIncidentResult(res);
+    const nonIncident = isAiNonIncidentResult(res) || Boolean(res.isNonIncidentRejection);
     let resolvedCat = category;
 
-    if (nonIncident) {
+    if (nonIncident && !res.isBlurryImage) {
       setSeverity('Low');
     } else {
       const matchedCategory =
@@ -458,6 +629,18 @@ export const ReportAccidentPage: React.FC = () => {
       if (matchedSeverity) {
         setSeverity(matchedSeverity);
       }
+
+      if (explicitCapturedAgencies && explicitCapturedAgencies.length > 0) {
+        setSelectedResponderAgencies(explicitCapturedAgencies);
+      } else {
+        const aiTaggedAgencies = normalizeCanonicalAgencies(res.recommendedAgencies);
+        if (aiTaggedAgencies.length > 0) {
+          setSelectedResponderAgencies(aiTaggedAgencies);
+          setHasUserSelectedCategory(false);
+        } else if (matchedCategory) {
+          setSelectedResponderAgencies(getDefaultAgenciesForCategory(matchedCategory));
+        }
+      }
     }
 
     const useLiveAutoFill =
@@ -467,7 +650,7 @@ export const ReportAccidentPage: React.FC = () => {
       const street = effectiveStreetAddress;
       const catLabel = ACTIVE_CATEGORY_LABELS[resolvedCat] || 'Live Camera Incident';
       const generatedTitle = (
-        nonIncident
+        nonIncident && !res.isBlurryImage
           ? isFaceSceneText(res.situationDescription)
             ? `Normal Human Face (Non-Incident) — ${street}`
             : `Non-Incident Scene — ${street}`
@@ -490,7 +673,8 @@ export const ReportAccidentPage: React.FC = () => {
     nextImageDataUrl: string,
     preserveExistingOnFailure = false,
     captureSourceOverride?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD',
-    useCategoryHintOverride?: boolean
+    useCategoryHintOverride?: boolean,
+    isBlurryOverride?: boolean
   ): Promise<void> => {
     setIsAnalyzingAi(true);
     setAiAnalysisUnavailable(null);
@@ -500,13 +684,18 @@ export const ReportAccidentPage: React.FC = () => {
       typeof useCategoryHintOverride === 'boolean'
         ? useCategoryHintOverride
         : hasUserSelectedCategory;
+    const isBlurryFlag =
+      typeof isBlurryOverride === 'boolean'
+        ? isBlurryOverride
+        : Boolean(captureMetadata?.isBlurry);
     try {
       const res = (await analyzeIncidentImage({
         imageDataUrl: nextImageDataUrl,
         captureSource,
         titleHint: title.trim() || undefined,
         noteHint: note.trim() || undefined,
-        categoryHint: shouldSendHint ? category : undefined
+        categoryHint: shouldSendHint ? category : undefined,
+        isBlurry: isBlurryFlag
       })) as ExtendedAiAnalysisResponse;
       applyAiAnalysisResult(res, captureSource === 'LIVE_CAMERA');
     } catch {
@@ -530,11 +719,16 @@ export const ReportAccidentPage: React.FC = () => {
 
   const handleCaptureComplete = (dataUrl: string, meta: CameraCaptureMetadata): void => {
     setError(null);
+    setIsNonIncidentModalOpen(false);
+    lastWarnedNonIncidentKeyRef.current = null;
     const resolvedSource = meta.captureSource || 'LIVE_CAMERA';
     const isLive = resolvedSource === 'LIVE_CAMERA';
+    const normalizedCapturedAgencies = normalizeCanonicalAgencies(meta.selectedResponderAgencies);
     setEvidenceMode(isLive ? 'LIVE_CAMERA' : 'MANUAL_UPLOAD');
     setResponderSelectionMode(meta.responderSelectionMode || 'AI_AUTO');
-    setSelectedResponderAgencies(meta.selectedResponderAgencies ?? []);
+    if (normalizedCapturedAgencies.length > 0) {
+      setSelectedResponderAgencies(normalizedCapturedAgencies);
+    }
     setSelectedResponderUnitIds(meta.selectedResponderUnitIds ?? []);
 
     setImageDataUrl(dataUrl);
@@ -544,13 +738,23 @@ export const ReportAccidentPage: React.FC = () => {
     });
 
     if (isLive) {
-      const nextLiveTitle = `Live Camera Incident — ${effectiveStreetAddress}`.slice(0, 140);
+      const nextStreet =
+        meta.isHardwareGeolocated && isValidGeoCoords(meta.latitude, meta.longitude)
+          ? resolveDisplayLocationLabel(resolvedAddress, meta.latitude, meta.longitude)
+          : effectiveStreetAddress;
+      const nextLiveTitle = `Live Camera Incident — ${nextStreet}`.slice(0, 140);
       lastAutoLiveTitleRef.current = nextLiveTitle;
       setTitle(nextLiveTitle);
     }
 
     if (meta.aiPreview) {
-      applyAiAnalysisResult(meta.aiPreview, isLive);
+      applyAiAnalysisResult(
+        meta.aiPreview,
+        isLive,
+        meta.responderSelectionMode === 'MANUAL' && normalizedCapturedAgencies.length > 0
+          ? normalizedCapturedAgencies
+          : undefined
+      );
       setIsAnalyzingAi(false);
       return;
     }
@@ -558,7 +762,9 @@ export const ReportAccidentPage: React.FC = () => {
     void triggerDualAiVisionAnalysis(
       meta.analysisImageDataUrl || dataUrl,
       false,
-      resolvedSource
+      resolvedSource,
+      undefined,
+      meta.isBlurry
     );
   };
 
@@ -610,6 +816,8 @@ export const ReportAccidentPage: React.FC = () => {
         }
 
         setAiAnalysis(null);
+        setIsNonIncidentModalOpen(false);
+        lastWarnedNonIncidentKeyRef.current = null;
         setHasUserSelectedCategory(false);
         setEvidenceMode('MANUAL_UPLOAD');
         setImageDataUrl(compressedDataUrl);
@@ -626,7 +834,7 @@ export const ReportAccidentPage: React.FC = () => {
           captureSource: 'MANUAL_UPLOAD',
           analysisImageDataUrl: compressedDataUrl
         });
-        void triggerDualAiVisionAnalysis(compressedDataUrl, false, 'MANUAL_UPLOAD', false);
+        void triggerDualAiVisionAnalysis(compressedDataUrl, false, 'MANUAL_UPLOAD', false, isBlurry);
       };
       img.onerror = () => {
         setError('Unable to decode uploaded image file.');
@@ -656,9 +864,71 @@ export const ReportAccidentPage: React.FC = () => {
     }
   };
 
+  const isBlurryPhoto = Boolean(captureMetadata?.isBlurry || aiAnalysis?.isBlurryImage);
+  const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
+  const isBlockedNonIncident =
+    !isBlurryPhoto && Boolean(aiAnalysis?.isNonIncidentRejection || isAiNonIncident);
+
+  useEffect(() => {
+    if (!isBlockedNonIncident || isAnalyzingAi) {
+      return;
+    }
+    const imageFingerprint = `${(captureMetadata?.analysisImageDataUrl || imageDataUrl || '').slice(0, 128)}|${aiAnalysis?.nonIncidentReason || aiAnalysis?.situationDescription || 'non-incident'}`;
+    if (lastWarnedNonIncidentKeyRef.current === imageFingerprint) {
+      return;
+    }
+    lastWarnedNonIncidentKeyRef.current = imageFingerprint;
+    setIsNonIncidentModalOpen(true);
+
+    const warningReason =
+      aiAnalysis?.nonIncidentReason?.trim() ||
+      'This is not an incident (selfie, groupie, or joke image detected).';
+
+    void sendNonIncidentWarning({
+      reason: warningReason,
+      imageSummary: aiAnalysis?.situationDescription || undefined
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        window.dispatchEvent(new CustomEvent('resqtrack:alerts-updated'));
+      });
+
+    window.dispatchEvent(
+      new CustomEvent('resqtrack:notification', {
+        detail: {
+          id: `non-incident-warning-${Date.now()}`,
+          sourceKind: 'live',
+          referenceCode: 'WARN-AI',
+          targetAudience: 'Civilian',
+          reporterId: session?.userId || undefined,
+          title: 'This is not an incident',
+          message: warningReason,
+          severity: 'Low',
+          status: 'Rejected',
+          statusLabel: 'Non-Incident Warning',
+          incidentCategory: 'NonIncident',
+          isNonIncidentWarning: true,
+          timestamp: new Date().toISOString()
+        }
+      })
+    );
+    window.dispatchEvent(new CustomEvent('resqtrack:alerts-updated'));
+  }, [
+    isBlockedNonIncident,
+    isAnalyzingAi,
+    captureMetadata?.analysisImageDataUrl,
+    imageDataUrl,
+    aiAnalysis?.nonIncidentReason,
+    aiAnalysis?.situationDescription,
+    session?.userId
+  ]);
+
   const handleOpenConfirm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isAnalyzingAi) {
+    if (isAnalyzingAi || isBlockedNonIncident) {
+      if (isBlockedNonIncident) {
+        setIsNonIncidentModalOpen(true);
+      }
       return;
     }
     if (!title.trim()) {
@@ -679,7 +949,8 @@ export const ReportAccidentPage: React.FC = () => {
   const isAutoApproveEligible = Boolean(
     aiAnalysis &&
       aiAnalysis.isGenuineIncident === true &&
-      !captureMetadata?.isBlurry &&
+      !isBlurryPhoto &&
+      !isBlockedNonIncident &&
       aiAnalysis.detectedCategory !== 'NonIncident' &&
       (typeof aiAnalysis.autoApproveEligible === 'boolean'
         ? aiAnalysis.autoApproveEligible
@@ -687,57 +958,90 @@ export const ReportAccidentPage: React.FC = () => {
   );
 
   const handleFinalSubmit = async () => {
-    if (isAnalyzingAi) return;
+    if (isAnalyzingAi || isBlockedNonIncident) {
+      if (isBlockedNonIncident) {
+        setIsConfirmModalOpen(false);
+        setIsNonIncidentModalOpen(true);
+      }
+      return;
+    }
     setIsLoading(true);
     setError(null);
     setSessionExpiredError(false);
 
     try {
       const trimmedContact = reporterContactNumber.trim();
-      const isFallbackGps = !isHardwareGeolocated || coords.isFallback;
+      const finalLat = effectiveCoords.latitude;
+      const finalLng = effectiveCoords.longitude;
+      const finalAccuracy = effectiveCoords.accuracy;
+      const isFallbackGps = effectiveCoords.isFallback;
       const requiresManualVerification =
         isFallbackGps ||
-        Boolean(captureMetadata?.isBlurry) ||
+        isBlurryPhoto ||
         (aiAnalysis ? !isAutoApproveEligible : Boolean(captureMetadata?.requiresManualVerification));
+
+      const finalLocationLabel = ensurePlusCodePrefix(
+        hasEditedLocation ? locationLabel : effectiveStreetAddress,
+        finalLat,
+        finalLng
+      );
 
       const effectiveTitle =
         title.trim() ||
         (isLiveCameraMode
-          ? `Live Camera Incident — ${effectiveStreetAddress}`.slice(0, 140)
+          ? `Live Camera Incident — ${finalLocationLabel}`.slice(0, 140)
           : '');
 
-      const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
-      const resolvedIconKey: IncidentPointerIconType = isAiNonIncident
-        ? 'non-incident'
-        : resolveAccuratePointerIconKey({
-            category: hasUserSelectedCategory ? category : aiAnalysis?.detectedCategory || category,
-            title: effectiveTitle,
-            description: aiAnalysis?.situationDescription || note.trim(),
-            pointerIconType: aiAnalysis?.pointerIconType
-          });
-      const effectiveCategory = isAiNonIncident
-        ? category
-        : hasUserSelectedCategory
-        ? category
-        : ICON_TO_CATEGORY_MAP[resolvedIconKey] || category;
-      const effectiveSeverity = isAiNonIncident ? 'Low' : severity;
+      const aiDetectedValidCategory = !isAiNonIncident
+        ? resolveValidCategoryKey(aiAnalysis?.detectedCategory)
+        : null;
+
+      const resolvedAgencies: CanonicalResponderAgency[] =
+        selectedResponderAgencies.length > 0
+          ? selectedResponderAgencies
+          : normalizeCanonicalAgencies(aiAnalysis?.recommendedAgencies).length > 0
+          ? normalizeCanonicalAgencies(aiAnalysis?.recommendedAgencies)
+          : getDefaultAgenciesForCategory(aiDetectedValidCategory || category);
+
+      const computedVisibilityScope = computeVisibilityScopeFromAgencies(resolvedAgencies);
+
+      const derivedCategoryFromTags = deriveCategoryFromAgencies(
+        resolvedAgencies,
+        aiDetectedValidCategory || category
+      );
+
+      const resolvedIconKey: IncidentPointerIconType = resolveAccuratePointerIconKey({
+        category: hasUserSelectedCategory
+          ? derivedCategoryFromTags
+          : aiDetectedValidCategory || derivedCategoryFromTags,
+        title: effectiveTitle,
+        description: aiAnalysis?.situationDescription || note.trim(),
+        pointerIconType: isBlurryPhoto ? undefined : aiAnalysis?.pointerIconType
+      });
+
+      const effectiveCategory = hasUserSelectedCategory
+        ? derivedCategoryFromTags
+        : aiDetectedValidCategory || ICON_TO_CATEGORY_MAP[resolvedIconKey] || derivedCategoryFromTags;
+
+      const effectiveSeverity = severity;
 
       const hasManualResponderSelection =
-        responderSelectionMode === 'MANUAL' &&
-        (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0);
+        hasUserSelectedCategory ||
+        responderSelectionMode === 'MANUAL' ||
+        selectedResponderUnitIds.length > 0;
 
       const payload: CivilianCreateReportPayload = {
         title: effectiveTitle,
         note: note.trim(),
         category: effectiveCategory,
         severity: effectiveSeverity,
-        latitude: coords.latitude,
-        longitude: coords.longitude,
-        gpsAccuracyMeters: coords.accuracy,
+        latitude: finalLat,
+        longitude: finalLng,
+        gpsAccuracyMeters: finalAccuracy,
         isHardwareGeolocated: !isFallbackGps,
-        isBlurry: captureMetadata?.isBlurry ?? false,
+        isBlurry: isBlurryPhoto,
         requiresManualVerification,
-        locationLabel: effectiveStreetAddress,
+        locationLabel: finalLocationLabel,
         imageDataUrl: captureMetadata?.analysisImageDataUrl || imageDataUrl || undefined,
         captureSource: captureMetadata?.captureSource || 'MANUAL_UPLOAD',
         reporterContactNumber: trimmedContact || undefined,
@@ -747,24 +1051,18 @@ export const ReportAccidentPage: React.FC = () => {
           typeof aiAnalysis?.roboflowConfidence === 'number' ? aiAnalysis.roboflowConfidence : null,
         roboflowNeedsReview: aiAnalysis?.roboflowNeedsReview ?? false,
         claudeModelUsed: aiAnalysis?.claudeModelUsed ?? null,
-        claudeIncidentCategory: isAiNonIncident
-          ? 'NonIncident'
-          : (aiAnalysis?.detectedCategory ?? null),
+        claudeIncidentCategory: isBlurryPhoto
+          ? effectiveCategory
+          : (aiAnalysis?.detectedCategory ?? effectiveCategory),
         claudeSituationSummary: aiAnalysis?.situationDescription ?? null,
         claudeVisibleHazards: aiAnalysis?.visibleHazards ?? null,
         claudeUncertaintyNotes: aiAnalysis?.uncertaintyNotes ?? null,
-        pointerIconType: isAiNonIncident
-          ? 'non-incident'
-          : (resolvedIconKey ?? derivePointerIconFromCategory(effectiveCategory)),
+        pointerIconType: resolvedIconKey ?? derivePointerIconFromCategory(effectiveCategory),
+        visibilityScope: computedVisibilityScope,
         autoSelectRespondersWithAi: !hasManualResponderSelection,
-        requestedResponderAgencies:
-          hasManualResponderSelection && selectedResponderAgencies.length > 0
-            ? selectedResponderAgencies
-            : undefined,
+        requestedResponderAgencies: resolvedAgencies,
         requestedResponderUnitIds:
-          hasManualResponderSelection && selectedResponderUnitIds.length > 0
-            ? selectedResponderUnitIds
-            : undefined
+          selectedResponderUnitIds.length > 0 ? selectedResponderUnitIds : undefined
       };
 
       const res = await createReport(payload);
@@ -855,10 +1153,12 @@ export const ReportAccidentPage: React.FC = () => {
     setCaptureMetadata(null);
     setEvidenceMode('NONE');
     setResponderSelectionMode('AI_AUTO');
-    setSelectedResponderAgencies([]);
+    setSelectedResponderAgencies(['RHU', 'PNP']);
     setSelectedResponderUnitIds([]);
     setAiAnalysis(null);
     setAiAnalysisUnavailable(null);
+    setIsNonIncidentModalOpen(false);
+    lastWarnedNonIncidentKeyRef.current = null;
     setIsAnalyzingAi(false);
     setError(null);
   };
@@ -866,32 +1166,40 @@ export const ReportAccidentPage: React.FC = () => {
   const getCategoryRoutingTag = (catKey: string): { agencies: string[]; desc: string } => {
     switch (catKey) {
       case 'MedicalEmergency':
-        return { agencies: ['RHU (Paramedics)'], desc: 'Medical routing' };
+        return { agencies: ['MEDIC (RHU)'], desc: 'Medical routing' };
       case 'StructuralFire':
-        return { agencies: ['BFP (Fire)', 'RHU (Triage)'], desc: 'Fire & triage routing' };
+        return { agencies: ['FIRE (BFP)', 'MEDIC (RHU)'], desc: 'Fire & triage routing' };
       case 'CrimeOrSecurity':
-        return { agencies: ['PNP (Patrol)'], desc: 'Police patrol routing' };
+        return { agencies: ['PNP (Police)'], desc: 'Police patrol routing' };
       case 'VehicularAccident':
       default:
-        return { agencies: ['RHU (Medics)', 'PNP (Traffic)'], desc: 'Trauma & traffic routing' };
+        return { agencies: ['MEDIC (RHU)', 'PNP (Police)'], desc: 'Trauma & traffic routing' };
     }
   };
 
-  const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
-  const resolvedRoutingIcon: IncidentPointerIconType = isAiNonIncident
+  const resolvedRoutingIcon: IncidentPointerIconType = isBlockedNonIncident
     ? 'non-incident'
     : resolveAccuratePointerIconKey({
-        category: hasUserSelectedCategory ? category : aiAnalysis?.detectedCategory || category,
+        category: hasUserSelectedCategory
+          ? deriveCategoryFromAgencies(selectedResponderAgencies, category)
+          : aiAnalysis?.detectedCategory || category,
         title: title.trim(),
         description: aiAnalysis?.situationDescription || note.trim(),
-        pointerIconType: aiAnalysis?.pointerIconType
+        pointerIconType: isBlurryPhoto ? undefined : aiAnalysis?.pointerIconType
       });
-  const effectiveRoutingCategory = isAiNonIncident
+  const effectiveRoutingCategory = isBlockedNonIncident
     ? category
     : hasUserSelectedCategory
-    ? category
+    ? deriveCategoryFromAgencies(selectedResponderAgencies, category)
     : ICON_TO_CATEGORY_MAP[resolvedRoutingIcon] || category;
   const routingInfo = getCategoryRoutingTag(effectiveRoutingCategory);
+  const activeTaggedAgencies: CanonicalResponderAgency[] =
+    selectedResponderAgencies.length > 0
+      ? selectedResponderAgencies
+      : normalizeCanonicalAgencies(aiAnalysis?.recommendedAgencies).length > 0
+      ? normalizeCanonicalAgencies(aiAnalysis?.recommendedAgencies)
+      : getDefaultAgenciesForCategory(effectiveRoutingCategory);
+  const activeVisibilityScope = computeVisibilityScopeFromAgencies(activeTaggedAgencies);
 
   if (submittedReport) {
     const isReceiptVerified =
@@ -1182,11 +1490,11 @@ export const ReportAccidentPage: React.FC = () => {
                 Coordinates
               </span>
               <span className="text-base sm:text-lg font-mono font-black text-[#670626] mt-1">
-                {coords.latitude.toFixed(6)}° N, {coords.longitude.toFixed(6)}° E
+                {effectiveCoords.latitude.toFixed(6)}° N, {effectiveCoords.longitude.toFixed(6)}° E
               </span>
               <span className="text-xs font-sans font-semibold text-[#670626]/90 mt-1 flex items-center gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
-                <span>{autoResolvedStreet}</span>
+                <span>{effectiveStreetAddress}</span>
               </span>
             </div>
 
@@ -1196,12 +1504,35 @@ export const ReportAccidentPage: React.FC = () => {
               </span>
               <div className="flex items-center gap-2 mt-1">
                 <span className="text-sm font-mono text-[#670626]">
-                  ±<strong>{Math.round(coords.accuracy)}</strong> m
+                  ±<strong>{Math.round(effectiveCoords.accuracy)}</strong> m
                 </span>
                 <span className="px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold uppercase bg-[#F7F1EA] text-[#670626] border border-[#670626]/25">
                   {signalQuality}
                 </span>
               </div>
+            </div>
+          </div>
+
+          {/* Interactive Live GPS Pin Preview synced with exact coordinates & Plus Code */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <span className="font-bold uppercase text-[#A83B4D] flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-[#670626]" />
+                <span>Live GPS Pin Preview</span>
+              </span>
+              <span className="font-bold text-[#670626]">
+                {effectiveCoords.latitude.toFixed(5)}° N, {effectiveCoords.longitude.toFixed(5)}° E
+              </span>
+            </div>
+            <div className="h-[220px] w-full rounded-xl overflow-hidden border border-[#670626]/20 bg-[#E9D9D0] relative">
+              <SatelliteCommandMap
+                markers={uploadPreviewMarkers}
+                centerLat={effectiveCoords.latitude}
+                centerLng={effectiveCoords.longitude}
+                roleFilter="Civilian"
+                isMinimap={true}
+                className="h-full w-full"
+              />
             </div>
           </div>
 
@@ -1284,9 +1615,9 @@ export const ReportAccidentPage: React.FC = () => {
 
                 <div className="absolute top-0 inset-x-0 bg-[#2B010E]/85 px-2.5 py-1 text-xs font-mono text-[#F7F1EA] flex items-center justify-between">
                   <span>
-                    {coords.latitude.toFixed(4)}°, {coords.longitude.toFixed(4)}°
+                    {effectiveCoords.latitude.toFixed(4)}°, {effectiveCoords.longitude.toFixed(4)}°
                   </span>
-                  <span>±{Math.round(coords.accuracy)}m</span>
+                  <span>±{Math.round(effectiveCoords.accuracy)}m</span>
                 </div>
 
                 {isAnalyzingAi && (
@@ -1385,8 +1716,8 @@ export const ReportAccidentPage: React.FC = () => {
                   </div>
 
                   <p className="text-sm text-[#A83B4D] leading-relaxed font-medium">
-                    {captureMetadata?.isBlurry
-                      ? `Low clarity (${captureMetadata.varianceScore.toFixed(1)}) — Command Review.`
+                    {isBlurryPhoto
+                      ? `Low clarity (${captureMetadata?.varianceScore.toFixed(1) ?? '0.0'}) — Manual Verification enabled.`
                       : captureMetadata
                       ? `Clarity OK (${captureMetadata.varianceScore.toFixed(1)})`
                       : 'Clarity OK'}
@@ -1395,6 +1726,37 @@ export const ReportAccidentPage: React.FC = () => {
               )}
             </div>
           </div>
+
+          {/* Blurry Image Info Banner — Allows submission into Manual Verification */}
+          {imageDataUrl && !isAnalyzingAi && isBlurryPhoto && (
+            <div
+              id="incident-blurry-manual-verification-banner"
+              className="p-3.5 rounded-xl bg-amber-50 border-2 border-amber-400 text-amber-950 text-xs font-mono font-bold flex items-center gap-2.5 shadow-sm"
+              role="status"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0" />
+              <span>Blurry image detected — proceeding to Manual Verification</span>
+            </div>
+          )}
+
+          {/* Non-Incident Blocker Banner — Disables submit for selfie/groupie/joke photos */}
+          {imageDataUrl && !isAnalyzingAi && isBlockedNonIncident && (
+            <div
+              id="incident-non-incident-blocker-banner"
+              className="p-4 rounded-xl bg-rose-50 border-2 border-[#670626] text-[#670626] text-xs flex flex-col gap-1.5 shadow-sm"
+              role="alert"
+            >
+              <div className="flex items-center gap-2 font-mono font-black uppercase">
+                <AlertTriangle className="w-4 h-4 text-[#670626] flex-shrink-0" />
+                <span>This is not an incident — Selfie, groupie, or joke images cannot be submitted.</span>
+              </div>
+              <p className="font-sans text-xs text-[#5C313E]">
+                {aiAnalysis?.nonIncidentReason ||
+                  aiAnalysis?.situationDescription ||
+                  'Please capture or upload a genuine emergency scene photo to enable submission.'}
+              </p>
+            </div>
+          )}
 
           {/* High-Visibility AI Processing & Auto-Approve Evaluation Banner */}
           {isAnalyzingAi && (
@@ -1446,15 +1808,19 @@ export const ReportAccidentPage: React.FC = () => {
                 </div>
                 <span
                   className={`px-3 py-1 rounded-full font-mono text-xs font-bold border ${
-                    isAiNonIncident
-                      ? 'bg-[#FFF5D6] border-[#B45309]/50 text-[#7C2D12]'
+                    isBlockedNonIncident
+                      ? 'bg-rose-100 border-[#670626] text-[#670626]'
+                      : isBlurryPhoto
+                      ? 'bg-amber-100 border-amber-400 text-amber-900'
                       : isAutoApproveEligible
                       ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
                       : 'bg-[#E9D9D0] border-[#A83B4D]/50 text-[#670626]'
                   }`}
                 >
-                  {isAiNonIncident
-                    ? 'Non-Incident · Command Review'
+                  {isBlockedNonIncident
+                    ? 'Blocked · Non-Incident'
+                    : isBlurryPhoto
+                    ? 'Manual Verification'
                     : isAutoApproveEligible
                     ? 'AI Verified'
                     : 'Command Review'}
@@ -1510,9 +1876,11 @@ export const ReportAccidentPage: React.FC = () => {
                   <div className="flex items-center justify-between sm:flex-col sm:items-start gap-1">
                     <span className="text-[#A83B4D]">AI Unit:</span>
                     <span className="text-[#670626] font-bold">
-                      {isAiNonIncident
-                        ? 'Command Review (Non-Incident)'
-                        : aiAnalysis.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
+                      {isBlockedNonIncident
+                        ? 'Blocked (Not an Incident)'
+                        : isBlurryPhoto
+                        ? 'Manual Verification'
+                        : activeTaggedAgencies.map(formatAgencyTagLabel).join(' + ')}
                     </span>
                   </div>
                 </div>
@@ -1595,11 +1963,11 @@ export const ReportAccidentPage: React.FC = () => {
 
               {responderSelectionMode === 'AI_AUTO' ? (
                 <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/15 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[#A83B4D] font-bold">AI Target:</span>
+                  <span className="text-[#A83B4D] font-bold">AI Tagged Agencies:</span>
                   <span className="text-[#670626] font-black">
-                    {isAiNonIncident
-                      ? 'Command Review'
-                      : aiAnalysis?.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
+                    {isBlockedNonIncident
+                      ? 'Submission Blocked (Non-Incident)'
+                      : activeTaggedAgencies.map(formatAgencyTagLabel).join(' + ')}
                   </span>
                 </div>
               ) : (
@@ -1771,56 +2139,52 @@ export const ReportAccidentPage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2">
+              <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[#A83B4D] font-bold uppercase">
-                    Dispatch Target
+                  <span className="text-[#A83B4D] font-bold uppercase flex items-center gap-1.5">
+                    <Tag className="w-3.5 h-3.5 text-[#670626]" />
+                    <span>Responder Agency Tags</span>
                   </span>
                   <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold">
-                    {responderSelectionMode === 'MANUAL' &&
-                    (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0)
-                      ? 'Select Unit(s)'
-                      : 'AI Auto-Dispatch'}
+                    Scope: {activeVisibilityScope}
                   </span>
                 </div>
 
-                {responderSelectionMode === 'MANUAL' &&
-                (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0) ? (
-                  <div className="flex flex-wrap gap-2">
-                    {selectedResponderAgencies.map((code) => {
-                      const typedCode = code as CanonicalResponderAgency;
-                      const brandColor = AGENCY_BRAND_COLORS[typedCode] || '#670626';
-                      const label =
-                        RESPONDER_AGENCY_OPTIONS.find((opt) => opt.code === typedCode)?.label || code;
-                      return (
-                        <span
-                          key={code}
-                          style={{ backgroundColor: brandColor, color: '#FFFFFF' }}
-                          className="px-2.5 py-1 rounded-lg font-bold text-xs"
-                        >
-                          {label}
-                        </span>
-                      );
-                    })}
-                    {selectedResponderUnitIds.map((unitId) => {
-                      const unit = availableDutyUnits.find((u) => u.id === unitId);
-                      return (
-                        <span
-                          key={unitId}
-                          className="px-2.5 py-1 rounded-lg bg-[#670626] text-[#F7F1EA] font-bold text-xs"
-                        >
-                          {unit ? `${unit.unitCode} (${unit.agency})` : unitId}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="text-sm font-black text-[#670626]">
-                    {isAiNonIncident
-                      ? 'Command Review'
-                      : aiAnalysis?.recommendedAgencyUnit || routingInfo.agencies.join(', ')}
-                  </p>
-                )}
+                <div className="flex flex-wrap gap-2">
+                  {RESPONDER_AGENCY_OPTIONS.map((opt) => {
+                    const isSelected = selectedResponderAgencies.includes(opt.code);
+                    const brandColor = AGENCY_BRAND_COLORS[opt.code];
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        onClick={() => toggleResponderAgency(opt.code)}
+                        style={
+                          isSelected
+                            ? { backgroundColor: brandColor, borderColor: brandColor, color: '#FFFFFF' }
+                            : { borderColor: brandColor }
+                        }
+                        className={`px-3 py-1.5 rounded-lg border font-mono font-bold text-xs transition-all cursor-pointer flex items-center gap-1.5 ${
+                          isSelected ? 'shadow-sm' : 'bg-[#F7F1EA] text-[#670626] hover:bg-white'
+                        }`}
+                      >
+                        {isSelected ? <Check className="w-3.5 h-3.5" /> : renderAgencyTagIcon(opt.code, false)}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                  {selectedResponderUnitIds.map((unitId) => {
+                    const unit = availableDutyUnits.find((u) => u.id === unitId);
+                    return (
+                      <span
+                        key={unitId}
+                        className="px-2.5 py-1 rounded-lg bg-[#670626] text-[#F7F1EA] font-bold text-xs"
+                      >
+                        {unit ? `${unit.unitCode} (${unit.agency})` : unitId}
+                      </span>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           ) : (
@@ -1840,73 +2204,116 @@ export const ReportAccidentPage: React.FC = () => {
                 />
               </div>
 
-              {/* Active 4-Category Selection Cards */}
-              <div className="flex flex-col gap-2">
-                <span className="text-sm font-bold text-[#670626]">Incident Category</span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                  {ACTIVE_CATEGORY_OPTIONS.map((opt) => {
-                    const isSelected = category === opt.key;
+              {/* Multi-Select Responder TAG Chips (Replaces Incident Category Cards & Dropdown) */}
+              <div className="flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-bold text-[#670626] flex items-center gap-1.5">
+                    <Tag className="w-4 h-4 text-[#670626]" />
+                    <span>Responder Agency Tags (Multi-Select)</span>
+                  </span>
+                  <span className="text-xs font-mono font-bold text-[#A83B4D]">
+                    {selectedResponderAgencies.length > 0
+                      ? `${selectedResponderAgencies.length} Active`
+                      : 'AI Auto-Routed'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {RESPONDER_AGENCY_OPTIONS.map((opt) => {
+                    const isSelected = selectedResponderAgencies.includes(opt.code);
+                    const brandColor = AGENCY_BRAND_COLORS[opt.code];
                     return (
                       <button
-                        key={opt.key}
+                        key={opt.code}
                         type="button"
-                        onClick={() => {
-                          setCategory(opt.key);
-                          setHasUserSelectedCategory(true);
-                        }}
-                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                        onClick={() => toggleResponderAgency(opt.code)}
+                        style={
                           isSelected
-                            ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] shadow-md'
-                            : 'bg-[#E9D9D0] text-[#670626] border-[#670626]/20 hover:border-[#670626]'
+                            ? { backgroundColor: brandColor, borderColor: brandColor, color: '#FFFFFF' }
+                            : { borderColor: brandColor }
+                        }
+                        className={`p-3.5 rounded-xl border-2 text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                          isSelected
+                            ? 'shadow-md'
+                            : 'bg-[#E9D9D0] text-[#670626] hover:bg-[#F7F1EA]'
                         }`}
                       >
-                        <div
-                          className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
-                            isSelected ? 'bg-[#F7F1EA]' : 'bg-[#F7F1EA] border border-[#670626]/20'
-                          }`}
-                        >
-                          {renderPointerTypeIcon(opt.iconType)}
-                        </div>
-                        <div className="min-w-0">
-                          <span className="text-xs font-black block leading-tight">{opt.label}</span>
-                          <span
-                            className={`text-[11px] font-mono block mt-0.5 truncate ${
-                              isSelected ? 'text-[#E9D9D0]' : 'text-[#A83B4D]'
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
+                              isSelected ? 'bg-white/20' : 'bg-[#F7F1EA] border border-[#670626]/20'
                             }`}
                           >
-                            {opt.agencies}
-                          </span>
+                            {renderAgencyTagIcon(opt.code, isSelected)}
+                          </div>
+                          <div className="min-w-0">
+                            <span className="text-xs font-mono font-black block leading-tight truncate">
+                              {opt.label}
+                            </span>
+                            <span
+                              className={`text-[11px] font-sans block mt-0.5 truncate ${
+                                isSelected ? 'text-white/90' : 'text-[#A83B4D]'
+                              }`}
+                            >
+                              {opt.roleSummary}
+                            </span>
+                          </div>
                         </div>
+                        <span
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center flex-shrink-0 ${
+                            isSelected
+                              ? 'bg-white/25 border-white text-white'
+                              : 'bg-[#F7F1EA] border-[#670626]/30 text-transparent'
+                          }`}
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </span>
                       </button>
                     );
                   })}
                 </div>
+
+                {/* Active Dispatch Routing Summary */}
+                <div className="p-2.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[#A83B4D]">Active Dispatch Tags: </span>
+                    <span className="text-[#670626] font-black">
+                      {activeTaggedAgencies.map(formatAgencyTagLabel).join(' + ')}
+                    </span>
+                  </div>
+                  <span className="text-[#A83B4D] font-bold">
+                    Category: {ACTIVE_CATEGORY_LABELS[effectiveRoutingCategory] || effectiveRoutingCategory}
+                  </span>
+                </div>
+
+                {/* Crisp Responder Tag Legend Card */}
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0]/75 border border-[#670626]/20 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 border-b border-[#670626]/15 pb-1.5">
+                    <span className="text-xs font-mono font-black uppercase text-[#670626] flex items-center gap-1.5">
+                      <Info className="w-3.5 h-3.5 text-[#A83B4D]" />
+                      <span>Responder Tag Legend</span>
+                    </span>
+                    <span className="text-[11px] font-mono text-[#A83B4D]">
+                      Tap multiple tags for multi-hazard scenes
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
+                    {RESPONDER_TAG_LEGEND.map((row) => (
+                      <div
+                        key={row.incidentType}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15"
+                      >
+                        <span className="font-bold text-[#670626]">{row.incidentType}</span>
+                        <span className="font-mono font-bold text-[#A83B4D] text-right">
+                          {row.tagsLabel}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-sm font-bold text-[#670626]">Category</label>
-                  <select
-                    value={category}
-                    onChange={(e) => {
-                      setCategory(e.target.value);
-                      setHasUserSelectedCategory(true);
-                    }}
-                    className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] font-bold focus:outline-none focus:border-[#670626]"
-                  >
-                    {ACTIVE_CATEGORY_OPTIONS.map((opt) => (
-                      <option key={opt.key} value={opt.key}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="mt-1 p-2.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono">
-                    <span className="text-[#A83B4D]">Routes to: </span>
-                    <span className="text-[#670626] font-bold">{routingInfo.agencies.join(', ')}</span>
-                  </div>
-                </div>
-
                 <div className="flex flex-col gap-1.5">
                   <label className="text-sm font-bold text-[#670626]">Severity</label>
                   <select
@@ -1920,22 +2327,22 @@ export const ReportAccidentPage: React.FC = () => {
                     <option value="Low">Low — Minor</option>
                   </select>
                 </div>
-              </div>
 
-              {/* Personal Contact Number Text Input (Strictly text only, ZERO tel: links) */}
-              <div className="flex flex-col gap-1.5">
-                <label className="text-sm font-bold text-[#670626]">
-                  Contact Number{' '}
-                  <span className="text-[#A83B4D] font-normal">(Optional — text reference only)</span>
-                </label>
-                <input
-                  type="text"
-                  value={reporterContactNumber}
-                  maxLength={40}
-                  onChange={(e) => handleContactInput(e.target.value)}
-                  placeholder="e.g. 0917 123 4567"
-                  className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm font-mono text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
-                />
+                {/* Personal Contact Number Text Input (Strictly text only, ZERO tel: links) */}
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-bold text-[#670626]">
+                    Contact Number{' '}
+                    <span className="text-[#A83B4D] font-normal">(Optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={reporterContactNumber}
+                    maxLength={40}
+                    onChange={(e) => handleContactInput(e.target.value)}
+                    placeholder="e.g. 0917 123 4567"
+                    className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm font-mono text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
+                  />
+                </div>
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -1957,19 +2364,31 @@ export const ReportAccidentPage: React.FC = () => {
 
         {/* Submit Review Button */}
         <div className="flex flex-col gap-2">
+          {isBlockedNonIncident && (
+            <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/40 text-xs font-mono font-bold text-[#670626] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-[#A83B4D] flex-shrink-0" />
+              <span>Submission disabled: This is not an incident. Upload a genuine emergency photo to continue.</span>
+            </div>
+          )}
           <CivilianButton
             type="submit"
             variant="danger"
             size="lg"
             isLoading={isLoading}
-            disabled={isLoading || isAnalyzingAi}
-            className="w-full !py-4 font-black uppercase tracking-wider text-base rounded-xl"
+            disabled={isLoading || isAnalyzingAi || isBlockedNonIncident}
+            className={`w-full !py-4 font-black uppercase tracking-wider text-base rounded-xl ${
+              isBlockedNonIncident
+                ? '!bg-[#E9D9D0] !text-[#A83B4D]/60 !border-[#A83B4D]/30 !shadow-none opacity-60 cursor-not-allowed hover:!bg-[#E9D9D0]'
+                : ''
+            }`}
             icon={<Zap className="w-5 h-5" />}
           >
             {isLoading
               ? 'Submitting...'
               : isAnalyzingAi
               ? 'AI Verifying Scene...'
+              : isBlockedNonIncident
+              ? 'Submission Blocked — Not an Incident'
               : isLiveCameraMode
               ? 'Send Auto-Dispatch'
               : 'Submit Report'}
@@ -1985,8 +2404,13 @@ export const ReportAccidentPage: React.FC = () => {
         size="md"
       >
         {(() => {
-          const hasHardwareGpsLock = isHardwareGeolocated && !coords.isFallback;
+          const hasHardwareGpsLock = !effectiveCoords.isFallback;
           const isConfirmAutoApproveReady = isAutoApproveEligible && hasHardwareGpsLock;
+          const confirmLocationLabel = ensurePlusCodePrefix(
+            hasEditedLocation ? locationLabel : effectiveStreetAddress,
+            effectiveCoords.latitude,
+            effectiveCoords.longitude
+          );
 
           return (
             <div className="flex flex-col gap-4 text-[#670626]">
@@ -1997,12 +2421,19 @@ export const ReportAccidentPage: React.FC = () => {
                 </div>
               )}
 
+              {isBlurryPhoto && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-mono flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
+                  <span>Blurry image detected — proceeding to Manual Verification.</span>
+                </div>
+              )}
+
               <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3 text-sm font-mono">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Title</span>
                   <span className="text-[#670626] font-bold truncate max-w-[240px]">
                     {title.trim() ||
-                      `Live Camera Incident — ${effectiveStreetAddress}`}
+                      `Live Camera Incident — ${confirmLocationLabel}`}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
@@ -2011,49 +2442,46 @@ export const ReportAccidentPage: React.FC = () => {
                     className={`px-2.5 py-0.5 rounded-full border font-bold text-xs ${
                       isConfirmAutoApproveReady
                         ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
-                        : isAutoApproveEligible && !hasHardwareGpsLock
+                        : isBlurryPhoto || (isAutoApproveEligible && !hasHardwareGpsLock)
                         ? 'bg-amber-100 border-amber-400 text-amber-900'
                         : 'bg-[#F7F1EA] border-[#A83B4D]/45 text-[#670626]'
                     }`}
                   >
                     {isConfirmAutoApproveReady
                       ? 'AI Verified'
+                      : isBlurryPhoto
+                      ? 'Manual Verification'
                       : 'Command Review'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#A83B4D]">Dispatch</span>
+                  <span className="text-[#A83B4D]">Dispatch Tags</span>
                   <span className="text-[#670626] font-bold text-right">
-                    {responderSelectionMode === 'MANUAL' &&
-                    (selectedResponderAgencies.length > 0 || selectedResponderUnitIds.length > 0)
-                      ? [
-                          ...selectedResponderAgencies,
-                          ...selectedResponderUnitIds.map(
-                            (uid) => availableDutyUnits.find((u) => u.id === uid)?.unitCode || uid
-                          )
-                        ].join(', ')
-                      : isAiNonIncident
-                      ? 'Command Review'
-                      : `AI Auto-Dispatch (${aiAnalysis?.recommendedAgencyUnit || routingInfo.agencies.join(', ')})`}
+                    {[
+                      ...activeTaggedAgencies.map(formatAgencyTagLabel),
+                      ...selectedResponderUnitIds.map(
+                        (uid) => availableDutyUnits.find((u) => u.id === uid)?.unitCode || uid
+                      )
+                    ].join(' + ')}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Severity</span>
                   <span className="text-[#670626] font-black uppercase">
-                    {isAiNonIncident ? 'Low' : severity}
+                    {severity}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#A83B4D]">Address</span>
+                  <span className="text-[#A83B4D]">Plus Code Address</span>
                   <span className="text-[#670626] font-bold text-right truncate max-w-[240px]">
-                    {effectiveStreetAddress}
+                    {confirmLocationLabel}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#A83B4D]">Location</span>
                   <span className="text-[#670626] font-bold">
-                    {coords.latitude.toFixed(5)}° N, {coords.longitude.toFixed(5)}° E (±
-                    {Math.round(coords.accuracy)}m)
+                    {effectiveCoords.latitude.toFixed(5)}° N, {effectiveCoords.longitude.toFixed(5)}° E (±
+                    {Math.round(effectiveCoords.accuracy)}m)
                   </span>
                 </div>
                 {reporterContactNumber.trim() && (
@@ -2087,9 +2515,13 @@ export const ReportAccidentPage: React.FC = () => {
                   variant="danger"
                   size="lg"
                   isLoading={isLoading}
-                  disabled={isLoading || isAnalyzingAi}
+                  disabled={isLoading || isAnalyzingAi || isBlockedNonIncident}
                   onClick={handleFinalSubmit}
-                  className="flex-1 !py-3.5 font-black uppercase tracking-wider text-sm"
+                  className={`flex-1 !py-3.5 font-black uppercase tracking-wider text-sm ${
+                    isBlockedNonIncident
+                      ? '!bg-[#E9D9D0] !text-[#A83B4D]/60 !border-[#A83B4D]/30 !shadow-none opacity-60 cursor-not-allowed hover:!bg-[#E9D9D0]'
+                      : ''
+                  }`}
                 >
                   {isLoading
                     ? 'Submitting...'
@@ -2110,6 +2542,75 @@ export const ReportAccidentPage: React.FC = () => {
         })()}
       </CivilianModalCard>
 
+      {/* Non-Incident Warning Modal Card (Selfie / Groupie / Joke Blocker) */}
+      <CivilianModalCard
+        isOpen={isNonIncidentModalOpen}
+        onClose={() => setIsNonIncidentModalOpen(false)}
+        title="This is not an incident"
+        size="md"
+      >
+        <div className="flex flex-col gap-4 text-[#670626]">
+          <div className="p-4 rounded-xl bg-rose-50 border-2 border-[#670626]/35 flex items-start gap-3">
+            <AlertTriangle className="w-6 h-6 text-[#670626] flex-shrink-0 mt-0.5" />
+            <div className="flex flex-col gap-1.5">
+              <p className="text-sm font-black uppercase font-mono text-[#670626]">
+                This is not an incident
+              </p>
+              <p className="text-sm text-[#5C313E] leading-relaxed">
+                Simple people, groupie, selfie, or joke photos cannot be submitted as emergency incidents. Please capture or upload a genuine emergency incident photo instead.
+              </p>
+              {(aiAnalysis?.nonIncidentReason || aiAnalysis?.situationDescription) && (
+                <p className="text-xs font-mono text-[#A83B4D] bg-[#F7F1EA] px-3 py-2 rounded-lg border border-[#670626]/15 mt-1">
+                  AI Detection: {aiAnalysis?.nonIncidentReason || aiAnalysis?.situationDescription}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <p className="text-xs font-mono text-[#A83B4D]">
+            A non-incident warning notice has been recorded in your notification bell.
+          </p>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-1">
+            <CivilianButton
+              type="button"
+              variant="primary"
+              size="md"
+              onClick={() => {
+                setIsNonIncidentModalOpen(false);
+                fileUploadInputRef.current?.click();
+              }}
+              icon={<Upload className="w-4 h-4" />}
+              className="flex-1"
+            >
+              Upload Genuine Photo
+            </CivilianButton>
+            <CivilianButton
+              type="button"
+              variant="outline"
+              size="md"
+              onClick={() => {
+                setIsNonIncidentModalOpen(false);
+                setEvidenceMode('LIVE_CAMERA');
+                setIsCameraOpen(true);
+              }}
+              icon={<Camera className="w-4 h-4" />}
+              className="flex-1"
+            >
+              Open Live Camera
+            </CivilianButton>
+            <CivilianButton
+              type="button"
+              variant="ghost"
+              size="md"
+              onClick={() => setIsNonIncidentModalOpen(false)}
+            >
+              Close
+            </CivilianButton>
+          </div>
+        </div>
+      </CivilianModalCard>
+
       {/* Incident Camera Capture Modal */}
       <CameraCaptureModal
         isOpen={isCameraOpen}
@@ -2124,6 +2625,7 @@ export const ReportAccidentPage: React.FC = () => {
         categoryHint={hasUserSelectedCategory ? category : undefined}
         titleHint={title}
         noteHint={note}
+        externalCoords={coords}
       />
     </div>
   );

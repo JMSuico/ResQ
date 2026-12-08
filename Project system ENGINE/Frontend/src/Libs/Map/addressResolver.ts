@@ -4,18 +4,19 @@
 // Universal arrow lambdas (=>). ZERO 'any', ZERO emojis.
 
 import {
-  BarangayReference,
   KATIPUNAN_BARANGAYS,
   KatipunanBarangayZone,
   KATIPUNAN_BARANGAY_ZONES,
-  calculateHaversineDistanceKm,
+  calculateExactHaversineDistanceKm,
   findBestKatipunanBarangayZone,
   findMatchingKatipunanBarangayZones,
   findNearestKatipunanBarangay,
-  isValidGeoCoords
+  isValidGeoCoords,
+  isWithinKatipunanBounds
 } from './mapAccuracy';
 import {
   encodePlusCode,
+  extractLeadingPlusCode,
   formatLocationPlusCode,
   isPlusCodeMatchingCoords
 } from './plusCode';
@@ -35,13 +36,18 @@ const LEGACY_GEOCODE_STORAGE_KEYS = [
 ] as const;
 const GEOCODE_STORAGE_KEY = 'resqtrack_pluscode_address_cache_v3';
 const GEOCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
 const MAX_LOCAL_CACHE_ENTRIES = 200;
 const NOMINATIM_TIMEOUT_MS = 4500;
+const NOMINATIM_MIN_INTERVAL_MS = 1100;
 const NEW_TAMBO_MAX_MISMATCH_KM = 0.75;
-const BARANGAY_MAX_MISMATCH_KM = 2.5;
+const KATIPUNAN_NEAREST_FALLBACK_KM = 4.5;
 
 const inMemoryAddressCache = new Map<string, CachedAddressEntry>();
 const inFlightRequests = new Map<string, Promise<string>>();
+const negativeCacheTimestamps = new Map<string, number>();
+let nominatimQueueTail: Promise<void> = Promise.resolve();
+let lastNominatimRequestAt = 0;
 let legacyCacheCleaned = false;
 
 const RAW_COORDINATE_PATTERN =
@@ -65,9 +71,6 @@ export const isRawCoordinateLabel = (label?: string | null): boolean => {
 
   return RAW_COORDINATE_PATTERN.test(trimmed);
 };
-
-const escapeRegex = (value: string): string =>
-  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const normalizeQuarterLabel = (quarter?: string | null): string | null => {
   if (!quarter) return null;
@@ -104,139 +107,35 @@ const normalizeQuarterLabel = (quarter?: string | null): string | null => {
   return null;
 };
 
-interface BarangayAliasMatcher {
-  alias: string;
-  regex: RegExp;
-  barangay: BarangayReference;
-}
-
-const BARANGAY_ALIAS_MATCHERS: BarangayAliasMatcher[] = KATIPUNAN_BARANGAYS
-  .flatMap((barangay) =>
-    barangay.aliases.map((alias) => ({
-      alias,
-      regex: new RegExp(`\\b${escapeRegex(alias)}\\b`, 'i'),
-      barangay
-    }))
-  )
-  .sort((a, b) => b.alias.length - a.alias.length);
-
-const matchSegmentExactBarangay = (segment: string): BarangayReference | null => {
-  const normalizedQuarter = normalizeQuarterLabel(segment);
-  if (normalizedQuarter === 'Barangay Uno (Poblacion)') {
-    return KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay Uno (Poblacion)') ?? null;
-  }
-  if (normalizedQuarter === 'Barangay Dos (Poblacion)') {
-    return KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay Dos (Poblacion)') ?? null;
-  }
-
-  const stripped = segment
-    .trim()
-    .toLowerCase()
-    .replace(/^(?:brgy\.?|barangay)\s+/i, '')
-    .replace(/\s*\([^)]*\)\s*/g, '')
-    .trim();
-
-  if (!stripped) return null;
-
-  for (const matcher of BARANGAY_ALIAS_MATCHERS) {
-    const cleanAlias = matcher.alias.replace(/^(?:brgy\.?|barangay)\s+/i, '').trim();
-    if (stripped === matcher.alias || stripped === cleanAlias) {
-      return matcher.barangay;
-    }
-  }
-
-  return null;
-};
-
-const matchKatipunanBarangayInText = (text?: string | null): BarangayReference | null => {
-  if (!text) return null;
-  const segments = text
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
-
-  // 1. Prefer explicit Barangay / Brgy segment or exact barangay segment match
-  for (const seg of segments) {
-    if (/^(?:brgy\.?|barangay)\b/i.test(seg)) {
-      const exact = matchSegmentExactBarangay(seg);
-      if (exact) return exact;
-      for (const matcher of BARANGAY_ALIAS_MATCHERS) {
-        if (matcher.regex.test(seg)) return matcher.barangay;
-      }
-    }
-  }
-
-  for (const seg of segments) {
-    const exact = matchSegmentExactBarangay(seg);
-    if (exact) return exact;
-  }
-
-  // 2. Fallback scan across non-municipal segments (longest aliases first)
-  const searchable = segments
-    .filter((seg) => {
-      const lower = seg.toLowerCase();
-      return lower !== 'katipunan' && !lower.includes('zamboanga');
-    })
-    .join(', ');
-
-  if (!searchable) return null;
-
-  for (const matcher of BARANGAY_ALIAS_MATCHERS) {
-    if (matcher.regex.test(searchable)) {
-      return matcher.barangay;
-    }
-  }
-
-  return null;
-};
-
 const isMismatchedKatipunanAreaForCoords = (
   text: string,
   lat: number,
   lng: number
 ): boolean => {
-  const trimmed = text.trim();
-  const lower = trimmed.toLowerCase();
+  const lower = text.trim().toLowerCase();
+  if (!lower.includes('new tambo')) {
+    return false;
+  }
+
   const matchingZones = findMatchingKatipunanBarangayZones(lat, lng);
   const isInsidePoblacionZone = matchingZones.some(
     (entry) =>
       entry.zone.barangay === 'Barangay Uno (Poblacion)' ||
       entry.zone.barangay === 'Barangay Dos (Poblacion)'
   );
-
-  // Guard against poisoned OSM Nominatim "New Tambo" labels in Poblacion or > 0.75km away
-  if (lower.includes('new tambo')) {
-    const newTambo = KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay New Tambo');
-    if (isInsidePoblacionZone) return true;
-    if (newTambo) {
-      const distToNewTambo = calculateHaversineDistanceKm(
-        lat,
-        lng,
-        newTambo.latitude,
-        newTambo.longitude
-      );
-      if (distToNewTambo > NEW_TAMBO_MAX_MISMATCH_KM) return true;
-    }
+  if (isInsidePoblacionZone) {
+    return true;
   }
 
-  const mentionedBarangay = matchKatipunanBarangayInText(trimmed);
-  if (mentionedBarangay) {
-    if (matchingZones.length > 0) {
-      const matchesAnyContainingZone = matchingZones.some(
-        (entry) => entry.zone.barangay === mentionedBarangay.name
-      );
-      if (!matchesAnyContainingZone) {
-        return true;
-      }
-    }
-
-    const distToMentioned = calculateHaversineDistanceKm(
+  const newTambo = KATIPUNAN_BARANGAYS.find((b) => b.name === 'Barangay New Tambo');
+  if (newTambo) {
+    const distToNewTambo = calculateExactHaversineDistanceKm(
       lat,
       lng,
-      mentionedBarangay.latitude,
-      mentionedBarangay.longitude
+      newTambo.latitude,
+      newTambo.longitude
     );
-    if (distToMentioned > BARANGAY_MAX_MISMATCH_KM) {
+    if (distToNewTambo > NEW_TAMBO_MAX_MISMATCH_KM) {
       return true;
     }
   }
@@ -269,21 +168,23 @@ export const resolveStreetAddressSync = (lat: number, lng: number): string => {
   const cached = readFromCaches(key, lat, lng);
   if (cached) return cached;
 
-  // 1. Check explicit Katipunan barangay disambiguation bounding zones
-  const bestZone = findBestKatipunanBarangayZone(lat, lng);
-  if (bestZone) {
-    const plusCode = formatLocationPlusCode(lat, lng, true);
-    return `${plusCode}, ${bestZone.barangay}, ${MUNICIPAL_SUFFIX}`;
+  if (isWithinKatipunanBounds(lat, lng)) {
+    // 1. Check explicit Katipunan barangay disambiguation bounding zones
+    const bestZone = findBestKatipunanBarangayZone(lat, lng);
+    if (bestZone) {
+      const plusCode = formatLocationPlusCode(lat, lng, true);
+      return `${plusCode}, ${bestZone.barangay}, ${MUNICIPAL_SUFFIX}`;
+    }
+
+    // 2. Fallback to nearest canonical Katipunan barangay anchor within 4.5 km
+    const nearest = findNearestKatipunanBarangay(lat, lng, KATIPUNAN_NEAREST_FALLBACK_KM);
+    if (nearest) {
+      const plusCode = formatLocationPlusCode(lat, lng, true);
+      return `${plusCode}, ${nearest.barangay.name}, ${MUNICIPAL_SUFFIX}`;
+    }
   }
 
-  // 2. Fallback to nearest canonical Katipunan barangay anchor within municipal perimeter (<= 18 km)
-  const nearest = findNearestKatipunanBarangay(lat, lng, 18);
-  if (nearest) {
-    const plusCode = formatLocationPlusCode(lat, lng, true);
-    return `${plusCode}, ${nearest.barangay.name}, ${MUNICIPAL_SUFFIX}`;
-  }
-
-  // 3. Outside Katipunan (> 18 km): emit exact full 11-char Plus Code until async locality resolves
+  // 3. Outside Katipunan bounds or beyond 4.5 km anchor radius: emit exact full 11-char Plus Code until async locality resolves
   return formatLocationPlusCode(lat, lng, false);
 };
 
@@ -294,10 +195,54 @@ export const resolveDisplayLocationLabel = (
   lat: number,
   lng: number
 ): string => {
-  if (storedLabel && !isStaleOrGenericAddressForCoords(storedLabel, lat, lng)) {
-    return storedLabel.trim();
+  if (storedLabel) {
+    const trimmed = storedLabel.trim();
+    if (
+      trimmed &&
+      !isRawCoordinateLabel(trimmed) &&
+      (!isValidGeoCoords(lat, lng) ||
+        (isPlusCodeMatchingCoords(trimmed, lat, lng) &&
+          !isMismatchedKatipunanAreaForCoords(trimmed, lat, lng)))
+    ) {
+      return trimmed;
+    }
   }
   return resolveStreetAddressSync(lat, lng);
+};
+
+export const ensurePlusCodePrefix = (
+  label: string | null | undefined,
+  lat: number,
+  lng: number
+): string => {
+  const trimmed = (label ?? '').trim();
+  if (!isValidGeoCoords(lat, lng)) {
+    return trimmed || MUNICIPAL_SUFFIX;
+  }
+
+  if (!trimmed || isRawCoordinateLabel(trimmed)) {
+    return resolveStreetAddressSync(lat, lng);
+  }
+
+  if (isPlusCodeMatchingCoords(trimmed, lat, lng)) {
+    return trimmed;
+  }
+
+  const leadingCode = extractLeadingPlusCode(trimmed);
+  const remainder = leadingCode
+    ? trimmed.slice(leadingCode.length).replace(/^[\s,]+/, '').trim()
+    : trimmed;
+
+  const isLocalTown = isWithinKatipunanBounds(lat, lng);
+  const plusCode = formatLocationPlusCode(lat, lng, isLocalTown);
+  if (!plusCode) {
+    return remainder || resolveStreetAddressSync(lat, lng);
+  }
+  if (!remainder) {
+    return resolveStreetAddressSync(lat, lng);
+  }
+
+  return `${plusCode}, ${remainder}`;
 };
 
 interface NominatimAddress {
@@ -426,12 +371,17 @@ export const formatNominatimAddress = (
     return resolveStreetAddressSync(fallbackLat, fallbackLng);
   }
 
-  const bestZone = findBestKatipunanBarangayZone(fallbackLat, fallbackLng);
-  const nearestBarangay = findNearestKatipunanBarangay(fallbackLat, fallbackLng, 18);
+  const withinKatipunan = isWithinKatipunanBounds(fallbackLat, fallbackLng);
+  const bestZone = withinKatipunan
+    ? findBestKatipunanBarangayZone(fallbackLat, fallbackLng)
+    : null;
+  const nearestBarangay = withinKatipunan
+    ? findNearestKatipunanBarangay(fallbackLat, fallbackLng, KATIPUNAN_NEAREST_FALLBACK_KM)
+    : null;
   const town = addr.town || addr.municipality || addr.city;
   const isKatipunanTown = Boolean(town && town.toLowerCase().includes('katipunan'));
   const isKatipunanSector =
-    isKatipunanTown || (!town && Boolean(bestZone || nearestBarangay));
+    isKatipunanTown || (!town && withinKatipunan && Boolean(bestZone || nearestBarangay));
   const province = addr.province || addr.state;
 
   // Prefer urban quarter (Uno / Dos / Poblacion) over overlapping coarse Nominatim village (e.g. New Tambo)
@@ -489,6 +439,44 @@ export const formatNominatimAddress = (
   return formatted;
 };
 
+const waitMs = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    if (typeof window !== 'undefined') {
+      window.setTimeout(resolve, ms);
+    } else {
+      globalThis.setTimeout(resolve, ms);
+    }
+  });
+
+const isNegativelyCached = (key: string): boolean => {
+  const failedAt = negativeCacheTimestamps.get(key);
+  if (failedAt === undefined) return false;
+  if (Date.now() - failedAt < NEGATIVE_CACHE_TTL_MS) {
+    return true;
+  }
+  negativeCacheTimestamps.delete(key);
+  return false;
+};
+
+const enqueueNominatimRequest = <T>(task: () => Promise<T>): Promise<T> => {
+  const run = async (): Promise<T> => {
+    const now = Date.now();
+    const elapsed = now - lastNominatimRequestAt;
+    if (lastNominatimRequestAt > 0 && elapsed < NOMINATIM_MIN_INTERVAL_MS) {
+      await waitMs(NOMINATIM_MIN_INTERVAL_MS - elapsed);
+    }
+    lastNominatimRequestAt = Date.now();
+    return task();
+  };
+
+  const resultPromise = nominatimQueueTail.then(run, run);
+  nominatimQueueTail = resultPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  return resultPromise;
+};
+
 export const resolveStreetAddressAsync = async (lat: number, lng: number): Promise<string> => {
   const syncFallback = resolveStreetAddressSync(lat, lng);
   if (!isValidGeoCoords(lat, lng)) {
@@ -499,10 +487,18 @@ export const resolveStreetAddressAsync = async (lat: number, lng: number): Promi
   const cached = readFromCaches(key, lat, lng);
   if (cached) return cached;
 
+  if (isNegativelyCached(key)) {
+    return syncFallback;
+  }
+
   const existingRequest = inFlightRequests.get(key);
   if (existingRequest) return existingRequest;
 
-  const fetchPromise = (async (): Promise<string> => {
+  const fetchPromise = enqueueNominatimRequest(async (): Promise<string> => {
+    const cachedWhileQueued = readFromCaches(key, lat, lng);
+    if (cachedWhileQueued) return cachedWhileQueued;
+    if (isNegativelyCached(key)) return syncFallback;
+
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId =
       controller && typeof window !== 'undefined'
@@ -523,6 +519,10 @@ export const resolveStreetAddressAsync = async (lat: number, lng: number): Promi
       });
 
       if (!response.ok) {
+        negativeCacheTimestamps.set(key, Date.now());
+        if (response.status === 429) {
+          lastNominatimRequestAt = Date.now() + NOMINATIM_MIN_INTERVAL_MS;
+        }
         return syncFallback;
       }
 
@@ -541,18 +541,23 @@ export const resolveStreetAddressAsync = async (lat: number, lng: number): Promi
       );
       const formatted = formatNominatimAddress(data, lat, lng);
       if (hasNominatimLocality && !isStaleOrGenericAddressForCoords(formatted, lat, lng)) {
+        negativeCacheTimestamps.delete(key);
         writeToCaches(key, formatted);
+      } else {
+        negativeCacheTimestamps.set(key, Date.now());
       }
       return formatted;
     } catch {
+      negativeCacheTimestamps.set(key, Date.now());
       return syncFallback;
     } finally {
       if (timeoutId !== null && typeof window !== 'undefined') {
         window.clearTimeout(timeoutId);
       }
-      inFlightRequests.delete(key);
     }
-  })();
+  }).finally(() => {
+    inFlightRequests.delete(key);
+  });
 
   inFlightRequests.set(key, fetchPromise);
   return fetchPromise;

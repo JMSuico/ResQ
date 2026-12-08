@@ -659,12 +659,11 @@ public static class DatabaseSeeder
         }
         await db.SaveChangesAsync();
 
-        // Seed Duty Units
+        // Seed Duty Units (Field Responder Agencies only: RHU, FIRE, PNP)
         if (!await db.DutyUnits.AnyAsync())
         {
             var units = new List<DutyUnit>
             {
-                new() { UnitCode = "LDRRMO-HQ", UnitName = "LDRRMO Katipunan Central Command", Agency = ResponderUnitType.LDRRMO, CommanderName = "Dir. Alejandro Ramos", Status = DutyStatus.OnDuty, BaseLatitude = 8.5136, BaseLongitude = 123.2856, ContactHotline = string.Empty, ActivePersonnelCount = 12, ShiftSchedule = "24/7 Operations" },
                 new() { UnitCode = "RHU-ALPHA", UnitName = "RHU Katipunan Emergency Medical Unit Alpha", Agency = ResponderUnitType.RHU, CommanderName = "Dr. Maria Clara Santos", Status = DutyStatus.OnDuty, BaseLatitude = 8.5142, BaseLongitude = 123.2862, ContactHotline = string.Empty, ActivePersonnelCount = 6, ShiftSchedule = "08:00 - 20:00 (Alpha)" },
                 new() { UnitCode = "BFP-ENGINE-01", UnitName = "BFP Katipunan Engine Company 1", Agency = ResponderUnitType.FIRE, CommanderName = "Capt. Gabriel Mendoza", Status = DutyStatus.Standby, BaseLatitude = 8.5128, BaseLongitude = 123.2848, ContactHotline = string.Empty, ActivePersonnelCount = 8, ShiftSchedule = "24/7 Standby" },
                 new() { UnitCode = "PNP-SECTOR-01", UnitName = "PNP Katipunan Patrol Sector 1 Tactical Unit", Agency = ResponderUnitType.PNP, CommanderName = "Lt. Col. Arthur Pendelton", Status = DutyStatus.OnDuty, BaseLatitude = 8.5160, BaseLongitude = 123.2835, ContactHotline = string.Empty, ActivePersonnelCount = 10, ShiftSchedule = "12-Hour Roving" }
@@ -774,6 +773,7 @@ public static class DatabaseSeeder
                     Category = IncidentCategory.VehicularAccident,
                     Severity = IncidentSeverity.Medium,
                     Status = ReportStatus.Allocated,
+                    VisibilityScope = ResponderVisibilityScope.PnpAndMedic,
                     Latitude = 8.5147,
                     Longitude = 123.2842,
                     LocationLabel = OpenLocationCodeHelper.FormatWithPlusCode(8.5147, 123.2842, "Barangay Uno, Katipunan, Zamboanga del Norte (7109)"),

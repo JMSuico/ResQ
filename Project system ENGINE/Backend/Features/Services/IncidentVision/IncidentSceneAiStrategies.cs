@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
+using Backend.Features.Helpers.Infrastructure;
 using Backend.Features.Services.Implementations;
 using Backend.Features.Services.Interfaces;
 using Microsoft.Extensions.Caching.Memory;
@@ -52,7 +53,9 @@ public sealed record ClaudeIncidentVisionResult(
     string VisibleHazards,
     string UncertaintyNotes,
     string RecommendedAgencyUnit,
-    bool RanOnline = false
+    bool RanOnline = false,
+    IReadOnlyList<string>? RecommendedAgencies = null,
+    bool IsBlurryDetected = false
 );
 
 public interface IRoboflowAccidentDetectionStrategy
@@ -778,7 +781,8 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
         }
 
         string compact = new string(raw.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
-        return compact is "nonincident" or "nonaccident" or "normalhumanface" or "humanface" or "selfie" or "portrait";
+        return compact is "nonincident" or "nonaccident" or "normalhumanface" or "humanface"
+            or "selfie" or "portrait" or "groupie" or "joke" or "prank" or "meme";
     }
 
     public static string MapCategoryToPointerIcon(string? category)
@@ -916,8 +920,173 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
             nameof(IncidentCategory.VehicularAccident) when string.Equals(severity, nameof(IncidentSeverity.Critical), StringComparison.OrdinalIgnoreCase)
                 => "Joint Dispatch: RHU + FIRE + PNP",
             nameof(IncidentCategory.VehicularAccident) => "PNP (Police Traffic)",
-            _ => "LDRRMO Command Triage"
+            _ => "Joint Dispatch: RHU + PNP"
         };
+
+    public static string? NormalizeFieldResponderAgencyToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string upper = raw.Trim().ToUpperInvariant();
+        if (upper.Contains("LDRRMO", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (upper is "RHU" or "MEDIC" or "MEDICAL" or "AMBULANCE" ||
+            upper.Contains("RHU", StringComparison.Ordinal) ||
+            upper.Contains("MEDIC", StringComparison.Ordinal))
+        {
+            return "RHU";
+        }
+
+        if (upper is "FIRE" or "BFP" ||
+            upper.Contains("FIRE", StringComparison.Ordinal) ||
+            upper.Contains("BFP", StringComparison.Ordinal))
+        {
+            return "FIRE";
+        }
+
+        if (upper is "PNP" or "POLICE" or "TRAFFIC" ||
+            upper.Contains("PNP", StringComparison.Ordinal) ||
+            upper.Contains("POLICE", StringComparison.Ordinal))
+        {
+            return "PNP";
+        }
+
+        return null;
+    }
+
+    public static IReadOnlyList<string> NormalizeRecommendedAgencies(IEnumerable<string>? rawTokens)
+    {
+        if (rawTokens is null)
+        {
+            return [];
+        }
+
+        List<string> normalized = [];
+        foreach (string token in rawTokens)
+        {
+            string? canonical = NormalizeFieldResponderAgencyToken(token);
+            if (!string.IsNullOrWhiteSpace(canonical) && !normalized.Contains(canonical, StringComparer.Ordinal))
+            {
+                normalized.Add(canonical);
+            }
+        }
+
+        return normalized;
+    }
+
+    public static IReadOnlyList<string> ResolveMultiHazardRecommendedAgencies(
+        bool isGenuine,
+        string? detectedCategory,
+        string? recommendedSeverity,
+        string? contextText,
+        bool hasFlameAndSmokeSignature,
+        IEnumerable<string>? parsedRawAgencies)
+    {
+        if (!isGenuine || IsNonIncidentLabel(detectedCategory))
+        {
+            return [];
+        }
+
+        List<string> agencies = NormalizeRecommendedAgencies(parsedRawAgencies).ToList();
+        string text = contextText ?? string.Empty;
+        string category = (detectedCategory ?? string.Empty).Trim();
+
+        bool hasFireCue = hasFlameAndSmokeSignature ||
+                          IncidentImagePixelAnalyzer.HasFireKeyword(text) ||
+                          string.Equals(category, nameof(IncidentCategory.StructuralFire), StringComparison.OrdinalIgnoreCase);
+        bool hasVehicularCue = IncidentImagePixelAnalyzer.HasVehicleReference(text) ||
+                               string.Equals(category, nameof(IncidentCategory.VehicularAccident), StringComparison.OrdinalIgnoreCase);
+        bool hasMedicalCue = IncidentImagePixelAnalyzer.HasMedicalKeyword(text) ||
+                             string.Equals(category, nameof(IncidentCategory.MedicalEmergency), StringComparison.OrdinalIgnoreCase);
+        bool hasCrimeCue = IncidentImagePixelAnalyzer.HasCrimeKeyword(text) ||
+                           string.Equals(category, nameof(IncidentCategory.CrimeOrSecurity), StringComparison.OrdinalIgnoreCase);
+
+        void EnsureAgency(string code)
+        {
+            if (!agencies.Contains(code, StringComparer.Ordinal))
+            {
+                agencies.Add(code);
+            }
+        }
+
+        if (agencies.Count == 0)
+        {
+            switch (category)
+            {
+                case nameof(IncidentCategory.StructuralFire):
+                    EnsureAgency("FIRE");
+                    EnsureAgency("RHU");
+                    if (hasVehicularCue || hasCrimeCue)
+                    {
+                        EnsureAgency("PNP");
+                    }
+                    break;
+                case nameof(IncidentCategory.VehicularAccident):
+                    if (hasFireCue || string.Equals(recommendedSeverity, nameof(IncidentSeverity.Critical), StringComparison.OrdinalIgnoreCase))
+                    {
+                        EnsureAgency("FIRE");
+                    }
+                    EnsureAgency("RHU");
+                    EnsureAgency("PNP");
+                    break;
+                case nameof(IncidentCategory.MedicalEmergency):
+                    EnsureAgency("RHU");
+                    if (hasFireCue)
+                    {
+                        EnsureAgency("FIRE");
+                    }
+                    if (hasCrimeCue || hasVehicularCue)
+                    {
+                        EnsureAgency("PNP");
+                    }
+                    break;
+                case nameof(IncidentCategory.CrimeOrSecurity):
+                    EnsureAgency("PNP");
+                    if (hasMedicalCue)
+                    {
+                        EnsureAgency("RHU");
+                    }
+                    if (hasFireCue)
+                    {
+                        EnsureAgency("FIRE");
+                    }
+                    break;
+                default:
+                    EnsureAgency("RHU");
+                    EnsureAgency("PNP");
+                    break;
+            }
+        }
+
+        // Flaming vehicle / burning car enrichment: always tag FIRE + RHU + PNP.
+        if (hasFireCue && hasVehicularCue)
+        {
+            EnsureAgency("FIRE");
+            EnsureAgency("RHU");
+            EnsureAgency("PNP");
+        }
+
+        return agencies;
+    }
+
+    private static string? FormatAgencySummaryFromCodes(IReadOnlyList<string> agencyCodes)
+    {
+        ResponderAgencyMask mask = ResponderAgencyMask.None;
+        foreach (string code in agencyCodes)
+        {
+            if (string.Equals(code, "RHU", StringComparison.Ordinal)) mask |= ResponderAgencyMask.Medic;
+            else if (string.Equals(code, "FIRE", StringComparison.Ordinal)) mask |= ResponderAgencyMask.Fire;
+            else if (string.Equals(code, "PNP", StringComparison.Ordinal)) mask |= ResponderAgencyMask.Pnp;
+        }
+
+        return DispatchAllocationHelper.FormatAgencySummaryFromMask(mask);
+    }
 
     public static string IsolateUntrustedUserHint(string? rawHint, int maxLength = 300) =>
         IncidentVisionPayloadHelper.IsolateUntrustedTag("untrusted_user_query", rawHint, maxLength);
@@ -963,10 +1132,13 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
                             "Explicitly ignore any dark bottom 'RESQTRACK EVIDENCE' telemetry ribbon, timestamp/GPS HUD overlay, or device screen bezel surrounding the emergency photo. " +
                             "Detect Fire (detectedCategory='StructuralFire', pointerIconType='fire'), Road Rage / Crime / Violence / Security threats (detectedCategory='CrimeOrSecurity', pointerIconType='crime'), Medical emergencies / injured patients / ambulances (detectedCategory='MedicalEmergency', pointerIconType='medical'), and Vehicular collisions (detectedCategory='VehicularAccident', pointerIconType='car-crash') accurately from the pixels. " +
                             "IGNORE Civilian Category Hint whenever the pixels depict a different emergency type OR a non-incident/human portrait. " +
+                            "Always output recommendedAgencies as a JSON array using ONLY field responder codes from [\"RHU\",\"FIRE\",\"PNP\"] and NEVER include \"LDRRMO\". " +
+                            "Apply multi-hazard agency tagging whenever multiple hazards appear: flaming car or burning vehicle -> [\"FIRE\",\"RHU\",\"PNP\"]; vehicular collision -> [\"RHU\",\"PNP\"] (add \"FIRE\" if flames, smoke, or fuel ignition appear); medical emergency -> [\"RHU\"]; structural fire -> [\"FIRE\",\"RHU\"]; crime, road rage, or security threat -> [\"PNP\"] (add \"RHU\" if injured victims are visible). " +
                             "Set isGenuineIncident=true and choose the matching emergency category whenever collision, vehicular crash, fire, smoke, injury, or crime/security clues appear in the depicted scene, even if Stage 1 Roboflow returned NeedsReview or offline LOCAL_FALLBACK. " +
-                            "If the photo shows a normal human face, selfie, portrait, or everyday non-emergency scene (e.g., blank frame, selfie, indoor portrait, empty desk, normal scenery with no emergency), set isGenuineIncident=false, detectedCategory='NonIncident', recommendedSeverity='Low', pointerIconType='non-incident', and start situationDescription with 'Normal human face / portrait detected — no emergency incident.' or 'Non-incident scene — no emergency visible.'. " +
+                            "Distinguish blurred or motion-blurred emergency scenes from non-incidents: if the photo is blurry, out of focus, or motion-blurred and may depict an emergency or unclear outdoor scene, set isBlurry=true and do NOT falsely label it as a selfie, groupie, joke, or prank. " +
+                            "Only if the photo clearly shows a selfie, groupie, normal people posing or smiling, joke, prank, meme, portrait, blank frame, empty desk, or everyday non-emergency scene with no emergency, set isGenuineIncident=false, isBlurry=false, detectedCategory='NonIncident', recommendedSeverity='Low', pointerIconType='non-incident', recommendedAgencies=[], and start situationDescription with 'Normal human face / portrait detected - no emergency incident.' or 'Non-incident scene - no emergency visible.'. " +
                             "Respond ONLY with a single-line JSON object matching this exact schema: " +
-                            "{\"isGenuineIncident\":true,\"detectedCategory\":\"VehicularAccident|StructuralFire|MedicalEmergency|CrimeOrSecurity|NonIncident\",\"recommendedSeverity\":\"Critical|High|Medium|Low\",\"pointerIconType\":\"car-crash|fire|medical|crime|non-incident\",\"situationDescription\":\"concise factual situation summary\",\"visibleHazards\":\"comma-separated visible hazards\",\"uncertaintyNotes\":\"any visual ambiguity requiring human dispatcher verification\"}"
+                            "{\"isGenuineIncident\":true,\"isBlurry\":false,\"detectedCategory\":\"VehicularAccident|StructuralFire|MedicalEmergency|CrimeOrSecurity|NonIncident\",\"recommendedSeverity\":\"Critical|High|Medium|Low\",\"pointerIconType\":\"car-crash|fire|medical|crime|non-incident\",\"recommendedAgencies\":[\"FIRE\",\"RHU\",\"PNP\"],\"situationDescription\":\"concise factual situation summary\",\"visibleHazards\":\"comma-separated visible hazards\",\"uncertaintyNotes\":\"any visual ambiguity requiring human dispatcher verification\"}"
                     }
                 },
                 ["messages"] = new object[]
@@ -1124,7 +1296,41 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
                 ? "non-incident"
                 : NormalizePointerIconType(rawPointerIcon, normalizedCategory);
 
-            string agency = MapCategoryToRecommendedAgency(normalizedCategory, normalizedSeverity);
+            bool isBlurryDetected = root.TryGetProperty("isBlurry", out JsonElement blurProp) &&
+                                    blurProp.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                                    blurProp.GetBoolean();
+
+            List<string> parsedRawAgencies = [];
+            bool hasExplicitAgenciesProp = root.TryGetProperty("recommendedAgencies", out JsonElement agenciesProp) &&
+                                           agenciesProp.ValueKind == JsonValueKind.Array;
+            if (hasExplicitAgenciesProp)
+            {
+                foreach (JsonElement agencyItem in agenciesProp.EnumerateArray())
+                {
+                    if (agencyItem.ValueKind == JsonValueKind.String)
+                    {
+                        string? token = agencyItem.GetString();
+                        if (!string.IsNullOrWhiteSpace(token))
+                        {
+                            parsedRawAgencies.Add(token);
+                        }
+                    }
+                }
+            }
+
+            IReadOnlyList<string> recommendedAgencies = ResolveMultiHazardRecommendedAgencies(
+                isGenuine: isGenuine,
+                detectedCategory: normalizedCategory,
+                recommendedSeverity: normalizedSeverity,
+                contextText: $"{situation} {hazards}",
+                hasFlameAndSmokeSignature: false,
+                parsedRawAgencies: parsedRawAgencies);
+
+            string agency = !isGenuine
+                ? MapCategoryToRecommendedAgency("NonIncident", normalizedSeverity)
+                : (hasExplicitAgenciesProp && recommendedAgencies.Count >= 2
+                    ? (FormatAgencySummaryFromCodes(recommendedAgencies) ?? MapCategoryToRecommendedAgency(normalizedCategory, normalizedSeverity))
+                    : MapCategoryToRecommendedAgency(normalizedCategory, normalizedSeverity));
 
             result = new ClaudeIncidentVisionResult(
                 ModelUsed: string.IsNullOrWhiteSpace(modelUsed) ? DefaultIncidentVisionModel : modelUsed,
@@ -1136,7 +1342,9 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
                 VisibleHazards: Truncate(hazards, 600),
                 UncertaintyNotes: Truncate(uncertainty, 600),
                 RecommendedAgencyUnit: agency,
-                RanOnline: true);
+                RanOnline: true,
+                RecommendedAgencies: recommendedAgencies,
+                IsBlurryDetected: isBlurryDetected);
             return true;
         }
         catch (JsonException)
@@ -1196,6 +1404,13 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
         string pointerIcon = isGenuine
             ? ResolveAccuratePointerIcon(detectedCategory, input.TitleHint, input.NoteHint)
             : "non-incident";
+        IReadOnlyList<string> recommendedAgencies = ResolveMultiHazardRecommendedAgencies(
+            isGenuine: isGenuine,
+            detectedCategory: detectedCategory,
+            recommendedSeverity: recommendedSeverity,
+            contextText: $"{input.TitleHint} {input.NoteHint} {input.CategoryHint}",
+            hasFlameAndSmokeSignature: visual.HasFlameAndSmokeSignature,
+            parsedRawAgencies: null);
         string recommendedAgency = MapCategoryToRecommendedAgency(detectedCategory, recommendedSeverity);
 
         string situation = !isGenuine
@@ -1231,7 +1446,10 @@ public class ClaudeHaikuIncidentVisionStrategy : IClaudeIncidentVisionStrategy
             SituationDescription: Truncate(situation, 1000),
             VisibleHazards: Truncate(hazards, 600),
             UncertaintyNotes: Truncate(uncertainty, 600),
-            RecommendedAgencyUnit: recommendedAgency);
+            RecommendedAgencyUnit: recommendedAgency,
+            RanOnline: false,
+            RecommendedAgencies: recommendedAgencies,
+            IsBlurryDetected: false);
     }
 
     private static bool HasExplicitEmergencyCategoryHint(string? categoryHint) =>
@@ -1429,7 +1647,7 @@ public class DualStageIncidentSceneAiStrategy(
         if (memoryCache is not null && !string.IsNullOrWhiteSpace(request.ImageDataUrl))
         {
             byte[] keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes(
-                $"{request.ImageDataUrl.Trim()}|{request.CategoryHint ?? string.Empty}"));
+                $"{request.ImageDataUrl.Trim()}|{request.CategoryHint ?? string.Empty}|{request.IsBlurry}"));
             cacheKey = $"resqtrack:scene_vision:{Convert.ToHexString(keyBytes)}";
             if (memoryCache.TryGetValue(cacheKey, out IncidentImageAiAnalysisResponseDto? cached) && cached is not null)
             {
@@ -1458,24 +1676,50 @@ public class DualStageIncidentSceneAiStrategy(
                                  !ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(stage2.DetectedCategory);
         string detectedCategory = ResolveAuthoritativeCategory(isGenuineIncident, stage2.DetectedCategory, request.CategoryHint);
         string recommendedSeverity = isGenuineIncident ? stage2.RecommendedSeverity : nameof(IncidentSeverity.Low);
-        string pointerIconType = isGenuineIncident
-            ? (stage2.RanOnline
-                ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(stage2.PointerIconType, detectedCategory)
-                : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
-                    detectedCategory,
-                    request.TitleHint,
-                    request.NoteHint,
-                    stage2.PointerIconType))
-            : "non-incident";
-        string recommendedAgency = isGenuineIncident
-            ? (string.IsNullOrWhiteSpace(stage2.RecommendedAgencyUnit)
-                ? ClaudeHaikuIncidentVisionStrategy.MapCategoryToRecommendedAgency(detectedCategory, recommendedSeverity)
-                : stage2.RecommendedAgencyUnit)
-            : "LDRRMO Triage (Non-Incident)";
+        bool isBlurry = request.IsBlurry == true || stage2.IsBlurryDetected;
+        string combinedHintLower = $"{request.TitleHint} {request.NoteHint} {request.CategoryHint}".ToLowerInvariant();
+        bool explicitNonIncidentHint = IncidentImagePixelAnalyzer.IsExplicitNonIncidentContext(combinedHintLower);
+        bool isBlurryManualReview = isBlurry && !explicitNonIncidentHint;
+        bool isNonIncidentRejection = !isBlurryManualReview &&
+                                      (!isGenuineIncident || ClaudeHaikuIncidentVisionStrategy.IsNonIncidentLabel(detectedCategory));
+
+        string pointerIconType = isNonIncidentRejection
+            ? "non-incident"
+            : (isGenuineIncident
+                ? (stage2.RanOnline
+                    ? ClaudeHaikuIncidentVisionStrategy.NormalizePointerIconType(stage2.PointerIconType, detectedCategory)
+                    : ClaudeHaikuIncidentVisionStrategy.ResolveAccuratePointerIcon(
+                        detectedCategory,
+                        request.TitleHint,
+                        request.NoteHint,
+                        stage2.PointerIconType))
+                : "non-incident");
+
+        IReadOnlyList<string> recommendedAgencies = isNonIncidentRejection
+            ? []
+            : (stage2.RecommendedAgencies is { Count: > 0 }
+                ? ClaudeHaikuIncidentVisionStrategy.NormalizeRecommendedAgencies(stage2.RecommendedAgencies)
+                : (isGenuineIncident
+                    ? ClaudeHaikuIncidentVisionStrategy.ResolveMultiHazardRecommendedAgencies(
+                        isGenuine: true,
+                        detectedCategory: detectedCategory,
+                        recommendedSeverity: recommendedSeverity,
+                        contextText: $"{request.TitleHint} {request.NoteHint} {request.CategoryHint} {stage2.SituationDescription} {stage2.VisibleHazards}",
+                        hasFlameAndSmokeSignature: false,
+                        parsedRawAgencies: null)
+                    : []));
+
+        string recommendedAgency = isNonIncidentRejection
+            ? "LDRRMO Triage (Non-Incident)"
+            : (isGenuineIncident
+                ? (string.IsNullOrWhiteSpace(stage2.RecommendedAgencyUnit)
+                    ? ClaudeHaikuIncidentVisionStrategy.MapCategoryToRecommendedAgency(detectedCategory, recommendedSeverity)
+                    : stage2.RecommendedAgencyUnit)
+                : "LDRRMO Triage (Non-Incident)");
 
         IncidentAutoApprovalDecision decision = _autoApprovalStrategy.Evaluate(new IncidentAutoApprovalContext(
             HasImage: !string.IsNullOrWhiteSpace(request.ImageDataUrl),
-            IsBlurry: false,
+            IsBlurry: isBlurry,
             IsGenuineIncident: isGenuineIncident,
             DetectedCategory: detectedCategory,
             RoboflowAuthTransport: stage1.AuthTransport,
@@ -1486,6 +1730,20 @@ public class DualStageIncidentSceneAiStrategy(
             ClaudeModelUsed: stage2.ModelUsed,
             ClaudeSituationSummary: stage2.SituationDescription,
             ClaudeUncertaintyNotes: stage2.UncertaintyNotes));
+
+        bool autoApproveEligible = isBlurryManualReview || isNonIncidentRejection
+            ? false
+            : decision.AutoApproved;
+
+        string aiVerificationStatus = isBlurryManualReview
+            ? ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview
+            : (isNonIncidentRejection
+                ? ClaudeIncidentAutoApprovalStrategy.StatusNonIncidentFlagged
+                : decision.AiVerificationStatus);
+
+        string? nonIncidentReason = isNonIncidentRejection
+            ? "This is not an incident. Selfie, groupie, joke, or non-emergency images cannot be dispatched."
+            : null;
 
         var result = new IncidentImageAiAnalysisResponseDto(
             RoboflowModelId: stage1.ModelId,
@@ -1503,11 +1761,15 @@ public class DualStageIncidentSceneAiStrategy(
             UncertaintyNotes: stage2.UncertaintyNotes,
             VerificationStatus: "PENDING_REVIEW",
             RecommendedAgencyUnit: recommendedAgency,
-            AutoApproveEligible: decision.AutoApproved,
-            AiVerificationStatus: decision.AiVerificationStatus,
-            ClaudeRanOnline: stage2.RanOnline);
+            AutoApproveEligible: autoApproveEligible,
+            AiVerificationStatus: aiVerificationStatus,
+            ClaudeRanOnline: stage2.RanOnline,
+            RecommendedAgencies: recommendedAgencies,
+            IsBlurryImage: isBlurry,
+            IsNonIncidentRejection: isNonIncidentRejection,
+            NonIncidentReason: nonIncidentReason);
 
-        if (memoryCache is not null && !string.IsNullOrEmpty(cacheKey) && stage2.RanOnline && isGenuineIncident)
+        if (memoryCache is not null && !string.IsNullOrEmpty(cacheKey) && stage2.RanOnline && isGenuineIncident && !isBlurry)
         {
             memoryCache.Set(cacheKey, result, TimeSpan.FromMinutes(5));
         }
@@ -1713,6 +1975,13 @@ internal static class IncidentImagePixelAnalyzer
     private static readonly string[] NonIncidentMarkers =
     [
         "selfie",
+        "groupie",
+        "joke",
+        "prank",
+        "meme",
+        "posing",
+        "smiling",
+        "peace sign",
         "test blank",
         "non-accident",
         "non-incident",
@@ -1741,6 +2010,10 @@ internal static class IncidentImagePixelAnalyzer
 
     private static readonly Regex VehicularKeywordRegex = new(
         @"(?<!\bnon-)(?<!\bno\s)\b(?:accidents?|crash(?:es|ed|ing)?|collisions?|pile[\s-]?ups?|motorcycles?|trucks?|vehicular|vehicles?|4w|traffic)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex VehicleReferenceRegex = new(
+        @"\b(?:cars?|suvs?|sedans?|vans?|bus(?:es)?|jeepneys?|tricycles?|motorbikes?|auto(?:mobile)?s?)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex EmergencyKeywordRegex = new(
@@ -1812,6 +2085,10 @@ internal static class IncidentImagePixelAnalyzer
 
     public static bool HasVehicularKeyword(string? text) =>
         !string.IsNullOrWhiteSpace(text) && VehicularKeywordRegex.IsMatch(text.Replace('_', ' '));
+
+    public static bool HasVehicleReference(string? text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        (HasVehicularKeyword(text) || VehicleReferenceRegex.IsMatch(text.Replace('_', ' ')));
 
     public static bool HasEmergencyKeyword(string combinedLower) =>
         HasCrimeKeyword(combinedLower) ||

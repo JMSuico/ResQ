@@ -52,7 +52,8 @@ export type ResponderNotificationCategory =
   | 'INCIDENT HAPPENS ON'
   | 'SUBMITTED INCIDENT LOGS'
   | 'VERIFIED SUBMITTED INCIDENT LOGS'
-  | 'CLOSE CASE';
+  | 'CLOSE CASE'
+  | 'NON-INCIDENT WARNING';
 
 export interface ResponderNotificationItem {
   id: string;
@@ -88,6 +89,9 @@ interface RawNotificationPayload {
   statusLabel?: string;
   aiAutoApproved?: boolean;
   aiVerificationStatus?: string | null;
+  isNonIncidentWarning?: boolean;
+  pointerIconType?: string | null;
+  closureSummary?: string | null;
   closureApprovalMode?: string | null;
   closedAt?: string | null;
   resolvedAt?: string | null;
@@ -121,6 +125,8 @@ const ALERT_POLL_INTERVAL_MS = 10000;
 const MAX_DISPLAY_UNREAD_COUNT = 99;
 const LOCAL_STORAGE_READ_KEY = 'resqtrack.alerts.read';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_NON_INCIDENT_WARNING_MESSAGE =
+  'Warning: Selfie, groupie, or joke images are not allowed for emergency dispatch.';
 
 const getScopedReadStorageKey = (scope: { userId: string; role: string; unit: string }): string =>
   `${LOCAL_STORAGE_READ_KEY}.${scope.role || 'unknown'}.${scope.unit || 'none'}.${scope.userId || 'anon'}`;
@@ -337,7 +343,11 @@ const isNotificationExclusiveToSession = (
   }
 
   if (activeUnit === 'LDRRMO') {
-    return audienceUpper !== 'CIVILIAN';
+    return audienceUpper !== 'CIVILIAN' && item.category !== 'NON-INCIDENT WARNING';
+  }
+
+  if (audienceUpper === 'CIVILIAN' || item.category === 'NON-INCIDENT WARNING') {
+    return false;
   }
 
   if (audienceUpper.startsWith('RESPONDER_') && audienceUpper !== `RESPONDER_${activeUnit}`) {
@@ -433,12 +443,19 @@ const normalizeNotificationCategory = (
     exactUpper === 'INCIDENT HAPPENS ON' ||
     exactUpper === 'SUBMITTED INCIDENT LOGS' ||
     exactUpper === 'VERIFIED SUBMITTED INCIDENT LOGS' ||
-    exactUpper === 'CLOSE CASE'
+    exactUpper === 'CLOSE CASE' ||
+    exactUpper === 'NON-INCIDENT WARNING'
   ) {
     return exactUpper as ResponderNotificationCategory;
   }
 
   const combined = `${rawType || ''} ${title || ''} ${message || ''}`.toUpperCase();
+  if (
+    combined.includes('NON-INCIDENT WARNING') ||
+    combined.includes('NON_INCIDENT_WARNING')
+  ) {
+    return 'NON-INCIDENT WARNING';
+  }
   if (
     combined.includes('ADMIN REQUEST') ||
     combined.includes('ADMIN_REQUEST') ||
@@ -501,6 +518,10 @@ const resolveIncidentStatusLabel = (
   }
   const s = (rawStatus || '').trim().toLowerCase();
   const aiUpper = (aiVerificationStatus || '').trim().toUpperCase();
+
+  if (category === 'NON-INCIDENT WARNING' || s === 'rejected' || aiUpper === 'REJECTED_NON_INCIDENT') {
+    return 'Non-Incident Warning';
+  }
 
   if (
     s === 'resolved' ||
@@ -575,6 +596,8 @@ const resolveTargetRoute = (
     case 'VERIFIED SUBMITTED INCIDENT LOGS':
     case 'CLOSE CASE':
       return '/responder/my-reports';
+    case 'NON-INCIDENT WARNING':
+      return '/civilian/my-reports';
     default:
       return '/responder/dashboard';
   }
@@ -587,25 +610,39 @@ const normalizeRawNotification = (
   activeRole: string,
   activeUnit: string
 ): ResponderNotificationItem => {
-  const category = normalizeNotificationCategory(
-    raw.notificationType || raw.type || raw.category,
-    raw.title,
-    raw.message || raw.description || raw.note
-  );
+  const isNonIncidentWarning =
+    raw.isNonIncidentWarning === true ||
+    (raw.referenceCode || '').toUpperCase().startsWith('WRN-') ||
+    (raw.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+    (raw.status || '').trim().toLowerCase() === 'rejected' ||
+    (raw.aiVerificationStatus || '').trim().toUpperCase() === 'REJECTED_NON_INCIDENT';
+
+  const category: ResponderNotificationCategory = isNonIncidentWarning
+    ? 'NON-INCIDENT WARNING'
+    : normalizeNotificationCategory(
+        raw.notificationType || raw.type || raw.category,
+        raw.title,
+        raw.message || raw.description || raw.note
+      );
   const id =
     raw.id ||
     raw.reportId ||
     raw.referenceCode ||
     `notif-${String(category ?? '').toLowerCase().replace(/\s+/g, '-')}-${fallbackIndex}`;
   const referenceCode = raw.referenceCode || raw.reportId || raw.id || `ALT-${100 + fallbackIndex}`;
-  const title = raw.title || `${category} Alert`;
-  const message =
-    raw.message ||
-    raw.description ||
-    raw.note ||
-    (raw.location || raw.locationLabel || raw.sector
-      ? `Sector telemetry update at ${raw.location || raw.locationLabel || raw.sector}`
-      : 'Official LDRRMO safety notice & dispatch channel notification.');
+  const title = isNonIncidentWarning
+    ? 'Non-Incident Warning'
+    : raw.title || `${category} Alert`;
+  const message = isNonIncidentWarning
+    ? (raw.message && raw.message.trim()) ||
+      (raw.closureSummary && raw.closureSummary.trim()) ||
+      DEFAULT_NON_INCIDENT_WARNING_MESSAGE
+    : raw.message ||
+      raw.description ||
+      raw.note ||
+      (raw.location || raw.locationLabel || raw.sector
+        ? `Sector telemetry update at ${raw.location || raw.locationLabel || raw.sector}`
+        : 'Official LDRRMO safety notice & dispatch channel notification.');
   const timestamp = raw.timestamp || raw.createdAt || new Date().toISOString();
   const targetRoute = resolveTargetRoute(
     category,
@@ -660,19 +697,29 @@ const mapAlertToNotification = (
   activeRole: string,
   activeUnit: string
 ): ResponderNotificationItem => {
+  const alertWithPointer = alert as AlertItem & { pointerIconType?: string | null };
   const statusLower = (alert.status || '').trim().toLowerCase();
-  const notifType: ResponderNotificationCategory =
-    statusLower === 'resolved' || statusLower === 'closed' || statusLower === 'responded'
-      ? 'CLOSE CASE'
-      : statusLower === 'inprogress' ||
-        statusLower === 'allocated' ||
-        statusLower === 'enroute' ||
-        statusLower === 'onscene' ||
-        statusLower === 'dispatched'
-      ? 'SUBMITTED INCIDENT LOGS'
-      : statusLower === 'verified'
-      ? 'VERIFIED SUBMITTED INCIDENT LOGS'
-      : 'INCIDENT HAPPENS ON';
+  const aiStatusUpper = (alert.aiVerificationStatus || '').trim().toUpperCase();
+  const isNonIncidentWarning =
+    alert.isNonIncidentWarning === true ||
+    (alert.referenceCode || '').toUpperCase().startsWith('WRN-') ||
+    (alertWithPointer.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+    statusLower === 'rejected' ||
+    aiStatusUpper === 'REJECTED_NON_INCIDENT';
+
+  const notifType: ResponderNotificationCategory = isNonIncidentWarning
+    ? 'NON-INCIDENT WARNING'
+    : statusLower === 'resolved' || statusLower === 'closed' || statusLower === 'responded'
+    ? 'CLOSE CASE'
+    : statusLower === 'inprogress' ||
+      statusLower === 'allocated' ||
+      statusLower === 'enroute' ||
+      statusLower === 'onscene' ||
+      statusLower === 'dispatched'
+    ? 'SUBMITTED INCIDENT LOGS'
+    : statusLower === 'verified'
+    ? 'VERIFIED SUBMITTED INCIDENT LOGS'
+    : 'INCIDENT HAPPENS ON';
 
   return normalizeRawNotification(
     {
@@ -683,9 +730,16 @@ const mapAlertToNotification = (
       reporterId: alert.reporterId,
       targetAudience: alert.targetAudience,
       targetUnit: alert.targetUnit || undefined,
-      title: alert.title,
+      title: isNonIncidentWarning ? 'Non-Incident Warning' : alert.title,
+      message: isNonIncidentWarning
+        ? (alert.message && alert.message.trim()) || DEFAULT_NON_INCIDENT_WARNING_MESSAGE
+        : alert.message || undefined,
       category: alert.category,
       status: alert.status,
+      statusLabel: isNonIncidentWarning ? 'Non-Incident Warning' : undefined,
+      aiVerificationStatus: alert.aiVerificationStatus,
+      isNonIncidentWarning,
+      pointerIconType: alertWithPointer.pointerIconType,
       incidentCategory: alert.category,
       severity: alert.severity,
       timestamp: alert.timestamp,
@@ -707,27 +761,41 @@ const mapReportToNotification = (
   activeUnit: string,
   fromCivilianMine = false
 ): ResponderNotificationItem => {
+  const reportWithWarningFlag = report as ReportItem & { isNonIncidentWarning?: boolean };
   const statusLower = (report.status || '').trim().toLowerCase();
-  const isDone =
-    statusLower === 'resolved' ||
-    statusLower === 'closed' ||
-    statusLower === 'completed' ||
-    statusLower === 'responded' ||
-    Boolean(report.closedAt) ||
-    Boolean(report.resolvedAt);
-  const isWorking =
-    statusLower === 'inprogress' ||
-    statusLower === 'in_progress' ||
-    statusLower === 'allocated' ||
-    statusLower === 'enroute' ||
-    statusLower === 'onscene' ||
-    statusLower === 'dispatched';
-  const isApproved =
-    statusLower === 'verified' ||
-    Boolean(report.aiAutoApproved) ||
-    report.aiVerificationStatus === 'AI_AUTO_APPROVED';
+  const aiStatusUpper = (report.aiVerificationStatus || '').trim().toUpperCase();
+  const isNonIncidentWarning =
+    reportWithWarningFlag.isNonIncidentWarning === true ||
+    (report.referenceCode || '').toUpperCase().startsWith('WRN-') ||
+    (report.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+    statusLower === 'rejected' ||
+    aiStatusUpper === 'REJECTED_NON_INCIDENT';
 
-  const notifType: ResponderNotificationCategory = isDone
+  const isDone =
+    !isNonIncidentWarning &&
+    (statusLower === 'resolved' ||
+      statusLower === 'closed' ||
+      statusLower === 'completed' ||
+      statusLower === 'responded' ||
+      Boolean(report.closedAt) ||
+      Boolean(report.resolvedAt));
+  const isWorking =
+    !isNonIncidentWarning &&
+    (statusLower === 'inprogress' ||
+      statusLower === 'in_progress' ||
+      statusLower === 'allocated' ||
+      statusLower === 'enroute' ||
+      statusLower === 'onscene' ||
+      statusLower === 'dispatched');
+  const isApproved =
+    !isNonIncidentWarning &&
+    (statusLower === 'verified' ||
+      Boolean(report.aiAutoApproved) ||
+      report.aiVerificationStatus === 'AI_AUTO_APPROVED');
+
+  const notifType: ResponderNotificationCategory = isNonIncidentWarning
+    ? 'NON-INCIDENT WARNING'
+    : isDone
     ? 'CLOSE CASE'
     : isWorking
     ? 'SUBMITTED INCIDENT LOGS'
@@ -743,12 +811,19 @@ const mapReportToNotification = (
       referenceCode: report.referenceCode || report.id.slice(0, 8).toUpperCase(),
       reporterId: report.reporterId,
       targetAudience: fromCivilianMine ? 'CIVILIAN' : undefined,
-      title: report.title,
-      message: report.note || `${report.category} reported at ${report.locationLabel || 'Katipunan'}`,
+      title: isNonIncidentWarning ? 'Non-Incident Warning' : report.title,
+      message: isNonIncidentWarning
+        ? (report.closureSummary && report.closureSummary.trim()) ||
+          DEFAULT_NON_INCIDENT_WARNING_MESSAGE
+        : report.note || `${report.category} reported at ${report.locationLabel || 'Katipunan'}`,
+      closureSummary: report.closureSummary,
       category: report.category,
-      status: isDone ? 'Resolved' : report.status,
+      status: isNonIncidentWarning ? 'Rejected' : isDone ? 'Resolved' : report.status,
+      statusLabel: isNonIncidentWarning ? 'Non-Incident Warning' : undefined,
       aiAutoApproved: report.aiAutoApproved,
       aiVerificationStatus: report.aiVerificationStatus,
+      isNonIncidentWarning,
+      pointerIconType: report.pointerIconType,
       incidentCategory: report.category,
       targetUnit: report.allocatedUnitCode || report.recommendedAgencyUnit || undefined,
       severity: report.severity,
@@ -1073,15 +1148,31 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       const readIds = getLocallyReadIds();
 
       if (detail && typeof detail === 'object') {
+        const isWarningReport =
+          detail.isNonIncidentWarning === true ||
+          (detail.referenceCode || '').toUpperCase().startsWith('WRN-') ||
+          (detail.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+          (detail.status || '').trim().toLowerCase() === 'rejected' ||
+          (detail.aiVerificationStatus || '').trim().toUpperCase() === 'REJECTED_NON_INCIDENT';
         const trimmedTitle = typeof detail.title === 'string' ? detail.title.trim() : '';
-        if (trimmedTitle.length > 0) {
+        if (trimmedTitle.length > 0 || isWarningReport) {
           const incoming = normalizeRawNotification(
             {
               ...detail,
-              title: trimmedTitle,
+              title: isWarningReport ? 'Non-Incident Warning' : trimmedTitle,
+              message: isWarningReport
+                ? (detail.message && detail.message.trim()) ||
+                  (detail.closureSummary && detail.closureSummary.trim()) ||
+                  DEFAULT_NON_INCIDENT_WARNING_MESSAGE
+                : detail.message,
               sourceKind: detail.sourceKind || 'live',
+              targetAudience:
+                detail.targetAudience ||
+                (isWarningReport && sessionScope.role === 'civilian' ? 'CIVILIAN' : undefined),
               incidentCategory: detail.incidentCategory || detail.category,
-              notificationType: detail.notificationType || 'INCIDENT HAPPENS ON'
+              notificationType: isWarningReport
+                ? 'NON-INCIDENT WARNING'
+                : detail.notificationType || 'INCIDENT HAPPENS ON'
             },
             Date.now() % 1000,
             readIds,
@@ -1296,6 +1387,14 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           iconWrapClass: 'bg-emerald-100 border-emerald-700/30 text-emerald-900',
           displayLabel: statusLabel || 'Mark as Done',
           routeLabel: 'Mark as Done'
+        };
+      case 'NON-INCIDENT WARNING':
+        return {
+          icon: AlertTriangle,
+          badgeClass: 'bg-amber-100 text-rose-900 border-rose-600/45',
+          iconWrapClass: 'bg-amber-100 border-rose-600/40 text-rose-800',
+          displayLabel: statusLabel || 'Non-Incident Warning',
+          routeLabel: 'Policy Warning'
         };
     }
   };
@@ -1542,7 +1641,11 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
                           key={item.id}
                           onClick={() => handleNotificationClick(item)}
                           className={`p-3.5 transition-all cursor-pointer flex items-start gap-3 ${
-                            !item.isRead
+                            item.category === 'NON-INCIDENT WARNING'
+                              ? !item.isRead
+                                ? 'bg-amber-50/95 hover:bg-amber-100/80 border-l-4 border-l-rose-700'
+                                : 'bg-amber-50/55 hover:bg-amber-100/65 border-l-4 border-l-amber-600/60 opacity-90 hover:opacity-100'
+                              : !item.isRead
                               ? 'bg-[#FAF5EE] hover:bg-[#E9D9D0]/75 border-l-4 border-l-[#670626]'
                               : 'bg-[#F7F1EA] hover:bg-[#E9D9D0]/55 opacity-85 hover:opacity-100'
                           }`}

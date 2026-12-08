@@ -1204,7 +1204,52 @@ const addAgencyTokensFromText = (
   }
 };
 
-export const resolveIncidentInvolvedAgencies = (input: {
+const TERMINAL_VISIBILITY_DISPATCH_STATUSES = new Set([
+  'CANCELLED',
+  'CANCELED',
+  'DECLINED',
+  'CLOSED'
+]);
+
+const isTerminalVisibilityDispatchStatus = (status?: string | null): boolean =>
+  TERMINAL_VISIBILITY_DISPATCH_STATUSES.has((status || '').trim().toUpperCase());
+
+const resolveAgencyTokenFromUnit = (
+  agency?: string | null,
+  unitCode?: string | null
+): ResponderAgencyToken | null => {
+  const fromAgency = normalizeAgencyToken(agency);
+  if (fromAgency) return fromAgency;
+  const codeUpper = (unitCode || '').trim().toUpperCase();
+  if (!codeUpper || codeUpper.startsWith('LDRRMO')) return null;
+  if (
+    codeUpper.startsWith('RHU') ||
+    codeUpper.startsWith('MED') ||
+    codeUpper.startsWith('EMS') ||
+    codeUpper.startsWith('AMB')
+  ) {
+    return 'RHU';
+  }
+  if (codeUpper.startsWith('FIRE') || codeUpper.startsWith('BFP')) {
+    return 'FIRE';
+  }
+  if (
+    codeUpper.startsWith('PNP') ||
+    codeUpper.startsWith('POL') ||
+    codeUpper.startsWith('SEC')
+  ) {
+    return 'PNP';
+  }
+  return null;
+};
+
+export interface IncidentVisibilityDispatchedUnit {
+  agency?: string | null;
+  unitCode?: string | null;
+  dispatchStatus?: string | null;
+}
+
+export interface IncidentVisibilityInput {
   visibilityScope?: string | null;
   involvedAgencies?: readonly string[] | null;
   recommendedAgency?: string | null;
@@ -1214,32 +1259,105 @@ export const resolveIncidentInvolvedAgencies = (input: {
   description?: string | null;
   severity?: string | null;
   allocatedUnitCode?: string | null;
-}): ResponderAgencyToken[] => {
-  const scopeCompact = (input.visibilityScope || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
-  if (scopeCompact === 'unassignedoradminonly') return [];
-  if (scopeCompact === 'mediconly') return ['RHU'];
-  if (scopeCompact === 'fireonly') return ['FIRE'];
-  if (scopeCompact === 'fireandmedic') return ['RHU', 'FIRE'];
-  if (scopeCompact === 'pnponly') return ['PNP'];
-  if (scopeCompact === 'pnpandmedic') return ['RHU', 'PNP'];
-  if (scopeCompact === 'fireandpnp') return ['FIRE', 'PNP'];
-  if (scopeCompact === 'allresponders') return ['RHU', 'FIRE', 'PNP'];
+  dispatchedUnits?: readonly IncidentVisibilityDispatchedUnit[] | null;
+}
 
-  if (input.involvedAgencies && input.involvedAgencies.length > 0) {
-    const explicitSet = new Set<ResponderAgencyToken>();
-    input.involvedAgencies.forEach((raw) => {
-      const normalized = normalizeAgencyToken(raw);
-      if (normalized) explicitSet.add(normalized);
+export const resolveIncidentInvolvedAgencies = (
+  input: IncidentVisibilityInput
+): ResponderAgencyToken[] => {
+  const dispatchedTokens = new Set<ResponderAgencyToken>();
+  if (input.dispatchedUnits && input.dispatchedUnits.length > 0) {
+    input.dispatchedUnits.forEach((unit) => {
+      if (isTerminalVisibilityDispatchStatus(unit.dispatchStatus)) return;
+      const directToken = resolveAgencyTokenFromUnit(unit.agency, unit.unitCode);
+      if (directToken) {
+        dispatchedTokens.add(directToken);
+      } else {
+        addAgencyTokensFromText(
+          `${unit.agency || ''} ${unit.unitCode || ''}`,
+          dispatchedTokens,
+          false
+        );
+      }
     });
-    if (explicitSet.size > 0) {
-      return sortAgencyTokens(explicitSet);
+  }
+
+  const allocatedTokens = new Set<ResponderAgencyToken>();
+  if (input.allocatedUnitCode) {
+    const directAllocated = resolveAgencyTokenFromUnit(undefined, input.allocatedUnitCode);
+    if (directAllocated) {
+      allocatedTokens.add(directAllocated);
+    } else {
+      addAgencyTokensFromText(input.allocatedUnitCode, allocatedTokens, false);
     }
   }
 
-  const tokens = new Set<ResponderAgencyToken>();
+  const explicitInvolvedTokens = new Set<ResponderAgencyToken>();
+  if (input.involvedAgencies && input.involvedAgencies.length > 0) {
+    input.involvedAgencies.forEach((raw) => {
+      const normalized = normalizeAgencyToken(raw);
+      if (normalized) {
+        explicitInvolvedTokens.add(normalized);
+      } else {
+        addAgencyTokensFromText(raw, explicitInvolvedTokens, false);
+      }
+    });
+  }
+
+  const scopeCompact = (input.visibilityScope || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+  const scopeTokens = new Set<ResponderAgencyToken>();
+  let hasExplicitScope = true;
+
+  if (scopeCompact === 'unassignedoradminonly') {
+    // Admin-only baseline, still merged with active dispatchedUnits / allocatedUnitCode / involvedAgencies below
+  } else if (scopeCompact === 'mediconly') {
+    scopeTokens.add('RHU');
+  } else if (scopeCompact === 'fireonly') {
+    scopeTokens.add('FIRE');
+  } else if (scopeCompact === 'fireandmedic') {
+    scopeTokens.add('RHU');
+    scopeTokens.add('FIRE');
+  } else if (scopeCompact === 'pnponly') {
+    scopeTokens.add('PNP');
+  } else if (scopeCompact === 'pnpandmedic') {
+    scopeTokens.add('RHU');
+    scopeTokens.add('PNP');
+  } else if (scopeCompact === 'fireandpnp') {
+    scopeTokens.add('FIRE');
+    scopeTokens.add('PNP');
+  } else if (scopeCompact === 'allresponders') {
+    scopeTokens.add('RHU');
+    scopeTokens.add('FIRE');
+    scopeTokens.add('PNP');
+  } else {
+    hasExplicitScope = false;
+  }
+
+  if (hasExplicitScope) {
+    const merged = new Set<ResponderAgencyToken>([
+      ...scopeTokens,
+      ...dispatchedTokens,
+      ...explicitInvolvedTokens,
+      ...allocatedTokens
+    ]);
+    return sortAgencyTokens(merged);
+  }
+
+  if (explicitInvolvedTokens.size > 0) {
+    const merged = new Set<ResponderAgencyToken>([
+      ...explicitInvolvedTokens,
+      ...dispatchedTokens,
+      ...allocatedTokens
+    ]);
+    return sortAgencyTokens(merged);
+  }
+
+  const tokens = new Set<ResponderAgencyToken>([
+    ...dispatchedTokens,
+    ...allocatedTokens
+  ]);
   const agencyHint = input.recommendedAgency || input.recommendedAgencyUnit || '';
   addAgencyTokensFromText(agencyHint, tokens, false);
-  addAgencyTokensFromText(input.allocatedUnitCode || '', tokens, false);
 
   if (!isNonIncidentInput({ category: input.category, title: input.title, description: input.description })) {
     addAgencyTokensFromText(
@@ -1265,17 +1383,8 @@ export const resolveIncidentInvolvedAgencies = (input: {
 };
 
 export const isIncidentVisibleToViewer = (
-  incident: {
+  incident: IncidentVisibilityInput & {
     id?: string;
-    visibilityScope?: string | null;
-    involvedAgencies?: readonly string[] | null;
-    recommendedAgency?: string | null;
-    recommendedAgencyUnit?: string | null;
-    category?: string | null;
-    title?: string | null;
-    description?: string | null;
-    severity?: string | null;
-    allocatedUnitCode?: string | null;
     isOwnReport?: boolean;
     isFixture?: boolean;
   },
@@ -1301,11 +1410,19 @@ export const isIncidentVisibleToViewer = (
   }
 
   let viewerToken: ResponderAgencyToken | null = null;
-  if (normalizedRole.includes('RHU') || normalizedRole.includes('MEDIC')) {
+  if (
+    normalizedRole.includes('RHU') ||
+    normalizedRole.includes('MEDIC') ||
+    normalizedRole.includes('EMS')
+  ) {
     viewerToken = 'RHU';
   } else if (normalizedRole.includes('FIRE') || normalizedRole.includes('BFP')) {
     viewerToken = 'FIRE';
-  } else if (normalizedRole.includes('PNP') || normalizedRole.includes('SECURITY')) {
+  } else if (
+    normalizedRole.includes('PNP') ||
+    normalizedRole.includes('POLICE') ||
+    normalizedRole.includes('SECURITY')
+  ) {
     viewerToken = 'PNP';
   }
 

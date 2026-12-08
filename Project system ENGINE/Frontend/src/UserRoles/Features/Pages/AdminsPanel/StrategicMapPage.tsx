@@ -29,6 +29,7 @@ import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } f
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { getAnalyticsSummary, AnalyticsSummaryDto } from '@/Endpoints/analyticsApi';
 import { SatelliteCommandMap, MapMarker, IncidentPinData } from '@/Shared/SatelliteCommandMap';
+import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
 import { Dropdown } from '@/Shared';
 import { useValueRefreshAuto } from '@/Hooks/useValueRefreshAuto';
 import { useReportEventBus } from '@/Hooks/useReportEventBus';
@@ -64,6 +65,7 @@ export const findNearestResponderUnit = (
 ): NearestUnitResult | null => {
   const eligibleUnits = roster.filter(
     (u) =>
+      isFieldResponderAgencyCode(u.agency) &&
       typeof u.baseLatitude === 'number' &&
       typeof u.baseLongitude === 'number' &&
       u.status !== 'OffDuty'
@@ -167,9 +169,6 @@ const matchesReportAgencyFilter = (
       categoryNormalized === 'CRIMEORSECURITY'
     );
   }
-  if (filterUpper === 'LDRRMO') {
-    return recommendedUpper.includes('LDRRMO') || recommendedUpper.includes('JOINT DISPATCH');
-  }
   return recommendedUpper.includes(filterUpper);
 };
 
@@ -241,7 +240,7 @@ export const StrategicMapPage: FC = () => {
         getDispatchRequests().catch(() => [] as DispatchRequestRecord[])
       ]);
       setReports(Array.isArray(r) ? r : []);
-      setRoster(Array.isArray(u) ? u : []);
+      setRoster(Array.isArray(u) ? u.filter((unit) => isFieldResponderAgencyCode(unit.agency)) : []);
       setFixtures(Array.isArray(f) ? f : []);
       setAnalyticsSummary(s || null);
       setDispatchRequests(Array.isArray(dr) ? dr : []);
@@ -308,6 +307,7 @@ export const StrategicMapPage: FC = () => {
       })),
     ...roster
       .filter((u) => {
+        if (!isFieldResponderAgencyCode(u.agency)) return false;
         const lat = Number(u.baseLatitude);
         const lng = Number(u.baseLongitude);
         if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return false;
@@ -374,12 +374,14 @@ export const StrategicMapPage: FC = () => {
 
   const mappedResponders = useMemo(
     () =>
-      roster.map((u) => ({
-        ...u,
-        name: u.unitName || u.unitCode,
-        lat: Number(u.baseLatitude),
-        lng: Number(u.baseLongitude)
-      })),
+      roster
+        .filter((u) => isFieldResponderAgencyCode(u.agency))
+        .map((u) => ({
+          ...u,
+          name: u.unitName || u.unitCode,
+          lat: Number(u.baseLatitude),
+          lng: Number(u.baseLongitude)
+        })),
     [roster]
   );
 
@@ -441,7 +443,12 @@ export const StrategicMapPage: FC = () => {
     const targetLat = Number(selectedIncident.currentLatitude ?? selectedIncident.latitude);
     const targetLng = Number(selectedIncident.currentLongitude ?? selectedIncident.longitude);
     return roster
-      .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
+      .filter(
+        (u) =>
+          isFieldResponderAgencyCode(u.agency) &&
+          typeof u.baseLatitude === 'number' &&
+          typeof u.baseLongitude === 'number'
+      )
       .map((unit) => {
         const distanceKm = calculateHaversineDistanceKm(
           targetLat,
@@ -491,7 +498,6 @@ export const StrategicMapPage: FC = () => {
               { value: 'RHU', label: 'RHU Medical' },
               { value: 'FIRE', label: 'BFP Fire & Hazmat' },
               { value: 'PNP', label: 'PNP Police Security' },
-              { value: 'LDRRMO', label: 'LDRRMO Command' },
               { value: 'Security', label: 'Security Units' }
             ]}
             className="min-w-[170px]"
@@ -646,6 +652,7 @@ export const StrategicMapPage: FC = () => {
               dispatchRequests={dispatchRequests}
               selectedIncidentId={selectedIncident?.id ?? selectedFixture?.id}
               roleFilter={filterAgency === 'RHU' ? 'RHU' : 'LDRRMO'}
+              isAdminViewer={true}
               onCloseCallout={handleCloseCallout}
               onSelectIncident={handleMapSelectIncident}
               centerLat={activeCenter.lat}

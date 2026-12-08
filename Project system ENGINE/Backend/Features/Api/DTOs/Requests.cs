@@ -138,7 +138,14 @@ public record AnalyzeIncidentImageRequest(
     string? TitleHint = null,
     string? NoteHint = null,
     string? CategoryHint = null,
-    string? CaptureSource = null
+    string? CaptureSource = null,
+    bool? IsBlurry = null
+);
+
+public record CivilianNonIncidentWarningRequest(
+    Guid? ReportId = null,
+    string? Reason = null,
+    string? ImageSummary = null
 );
 
 public record DistressBeaconRequest(

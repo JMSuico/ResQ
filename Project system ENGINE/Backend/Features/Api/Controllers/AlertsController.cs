@@ -45,4 +45,20 @@ public class AlertsController(IAlertService alertService) : ControllerBase
                 message = "All alerts marked as read.",
                 markedCount = await alertService.MarkAllReadAsync(uid, ct)
             });
+
+    [HttpPost("non-incident-warning")]
+    public async Task<IActionResult> SendNonIncidentWarningAsync([FromBody] CivilianNonIncidentWarningRequest request, CancellationToken ct) =>
+        HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty || HttpContext.Items["UserRole"] is not UserRole role
+            ? Unauthorized(new { message = "Authentication required to issue a non-incident warning." })
+            : await alertService.SendNonIncidentWarningAsync(uid, role, request, ct) switch
+            {
+                { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
+                { NotFound: true, Error: var err } => NotFound(new { message = err }),
+                { Success: false, Error: var err } => BadRequest(new { message = err }),
+                { AlertId: var alertId } => Ok(new
+                {
+                    message = "Non-incident warning notification recorded.",
+                    alertId = alertId?.ToString()
+                })
+            };
 }

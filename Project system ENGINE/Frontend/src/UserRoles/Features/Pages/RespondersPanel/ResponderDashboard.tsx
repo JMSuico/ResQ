@@ -11,6 +11,7 @@ import { useSession } from '@/Hooks/useSession';
 import {
   getAllReports,
   getAgencyReports,
+  uploadReportEvidence,
   ReportItem,
   DispatchedUnitSummary,
   ResponderVisibilityScope,
@@ -90,7 +91,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Image as ImageIcon,
-  User
+  User,
+  Camera,
+  Upload
 } from 'lucide-react';
 
 export type FieldStatusType = 'AVAILABLE' | 'EN ROUTE' | 'ON SCENE' | 'RETURNING';
@@ -144,6 +147,76 @@ const isSolvedStatus = (
     st === 'declined' ||
     Boolean(resolvedAt || closedAt)
   );
+};
+
+const MAX_EVIDENCE_IMAGE_WIDTH = 1280;
+const EVIDENCE_JPEG_QUALITY = 0.82;
+
+const compressDashboardEvidenceFile = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read evidence photo file.'));
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) {
+        reject(new Error('Empty image data.'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => resolve(rawDataUrl);
+      img.onload = () => {
+        const scale = img.width > MAX_EVIDENCE_IMAGE_WIDTH ? MAX_EVIDENCE_IMAGE_WIDTH / img.width : 1;
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        resolve(canvas.toDataURL('image/jpeg', EVIDENCE_JPEG_QUALITY));
+      };
+      img.src = rawDataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+
+const isReportNonIncident = (item: {
+  pointerIconType?: string | null;
+  aiVerificationStatus?: string | null;
+  category?: string | null;
+  title?: string | null;
+  note?: string | null;
+}): boolean =>
+  (item.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+  (item.aiVerificationStatus || '').trim().toLowerCase() === 'ai_non_incident_flagged' ||
+  resolvePointerCategory({
+    category: item.category ?? undefined,
+    title: item.title ?? undefined,
+    description: item.note ?? undefined,
+    pointerIconType: item.pointerIconType,
+    aiVerificationStatus: item.aiVerificationStatus
+  }).code === 'NON_INCIDENT';
+
+const hasRhuPointerAssignment = (ptr: TacticalRadarPointer): boolean => {
+  const inInvolved = Array.isArray(ptr.involvedAgencies)
+    ? ptr.involvedAgencies.some((a) => {
+        const u = String(a || '').trim().toUpperCase();
+        return u === 'RHU' || u.includes('RHU') || u.includes('MEDIC') || u.includes('EMS');
+      })
+    : false;
+  const inDispatched = Array.isArray(ptr.dispatchedUnits)
+    ? ptr.dispatchedUnits.some((u) => {
+        const st = String(u.dispatchStatus || '').trim().toUpperCase();
+        if (st === 'CANCELLED' || st === 'DECLINED' || st === 'CLOSED') return false;
+        const agencyStr = `${u.agency || ''} ${u.unitCode || ''}`.toUpperCase();
+        return agencyStr.includes('RHU') || agencyStr.includes('MEDIC') || agencyStr.includes('AMB');
+      })
+    : false;
+  return inInvolved || inDispatched;
 };
 
 const renderPointerIconPill = (
@@ -333,20 +406,41 @@ export const ResponderDashboard: React.FC = () => {
   const [isPcrModalOpen, setIsPcrModalOpen] = useState<boolean>(false);
   const [isBlotterModalOpen, setIsBlotterModalOpen] = useState<boolean>(false);
   const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
+  const [quickEvidenceTarget, setQuickEvidenceTarget] = useState<ReportItem | null>(null);
+  const [quickEvidenceDataUrl, setQuickEvidenceDataUrl] = useState<string>('');
+  const [quickEvidenceCaption, setQuickEvidenceCaption] = useState<string>('');
+  const [isCompressingQuickEvidence, setIsCompressingQuickEvidence] = useState<boolean>(false);
+  const [isUploadingQuickEvidence, setIsUploadingQuickEvidence] = useState<boolean>(false);
+  const quickEvidenceFileInputRef = useRef<HTMLInputElement | null>(null);
   const [analyticsDashboard, setAnalyticsDashboard] = useState<RoleAnalyticsDashboardDto | null>(null);
   const { viewMode, setViewMode } = useTableCardView('card');
 
   const activeUnit: 'RHU' | 'FIRE' | 'PNP' = useMemo(() => {
-    const u = (session?.unit || '').toUpperCase();
-    if (u === 'FIRE' || u === 'BFP') return 'FIRE';
-    if (u === 'PNP') return 'PNP';
+    const rawUnit =
+      session?.unit && session.unit !== 'None'
+        ? session.unit
+        : typeof window !== 'undefined'
+        ? sessionStorage.getItem('resqtrack_unit')
+        : null;
+    const u = (rawUnit || '').trim().toUpperCase();
+    if (u === 'FIRE' || u === 'BFP' || u.includes('FIRE') || u.includes('BFP')) return 'FIRE';
+    if (
+      u === 'PNP' ||
+      u === 'SECURITY' ||
+      u === 'POLICE' ||
+      u.includes('PNP') ||
+      u.includes('SECURITY') ||
+      u.includes('POLICE')
+    ) {
+      return 'PNP';
+    }
     return 'RHU';
   }, [session?.unit]);
 
   const isRhuMedic = activeUnit === 'RHU';
 
   const loadData = useCallback(async () => {
-    if (!session || session.unit === 'None') return;
+    if (!session) return;
     try {
       const [allReps, agencyReps, fixs, rost, roleAnalytics] = await Promise.all([
         getAllReports().catch(() => [] as ReportItem[]),
@@ -412,19 +506,14 @@ export const ResponderDashboard: React.FC = () => {
               ? d.imageUrl
               : '';
 
+          const effectiveLat = d.currentLatitude ?? d.latitude;
+          const effectiveLng = d.currentLongitude ?? d.longitude;
           const resolvedAddr = resolveDisplayLocationLabel(
             d.locationLabel,
-            d.latitude,
-            d.longitude
+            effectiveLat,
+            effectiveLng
           );
-          const isNonIncident =
-            (d.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
-            resolvePointerCategory({
-              category: d.category,
-              title: d.title,
-              description: d.note,
-              pointerIconType: d.pointerIconType
-            }).code === 'NON_INCIDENT';
+          const isNonIncident = isReportNonIncident(d);
 
           return {
             id: d.id,
@@ -439,8 +528,8 @@ export const ResponderDashboard: React.FC = () => {
             isMedicAllowed: isMedic,
             severity: normalizeIncidentSeverity(d.severity),
             status: d.status || 'Submitted',
-            latitude: d.latitude,
-            longitude: d.longitude,
+            latitude: effectiveLat,
+            longitude: effectiveLng,
             physicalAddress: resolvedAddr,
             locationLabel: resolvedAddr,
             resolvedAt: d.resolvedAt ?? null,
@@ -477,7 +566,8 @@ export const ResponderDashboard: React.FC = () => {
           category: ptr.category,
           title: ptr.title,
           description: ptr.note,
-          allocatedUnitCode: ptr.allocatedUnitCode
+          allocatedUnitCode: ptr.allocatedUnitCode,
+          dispatchedUnits: ptr.dispatchedUnits
         },
         activeUnit
       ),
@@ -491,7 +581,9 @@ export const ResponderDashboard: React.FC = () => {
 
   const visibleRadarPointers = useMemo(() => {
     if (radarSortMode === 'UNIT_SCOPE' && isRhuMedic) {
-      return scopedRadarPointers.filter((ptr) => ptr.isMedicAllowed);
+      return scopedRadarPointers.filter(
+        (ptr) => ptr.isMedicAllowed || hasRhuPointerAssignment(ptr)
+      );
     }
     return scopedRadarPointers;
   }, [scopedRadarPointers, radarSortMode, isRhuMedic]);
@@ -628,7 +720,8 @@ export const ResponderDashboard: React.FC = () => {
               category: d.category,
               title: d.title,
               description: d.note,
-              allocatedUnitCode: d.allocatedUnitCode
+              allocatedUnitCode: d.allocatedUnitCode,
+              dispatchedUnits: d.dispatchedUnits
             },
             activeUnit
           )
@@ -995,6 +1088,10 @@ export const ResponderDashboard: React.FC = () => {
         dispatches.find((r) => r.id === inc.id) ||
         null;
       if (matched) {
+        if (isReportNonIncident(matched)) {
+          showStatusFeedback('Non-incident reports cannot be closed with field evidence.');
+          return;
+        }
         setClosureTargetIncident(matched);
       } else {
         showStatusFeedback(`Report ${inc.id} not found.`);
@@ -1002,6 +1099,61 @@ export const ResponderDashboard: React.FC = () => {
     },
     [allReports, dispatches, showStatusFeedback]
   );
+
+  const openQuickEvidenceModal = (item: ReportItem) => {
+    setQuickEvidenceTarget(item);
+    setQuickEvidenceDataUrl('');
+    setQuickEvidenceCaption('');
+    if (quickEvidenceFileInputRef.current) {
+      quickEvidenceFileInputRef.current.value = '';
+    }
+  };
+
+  const handleQuickEvidenceFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsCompressingQuickEvidence(true);
+    try {
+      const compressed = await compressDashboardEvidenceFile(file);
+      setQuickEvidenceDataUrl(compressed);
+    } catch {
+      showStatusFeedback('Unable to process selected photo.');
+    } finally {
+      setIsCompressingQuickEvidence(false);
+    }
+  };
+
+  const handleQuickEvidenceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickEvidenceTarget || !quickEvidenceDataUrl) {
+      showStatusFeedback('Select an evidence photo first.');
+      return;
+    }
+    setIsUploadingQuickEvidence(true);
+    try {
+      await uploadReportEvidence(
+        quickEvidenceTarget.id,
+        quickEvidenceDataUrl,
+        quickEvidenceCaption.trim() || `${activeUnit} field evidence (${quickEvidenceTarget.referenceCode})`
+      );
+      dispatchReportEvent({
+        type: 'EVIDENCE_UPLOADED',
+        id: quickEvidenceTarget.id,
+        reportId: quickEvidenceTarget.id,
+        referenceCode: quickEvidenceTarget.referenceCode,
+        targetUnit: activeUnit
+      });
+      showStatusFeedback(`Evidence uploaded for ${quickEvidenceTarget.referenceCode}.`);
+      setQuickEvidenceTarget(null);
+      setQuickEvidenceDataUrl('');
+      setQuickEvidenceCaption('');
+      void loadData();
+    } catch {
+      showStatusFeedback('Failed to upload evidence.');
+    } finally {
+      setIsUploadingQuickEvidence(false);
+    }
+  };
 
   const handleMapRequestDeploy = useCallback(
     (inc: IncidentPinData) => {
@@ -1330,7 +1482,7 @@ export const ResponderDashboard: React.FC = () => {
               >
                 <agencyMeta.icon className="w-3.5 h-3.5" />
                 <span>
-                  Medic Only ({scopedRadarPointers.filter((p) => p.isMedicAllowed).length})
+                  Medic Only ({scopedRadarPointers.filter((p) => p.isMedicAllowed || hasRhuPointerAssignment(p)).length})
                 </span>
               </button>
             )}
@@ -1524,7 +1676,8 @@ export const ResponderDashboard: React.FC = () => {
                 !item.verifiedAt &&
                 !item.allocatedUnitCode &&
                 !isTerminalDone;
-              const canSubmitClosure = !isTerminalDone && !isAwaitingVerification;
+              const isNonIncident = isReportNonIncident(item);
+              const canSubmitClosure = !isTerminalDone && !isAwaitingVerification && !isNonIncident;
               const resolvedStreet = resolveDisplayLocationLabel(
                 item.locationLabel,
                 item.latitude,
@@ -1634,14 +1787,24 @@ export const ResponderDashboard: React.FC = () => {
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {canSubmitClosure && (
-                          <ResponderButton
-                            variant="action-green"
-                            size="xs"
-                            onClick={() => setClosureTargetIncident(item)}
-                            icon={<CheckCircle2 className="w-3.5 h-3.5" />}
-                          >
-                            Close / Evidence
-                          </ResponderButton>
+                          <>
+                            <ResponderButton
+                              variant="primary"
+                              size="xs"
+                              onClick={() => openQuickEvidenceModal(item)}
+                              icon={<Camera className="w-3.5 h-3.5" />}
+                            >
+                              Add Evidence
+                            </ResponderButton>
+                            <ResponderButton
+                              variant="action-green"
+                              size="xs"
+                              onClick={() => setClosureTargetIncident(item)}
+                              icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                            >
+                              Close / Evidence
+                            </ResponderButton>
+                          </>
                         )}
                         <ResponderButton
                           variant="outline"
@@ -1698,7 +1861,8 @@ export const ResponderDashboard: React.FC = () => {
                     !item.verifiedAt &&
                     !item.allocatedUnitCode &&
                     !isTerminalDone;
-                  const canSubmitClosure = !isTerminalDone && !isAwaitingVerification;
+                  const isNonIncident = isReportNonIncident(item);
+                  const canSubmitClosure = !isTerminalDone && !isAwaitingVerification && !isNonIncident;
                   const resolvedStreet = resolveDisplayLocationLabel(
                     item.locationLabel,
                     item.latitude,
@@ -1743,13 +1907,23 @@ export const ResponderDashboard: React.FC = () => {
                       >
                         <div className="inline-flex items-center gap-1.5">
                           {canSubmitClosure && (
-                            <ResponderButton
-                              variant="action-green"
-                              size="xs"
-                              onClick={() => setClosureTargetIncident(item)}
-                            >
-                              Close / Evidence
-                            </ResponderButton>
+                            <>
+                              <ResponderButton
+                                variant="primary"
+                                size="xs"
+                                onClick={() => openQuickEvidenceModal(item)}
+                                icon={<Camera className="w-3.5 h-3.5" />}
+                              >
+                                Add Evidence
+                              </ResponderButton>
+                              <ResponderButton
+                                variant="action-green"
+                                size="xs"
+                                onClick={() => setClosureTargetIncident(item)}
+                              >
+                                Close / Evidence
+                              </ResponderButton>
+                            </>
                           )}
                           <ResponderButton
                             variant="outline"
@@ -1887,6 +2061,9 @@ export const ResponderDashboard: React.FC = () => {
           !selectedIncident.verifiedAt &&
           !selectedIncident.allocatedUnitCode &&
           !isSelectedTerminal;
+        const isSelectedNonIncident = isReportNonIncident(selectedIncident);
+        const canSubmitSelectedClosure =
+          !isSelectedTerminal && !isSelectedAwaitingVerification && !isSelectedNonIncident;
         const selectedResolvedStreet = resolveDisplayLocationLabel(
           selectedIncident.locationLabel,
           selectedIncident.latitude,
@@ -2072,15 +2249,25 @@ export const ResponderDashboard: React.FC = () => {
                 Close
               </ResponderButton>
 
-              {!isSelectedTerminal && !isSelectedAwaitingVerification && (
-                <ResponderButton
-                  variant="action-green"
-                  size="sm"
-                  onClick={() => setClosureTargetIncident(selectedIncident)}
-                  icon={<CheckCircle2 className="w-4 h-4" />}
-                >
-                  Close / Evidence
-                </ResponderButton>
+              {canSubmitSelectedClosure && (
+                <>
+                  <ResponderButton
+                    variant="primary"
+                    size="sm"
+                    onClick={() => openQuickEvidenceModal(selectedIncident)}
+                    icon={<Camera className="w-4 h-4" />}
+                  >
+                    Add Evidence
+                  </ResponderButton>
+                  <ResponderButton
+                    variant="action-green"
+                    size="sm"
+                    onClick={() => setClosureTargetIncident(selectedIncident)}
+                    icon={<CheckCircle2 className="w-4 h-4" />}
+                  >
+                    Close / Evidence
+                  </ResponderButton>
+                </>
               )}
 
               {isRhuMedic && (
@@ -2132,6 +2319,80 @@ export const ResponderDashboard: React.FC = () => {
         </ResponderModalCard>
         );
       })()}
+
+      {/* Quick Add Evidence Modal */}
+      <ResponderModalCard
+        isOpen={quickEvidenceTarget !== null}
+        onClose={() => setQuickEvidenceTarget(null)}
+        title={
+          quickEvidenceTarget
+            ? `Add Scene Evidence — ${quickEvidenceTarget.referenceCode}`
+            : 'Add Scene Evidence'
+        }
+        subtitle={quickEvidenceTarget?.title}
+        size="lg"
+      >
+        <form onSubmit={(e) => void handleQuickEvidenceSubmit(e)} className="space-y-4 text-sm text-[#2B010E]">
+          <div className="space-y-2">
+            <label className="block text-xs font-mono font-bold uppercase text-[#670626]">
+              Field Photo *
+            </label>
+            <input
+              ref={quickEvidenceFileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => void handleQuickEvidenceFileChange(e)}
+              className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-xs font-mono text-[#2B010E] file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:bg-[#670626] file:text-[#F7F1EA] file:font-bold cursor-pointer"
+            />
+            {isCompressingQuickEvidence && (
+              <p className="text-xs font-mono text-[#A83B4D] font-bold">Compressing photo...</p>
+            )}
+            {quickEvidenceDataUrl && (
+              <div className="rounded-xl overflow-hidden border border-[#670626]/20 bg-[#4A041A] max-h-56 flex items-center justify-center">
+                <img
+                  src={quickEvidenceDataUrl}
+                  alt="Evidence preview"
+                  className="max-h-56 object-contain"
+                />
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+              Evidence Caption (Optional)
+            </label>
+            <input
+              type="text"
+              value={quickEvidenceCaption}
+              onChange={(e) => setQuickEvidenceCaption(e.target.value)}
+              placeholder="e.g., On-scene status, casualty aid, road cleared..."
+              className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#2B010E] placeholder-[#A83B4D]/75 focus:outline-none focus:border-[#670626]"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#670626]/15">
+            <ResponderButton
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => setQuickEvidenceTarget(null)}
+            >
+              Cancel
+            </ResponderButton>
+            <ResponderButton
+              type="submit"
+              variant="primary"
+              size="sm"
+              isLoading={isUploadingQuickEvidence}
+              disabled={!quickEvidenceDataUrl || isCompressingQuickEvidence}
+              icon={<Upload className="w-4 h-4" />}
+            >
+              Upload Evidence
+            </ResponderButton>
+          </div>
+        </form>
+      </ResponderModalCard>
 
       {/* Specialized Agency Operation Modals */}
       <ResponderClosureEvidenceModal

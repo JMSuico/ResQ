@@ -8,6 +8,7 @@ using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
+using Backend.Features.Repositories.Implementations;
 using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 
@@ -71,11 +72,23 @@ public class DispatchRequestService(
                 ? request.Status.Trim().ToUpperInvariant()
                 : "PENDING";
 
+        Guid? effectiveAllocatedUnitId = request.AllocatedUnitId is { } rawUnitId && rawUnitId != Guid.Empty
+            ? rawUnitId
+            : null;
+        if (effectiveAllocatedUnitId.HasValue)
+        {
+            DutyUnit? requestedUnit = await LoadDutyUnitByIdAsync(effectiveAllocatedUnitId.Value, ct);
+            if (requestedUnit is not null && !IsDeployableFieldAgency(requestedUnit.Agency))
+            {
+                effectiveAllocatedUnitId = null;
+            }
+        }
+
         string direction = Truncate(InputSanitizer.Sanitize(string.IsNullOrWhiteSpace(request.Direction) ? "MEDIC_REQUEST" : request.Direction), 40);
         if (string.Equals(direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) &&
             request.IncidentId is { } existingIncidentId &&
             existingIncidentId != Guid.Empty &&
-            request.AllocatedUnitId is { } existingUnitId &&
+            effectiveAllocatedUnitId is { } existingUnitId &&
             existingUnitId != Guid.Empty)
         {
             DispatchRequestRecord? existingRecord = (await db.DispatchRequests
@@ -88,7 +101,7 @@ public class DispatchRequestService(
 
             if (existingRecord is not null)
             {
-                await EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(existingIncidentId, existingUnitId, ct);
+                await EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(existingIncidentId, existingUnitId, existingRecord.TargetUnit, ct);
                 return MapToResponse(existingRecord);
             }
         }
@@ -125,7 +138,7 @@ public class DispatchRequestService(
             IncidentId = request.IncidentId,
             Category = category,
             EvidenceUrl = TruncateOptional(InputSanitizer.Sanitize(request.EvidenceUrl), 500),
-            AllocatedUnitId = request.AllocatedUnitId,
+            AllocatedUnitId = effectiveAllocatedUnitId,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
@@ -135,11 +148,9 @@ public class DispatchRequestService(
 
         if (string.Equals(direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) &&
             record.IncidentId is { } linkedIncidentId &&
-            linkedIncidentId != Guid.Empty &&
-            record.AllocatedUnitId is { } linkedUnitId &&
-            linkedUnitId != Guid.Empty)
+            linkedIncidentId != Guid.Empty)
         {
-            await EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(linkedIncidentId, linkedUnitId, ct);
+            await EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(linkedIncidentId, record.AllocatedUnitId, record.TargetUnit, ct);
         }
 
         await AppendAuditLogAsync(
@@ -270,6 +281,8 @@ public class DispatchRequestService(
         if (normalizedStatus is "DEPLOY" or "APPROVED" or "ACCEPTED" or "DISPATCHED")
         {
             bool changed = false;
+            ResponderVisibilityScope baseVisibilityScope = ReportRepository.ResolveEffectiveVisibilityScope(linkedReport);
+
             if (linkedReport.Status is ReportStatus.Reported or ReportStatus.Verified)
             {
                 linkedReport.Status = ReportStatus.Allocated;
@@ -279,7 +292,11 @@ public class DispatchRequestService(
             }
 
             DutyUnit? unit = await ResolveDispatchUnitAsync(record, linkedReport, ct);
-            if (unit is not null && unit.Status != DutyStatus.OffDuty)
+            ResponderAgencyMask agencyMaskToMerge = ParseAgencyMaskFromTargetUnit(record.TargetUnit);
+
+            if (unit is not null &&
+                unit.Status != DutyStatus.OffDuty &&
+                IsDeployableFieldAgency(unit.Agency))
             {
                 if (!linkedReport.AllocatedUnitId.HasValue)
                 {
@@ -296,7 +313,13 @@ public class DispatchRequestService(
 
                 await SetDutyUnitStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
 
-                ResponderVisibilityScope updatedScope = MergeUnitAgencyIntoVisibilityScope(linkedReport.VisibilityScope, unit.Agency);
+                ResponderUnitType effectiveAgency = unit.Agency == ResponderUnitType.Security ? ResponderUnitType.PNP : unit.Agency;
+                agencyMaskToMerge |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+            }
+
+            if (agencyMaskToMerge != ResponderAgencyMask.None)
+            {
+                ResponderVisibilityScope updatedScope = MergeAgencyMaskIntoVisibilityScope(baseVisibilityScope, agencyMaskToMerge);
                 if (updatedScope != linkedReport.VisibilityScope)
                 {
                     linkedReport.VisibilityScope = updatedScope;
@@ -454,14 +477,31 @@ public class DispatchRequestService(
         }
     }
 
-    private async Task EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(Guid incidentId, Guid allocatedUnitId, CancellationToken ct)
+    private async Task EnsureAdminOrderUnitDispatchedAndReportVisibleAsync(
+        Guid incidentId,
+        Guid? allocatedUnitId,
+        string? targetUnit,
+        CancellationToken ct)
     {
-        DutyUnit? unit = await LoadDutyUnitByIdAsync(allocatedUnitId, ct);
-        if (unit is null || unit.Status == DutyStatus.OffDuty)
-            return;
+        DutyUnit? unit = allocatedUnitId is { } uid && uid != Guid.Empty
+            ? await LoadDutyUnitByIdAsync(uid, ct)
+            : null;
 
-        if (unit.Status != DutyStatus.Dispatched)
-            await SetDutyUnitStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+        ResponderAgencyMask agencyMaskToMerge = ParseAgencyMaskFromTargetUnit(targetUnit);
+
+        if (unit is not null &&
+            unit.Status != DutyStatus.OffDuty &&
+            IsDeployableFieldAgency(unit.Agency))
+        {
+            if (unit.Status != DutyStatus.Dispatched)
+                await SetDutyUnitStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+
+            ResponderUnitType effectiveAgency = unit.Agency == ResponderUnitType.Security ? ResponderUnitType.PNP : unit.Agency;
+            agencyMaskToMerge |= DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
+        }
+
+        if (agencyMaskToMerge == ResponderAgencyMask.None)
+            return;
 
         Report? linkedReport = reportRepo is not null
             ? await reportRepo.GetByIdAsync(incidentId, ct)
@@ -470,7 +510,8 @@ public class DispatchRequestService(
         if (linkedReport is null)
             return;
 
-        ResponderVisibilityScope updatedScope = MergeUnitAgencyIntoVisibilityScope(linkedReport.VisibilityScope, unit.Agency);
+        ResponderVisibilityScope baseScope = ReportRepository.ResolveEffectiveVisibilityScope(linkedReport);
+        ResponderVisibilityScope updatedScope = MergeAgencyMaskIntoVisibilityScope(baseScope, agencyMaskToMerge);
         if (updatedScope != linkedReport.VisibilityScope)
         {
             linkedReport.VisibilityScope = updatedScope;
@@ -481,13 +522,20 @@ public class DispatchRequestService(
     private async Task<DutyUnit?> ResolveDispatchUnitAsync(DispatchRequestRecord record, Report linkedReport, CancellationToken ct)
     {
         if (record.AllocatedUnitId.HasValue)
-            return await LoadDutyUnitByIdAsync(record.AllocatedUnitId.Value, ct);
+        {
+            DutyUnit? allocated = await LoadDutyUnitByIdAsync(record.AllocatedUnitId.Value, ct);
+            return allocated is not null && IsDeployableFieldAgency(allocated.Agency) ? allocated : null;
+        }
 
         if (!linkedReport.AllocatedUnitId.HasValue)
             return await ResolvePreferredActiveUnitAsync(record.TargetUnit, ct);
 
         if (UnitMatchesTarget(linkedReport.AllocatedUnitCode, linkedReport.AllocatedUnit?.Agency, record.TargetUnit))
-            return await LoadDutyUnitByIdAsync(linkedReport.AllocatedUnitId.Value, ct);
+        {
+            DutyUnit? reportUnit = await LoadDutyUnitByIdAsync(linkedReport.AllocatedUnitId.Value, ct);
+            if (reportUnit is not null && IsDeployableFieldAgency(reportUnit.Agency))
+                return reportUnit;
+        }
 
         return await ResolvePreferredActiveUnitAsync(record.TargetUnit, ct);
     }
@@ -535,13 +583,44 @@ public class DispatchRequestService(
         return null;
     }
 
-    private static ResponderVisibilityScope MergeUnitAgencyIntoVisibilityScope(
-        ResponderVisibilityScope currentScope,
-        ResponderUnitType agency)
+    private static bool IsDeployableFieldAgency(ResponderUnitType agency) =>
+        agency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security;
+
+    private static ResponderVisibilityScope MergeAgencyMaskIntoVisibilityScope(
+        ResponderVisibilityScope baseScope,
+        ResponderAgencyMask agencyMask) =>
+        (ResponderVisibilityScope)(((int)baseScope | (int)agencyMask) & (int)ResponderAgencyMask.All);
+
+    private static ResponderAgencyMask ParseAgencyMaskFromTargetUnit(string? targetUnit)
     {
-        ResponderUnitType effectiveAgency = agency == ResponderUnitType.Security ? ResponderUnitType.PNP : agency;
-        int agencyMask = (int)DispatchAllocationHelper.MapUnitTypeToAgencyMask(effectiveAgency);
-        return (ResponderVisibilityScope)(((int)currentScope | agencyMask) & (int)ResponderAgencyMask.All);
+        if (string.IsNullOrWhiteSpace(targetUnit))
+            return ResponderAgencyMask.None;
+
+        ResponderAgencyMask mask = ReportRepository.ParseExplicitAgencyTokens(targetUnit);
+        if (mask != ResponderAgencyMask.None)
+            return mask;
+
+        string upper = targetUnit.Trim().ToUpperInvariant();
+        if (upper.Contains("RHU", StringComparison.Ordinal) ||
+            upper.Contains("MEDIC", StringComparison.Ordinal) ||
+            upper.Contains("EMS", StringComparison.Ordinal) ||
+            upper.Contains("HEALTH", StringComparison.Ordinal))
+        {
+            mask |= ResponderAgencyMask.Medic;
+        }
+        if (upper.Contains("FIRE", StringComparison.Ordinal) ||
+            upper.Contains("BFP", StringComparison.Ordinal))
+        {
+            mask |= ResponderAgencyMask.Fire;
+        }
+        if (upper.Contains("PNP", StringComparison.Ordinal) ||
+            upper.Contains("POLICE", StringComparison.Ordinal) ||
+            upper.Contains("SECURITY", StringComparison.Ordinal))
+        {
+            mask |= ResponderAgencyMask.Pnp;
+        }
+
+        return mask;
     }
 
     private static ResponderVisibilityScope ComputeVisibilityScopeFromRemaining(
@@ -608,17 +687,21 @@ public class DispatchRequestService(
 
     private async Task<DutyUnit?> ResolvePreferredActiveUnitAsync(string targetUnit, CancellationToken ct)
     {
-        List<DutyUnit> units = unitRepo is not null
+        List<DutyUnit> units = (unitRepo is not null
             ? await unitRepo.GetAllAsync(ct)
-            : await db.DutyUnits.ToListAsync(ct);
+            : await db.DutyUnits.ToListAsync(ct))
+            .Where(u => u.Agency != ResponderUnitType.LDRRMO && u.Agency != ResponderUnitType.None)
+            .ToList();
 
         string canonical = NormalizeDispatchUnit(targetUnit, null, null, string.Empty);
+        if (string.Equals(canonical, "LDRRMO", StringComparison.Ordinal))
+            return null;
+
         IEnumerable<DutyUnit> candidates = canonical switch
         {
             "RHU" => units.Where(u => u.Agency == ResponderUnitType.RHU),
             "FIRE" => units.Where(u => u.Agency == ResponderUnitType.FIRE),
             "PNP" => units.Where(u => u.Agency is ResponderUnitType.PNP or ResponderUnitType.Security),
-            "LDRRMO" => units.Where(u => u.Agency == ResponderUnitType.LDRRMO),
             _ => units
         };
 

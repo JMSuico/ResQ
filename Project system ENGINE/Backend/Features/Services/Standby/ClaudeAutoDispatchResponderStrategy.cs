@@ -244,6 +244,11 @@ public class ClaudeAutoDispatchResponderStrategy(
                 }
 
                 targetReport.VisibilityScope = (ResponderVisibilityScope)(int)(dispatchedAgencyMask & ResponderAgencyMask.All);
+                string? formattedAgencySummary = DispatchAllocationHelper.FormatAgencySummaryFromMask(dispatchedAgencyMask);
+                if (!string.IsNullOrWhiteSpace(formattedAgencySummary))
+                {
+                    targetReport.RecommendedAgencyUnit = TruncateField(formattedAgencySummary, 50);
+                }
 
                 await ResetAlertReadStatesForReportAsync(targetReport.Id, ct);
                 await AddAutoDispatchAuditLogAsync(
@@ -456,12 +461,6 @@ public class ClaudeAutoDispatchResponderStrategy(
                 if (!list.Contains(ResponderUnitType.PNP)) list.Add(ResponderUnitType.PNP);
             }
 
-            if (upper.Contains("LDRRMO", StringComparison.Ordinal) ||
-                upper.Contains("COMMAND", StringComparison.Ordinal))
-            {
-                if (!list.Contains(ResponderUnitType.LDRRMO)) list.Add(ResponderUnitType.LDRRMO);
-            }
-
             if (list.Count == 0 && (upper.Contains("JOINT DISPATCH", StringComparison.Ordinal) || upper == "ALL"))
             {
                 list.Add(ResponderUnitType.RHU);
@@ -505,14 +504,15 @@ public class ClaudeAutoDispatchResponderStrategy(
             : units.Where(u => MatchesAgency(u.Agency, requiredAgencyType)).ToList();
 
     private static bool MatchesAgency(ResponderUnitType agency, string requested) =>
+        agency != ResponderUnitType.LDRRMO &&
+        agency != ResponderUnitType.None &&
         requested.Trim().ToUpperInvariant() switch
         {
             var s when s.Contains("JOINT DISPATCH") || s.Contains("ALL") =>
-                agency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security or ResponderUnitType.LDRRMO,
+                agency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP or ResponderUnitType.Security,
             var s when s.Contains("RHU") || s.Contains("MEDIC") || s.Contains("EMS") || s.Contains("HEALTH") => agency == ResponderUnitType.RHU,
             var s when s.Contains("FIRE") || s.Contains("BFP") => agency == ResponderUnitType.FIRE,
             var s when s.Contains("PNP") || s.Contains("POLICE") || s.Contains("SECURITY") => agency is ResponderUnitType.PNP or ResponderUnitType.Security,
-            var s when s.Contains("LDRRMO") || s.Contains("COMMAND") => agency == ResponderUnitType.LDRRMO,
             var s => string.Equals(agency.ToString(), s, StringComparison.OrdinalIgnoreCase)
         };
 
@@ -527,7 +527,11 @@ public class ClaudeAutoDispatchResponderStrategy(
         }
 
         return await db.DutyUnits
-            .Where(u => u.Status != DutyStatus.OffDuty)
+            .Where(u =>
+                u.Status != DutyStatus.OffDuty &&
+                (u.Agency == ResponderUnitType.RHU ||
+                 u.Agency == ResponderUnitType.FIRE ||
+                 u.Agency == ResponderUnitType.PNP))
             .ToListAsync(ct);
     }
 
@@ -632,18 +636,6 @@ public class ClaudeAutoDispatchResponderStrategy(
             BaseLongitude = 123.2835,
             ContactHotline = string.Empty,
             ActivePersonnelCount = 10
-        },
-        new DutyUnit
-        {
-            UnitCode = "LDRRMO-HQ",
-            UnitName = "LDRRMO Katipunan Central Command Rescue",
-            Agency = ResponderUnitType.LDRRMO,
-            CommanderName = "Dir. Alejandro Ramos",
-            Status = DutyStatus.OnDuty,
-            BaseLatitude = 8.5136,
-            BaseLongitude = 123.2856,
-            ContactHotline = string.Empty,
-            ActivePersonnelCount = 12
         }
     ];
 

@@ -29,6 +29,9 @@ public class TriageService(
     ISettingsRepository? settingsRepo = null,
     AppDbContext? db = null) : ITriageService
 {
+    private const string LdrrmoNotDeployableError =
+        "LDRRMO is a command authority and cannot be dispatched as a field responder. Allowed agencies: RHU (Medic), FIRE (BFP), PNP.";
+
     public async Task<List<IncidentFixtureResponse>> GetActiveFixturesAsync(CancellationToken ct = default) =>
         (await fixtureRepo.GetAllActiveAsync(ct)).Select(f => new IncidentFixtureResponse(
             f.Id, f.FixtureCode, f.Title, f.Category, f.Severity, f.Latitude, f.Longitude, f.AssignedUnitType, f.IsActive, f.Description
@@ -58,13 +61,14 @@ public class TriageService(
                 : $"{report.Note} | Note: {request.AdminNote.Trim()}";
 
         var unitsToRelease = new HashSet<Guid>();
-        if (request.Status is ReportStatus.Responded or ReportStatus.Resolved or ReportStatus.Closed)
+        if (request.Status is ReportStatus.Responded or ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected)
         {
-            report.ResolvedAt ??= utcNow;
+            if (request.Status != ReportStatus.Rejected)
+                report.ResolvedAt ??= utcNow;
             if (report.AllocatedUnitId.HasValue && report.AllocatedUnitId.Value != Guid.Empty)
                 unitsToRelease.Add(report.AllocatedUnitId.Value);
 
-            if (request.Status is ReportStatus.Resolved or ReportStatus.Closed)
+            if (request.Status is ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected)
             {
                 report.ClosedAt ??= utcNow;
                 report.ClosureApprovalMode ??= "ADMIN_TRIAGE";
@@ -80,7 +84,7 @@ public class TriageService(
                     {
                         if (!DispatchAllocationHelper.IsTerminalDispatchStatus(dispatch.Status))
                         {
-                            dispatch.Status = "CLOSED";
+                            dispatch.Status = request.Status == ReportStatus.Rejected ? "CANCELLED" : "CLOSED";
                             dispatch.UpdatedAtUtc = utcNow;
                             anyDispatchUpdated = true;
                         }
@@ -105,8 +109,7 @@ public class TriageService(
                 await unitRepo.UpdateStatusAsync(unitId, DutyStatus.OnDuty, ct);
         }
 
-        if (alertRepo is not null)
-            await alertRepo.ResetReadStatesForReportAsync(reportId, ct);
+        await ResetAlertReadStatesAsync(reportId, ct);
 
         await AppendAuditLogAsync(
             adminId,
@@ -138,6 +141,8 @@ public class TriageService(
             if (!autoDispatchEnabled)
                 return;
 
+            List<string> involvedAgencies = ReportService.ToInvolvedAgencies(report.VisibilityScope);
+
             await standbyDispatchStrategy.SelectAndDispatchOptimalUnitAsync(
                 new StandbyAutoDispatchRequest(
                     IncidentId: 0,
@@ -147,7 +152,8 @@ public class TriageService(
                     Severity: report.Severity.ToString(),
                     RequiredAgencyType: report.RecommendedAgencyUnit,
                     ApplyDispatch: true,
-                    TargetReportId: report.Id),
+                    TargetReportId: report.Id,
+                    RequestedAgencies: involvedAgencies.Count > 0 ? involvedAgencies : null),
                 ct);
         }
         catch
@@ -188,7 +194,8 @@ public class TriageService(
         var seenResolvedUnitIds = new HashSet<Guid>();
         foreach (Guid inputId in distinctInputIds)
         {
-            var (unit, resolveError, isNotFound) = await TryResolveDeployableUnitAsync(inputId, cachedUnits, ct);
+            var (unit, resolveError, isNotFound, updatedCache) = await TryResolveDeployableUnitAsync(inputId, cachedUnits, ct);
+            cachedUnits = updatedCache;
             if (unit == null)
             {
                 if (isNotFound) throw new KeyNotFoundException(resolveError ?? "Duty unit not found.");
@@ -335,12 +342,17 @@ public class TriageService(
 
         if (CountAgencies(activeUnitsMask) > 1)
         {
-            report.RecommendedAgencyUnit = DispatchAllocationHelper.FormatAgencySummaryFromMask(activeUnitsMask) ?? report.RecommendedAgencyUnit;
+            string? formattedSummary = DispatchAllocationHelper.FormatAgencySummaryFromMask(activeUnitsMask);
+            if (!string.IsNullOrWhiteSpace(formattedSummary))
+                report.RecommendedAgencyUnit = Truncate(formattedSummary, 50);
+        }
+        else if (!string.IsNullOrWhiteSpace(report.RecommendedAgencyUnit) && report.RecommendedAgencyUnit.Length > 50)
+        {
+            report.RecommendedAgencyUnit = Truncate(report.RecommendedAgencyUnit, 50);
         }
 
         await reportRepo.UpdateAsync(report, ct);
-        if (alertRepo is not null)
-            await alertRepo.ResetReadStatesForReportAsync(reportId, ct);
+        await ResetAlertReadStatesAsync(reportId, ct);
 
         string auditAction = singleUnitLegacyMode || (!effectiveAppend && resolvedUnits.Count == 1)
             ? "UNIT_ALLOCATED"
@@ -431,7 +443,8 @@ public class TriageService(
         var seenAddedUnitIds = new HashSet<Guid>();
         foreach (Guid addId in requestedAddIds)
         {
-            var (unit, resolveError, _) = await TryResolveDeployableUnitAsync(addId, cachedUnits, ct);
+            var (unit, resolveError, _, updatedCache) = await TryResolveDeployableUnitAsync(addId, cachedUnits, ct);
+            cachedUnits = updatedCache;
             if (unit is null)
                 return (false, false, resolveError ?? $"Duty unit {addId} not found.", null);
 
@@ -534,7 +547,11 @@ public class TriageService(
                 ResponderAgencyMask.None,
                 (acc, u) => acc | MapUnitAgencyMask(u.Agency));
             report.VisibilityScope = (ResponderVisibilityScope)(int)(remainingMask & ResponderAgencyMask.All);
-            report.RecommendedAgencyUnit = DispatchAllocationHelper.FormatAgencySummaryFromMask(remainingMask) ?? report.RecommendedAgencyUnit;
+            string? formattedSummary = DispatchAllocationHelper.FormatAgencySummaryFromMask(remainingMask);
+            if (!string.IsNullOrWhiteSpace(formattedSummary))
+                report.RecommendedAgencyUnit = Truncate(formattedSummary, 50);
+            else if (!string.IsNullOrWhiteSpace(report.RecommendedAgencyUnit) && report.RecommendedAgencyUnit.Length > 50)
+                report.RecommendedAgencyUnit = Truncate(report.RecommendedAgencyUnit, 50);
         }
         else
         {
@@ -548,8 +565,7 @@ public class TriageService(
         }
 
         await reportRepo.UpdateAsync(report, ct);
-        if (alertRepo is not null)
-            await alertRepo.ResetReadStatesForReportAsync(reportId, ct);
+        await ResetAlertReadStatesAsync(reportId, ct);
 
         string sanitizedReason = InputSanitizer.Sanitize(request.Reason);
         await AppendAuditLogAsync(
@@ -593,7 +609,7 @@ public class TriageService(
         return (true, null);
     }
 
-    private async Task<(DutyUnit? Unit, string? Error, bool IsNotFound)> TryResolveDeployableUnitAsync(
+    private async Task<(DutyUnit? Unit, string? Error, bool IsNotFound, List<DutyUnit>? CachedUnits)> TryResolveDeployableUnitAsync(
         Guid unitId,
         List<DutyUnit>? cachedUnits,
         CancellationToken ct)
@@ -602,20 +618,56 @@ public class TriageService(
         if (unit == null)
         {
             var user = await userRepo.GetByIdAsync(unitId, ct);
-            if (user != null && user.Unit != ResponderUnitType.None)
+            if (user != null)
             {
-                cachedUnits ??= await unitRepo.GetAllAsync(ct);
-                unit = cachedUnits.FirstOrDefault(u => u.Agency == user.Unit);
+                if (user.Unit == ResponderUnitType.LDRRMO)
+                    return (null, LdrrmoNotDeployableError, false, cachedUnits);
+
+                if (user.Unit != ResponderUnitType.None)
+                {
+                    cachedUnits ??= await unitRepo.GetAllAsync(ct);
+                    unit = cachedUnits.FirstOrDefault(u => u.Agency == user.Unit && u.Agency != ResponderUnitType.LDRRMO);
+                }
             }
         }
 
         if (unit == null)
-            return (null, "Duty unit not found.", true);
+            return (null, "Duty unit not found.", true, cachedUnits);
+
+        if (unit.Agency == ResponderUnitType.LDRRMO)
+            return (null, LdrrmoNotDeployableError, false, cachedUnits);
 
         if (unit.Status == DutyStatus.OffDuty)
-            return (null, $"Duty unit {unit.UnitCode} is currently OffDuty.", false);
+            return (null, $"Duty unit {unit.UnitCode} is currently OffDuty.", false, cachedUnits);
 
-        return (unit, null, false);
+        return (unit, null, false, cachedUnits);
+    }
+
+    private async Task ResetAlertReadStatesAsync(Guid reportId, CancellationToken ct)
+    {
+        if (alertRepo is not null)
+        {
+            await alertRepo.ResetReadStatesForReportAsync(reportId, ct);
+            return;
+        }
+
+        if (db is null)
+            return;
+
+        List<AlertReadState> states = await db.AlertReadStates
+            .Where(a => a.ReportId == reportId && a.IsRead)
+            .ToListAsync(ct);
+
+        if (states.Count == 0)
+            return;
+
+        foreach (AlertReadState state in states)
+        {
+            state.IsRead = false;
+            state.ReadAt = null;
+        }
+
+        await db.SaveChangesAsync(ct);
     }
 
     private async Task<string> ResolveAdminDisplayNameAsync(Guid adminId, CancellationToken ct)
@@ -755,6 +807,7 @@ public class TriageService(
         (raw.StartsWith("Joint Dispatch:", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(raw, "Medic (RHU)", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(raw, "Fire (BFP)", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(raw, "PNP (Traffic)", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(raw, "PNP / Traffic", StringComparison.OrdinalIgnoreCase));
 
     private static string Truncate(string value, int maxLength) =>

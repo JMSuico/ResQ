@@ -1,23 +1,31 @@
 // [Layer: UserRoles/Features/Pages/RespondersPanel]
-// Responsibility: Strictly view/read-only Field Dispatches feed allocated to RHU Medic, BFP Fire, and PNP Police.
-// Displays dispatch telemetry, accurate radar pointer icons, GPS navigation to Live Map, read-only Responded badge,
-// and read-only PostgreSQL-backed evidence gallery (GET /api/reports/{id}/evidences) with ImageLightboxModal zoom.
+// Responsibility: Operational Field Dispatches feed allocated to RHU Medic, BFP Fire, and PNP Police.
+// Displays dispatch telemetry, accurate radar pointer icons, GPS navigation to Live Map, Mark Responded action,
+// PostgreSQL-backed 40-slot evidence gallery with live Add Evidence upload, and ResponderClosureEvidenceModal closure workflow.
 // Strictly uses arrow lambda functions (=>), ZERO 'any', ZERO emojis, pure lucide-react icons, and @/Shared + @/Hooks primitives.
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   useSession,
   useValueRefreshAuto,
   useDebounce,
-  usePagination
+  usePagination,
+  useReportEventBus
 } from '@/Hooks';
 import {
   getAgencyReports,
   getReportEvidences,
+  uploadReportEvidence,
   ReportEvidenceRecordDto,
-  ReportItem
+  ReportItem,
+  ClosureEvidenceSubmissionResult
 } from '@/Endpoints/reportsApi';
+import {
+  DispatchRequestRecord,
+  getDispatchRequests,
+  updateDispatchRequestStatus
+} from '@/Endpoints/responderOpsApi';
 import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import {
   ImageLightboxModal,
@@ -28,6 +36,7 @@ import {
   useTableCardView,
   DefaultFloatingModalCard,
   Dropdown,
+  ResponderClosureEvidenceModal,
   isIncidentVisibleToViewer,
   NON_INCIDENT_POINTER_META,
   resolvePointerCategory,
@@ -57,7 +66,9 @@ import {
   ChevronRight,
   ArrowUpDown,
   Video,
-  Timer
+  Timer,
+  Upload,
+  Plus
 } from 'lucide-react';
 
 export interface EvidenceMediaItem {
@@ -76,12 +87,78 @@ type FilterTabMode = 'ALL' | 'CRITICAL' | 'ACTIVE' | 'IN_PROGRESS' | 'RESOLVED';
 type SortMode = 'CRITICAL_FIRST' | 'NEWEST_FIRST' | 'OLDEST_FIRST' | 'STATUS_ORDER';
 
 const MAX_EVIDENCE_SLOTS = 40;
+const MAX_EVIDENCE_IMAGE_WIDTH = 1280;
+const EVIDENCE_JPEG_QUALITY = 0.82;
+
+const compressEvidenceImageFile = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read evidence photo file.'));
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) {
+        reject(new Error('Empty image data.'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => resolve(rawDataUrl);
+      img.onload = () => {
+        const scale = img.width > MAX_EVIDENCE_IMAGE_WIDTH ? MAX_EVIDENCE_IMAGE_WIDTH / img.width : 1;
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        resolve(canvas.toDataURL('image/jpeg', EVIDENCE_JPEG_QUALITY));
+      };
+      img.src = rawDataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
 
 const normalizeAgencyUnit = (rawUnit?: string | null): NormalizedAgencyUnit => {
   const upper = (rawUnit || '').trim().toUpperCase();
-  if (upper === 'FIRE' || upper === 'BFP') return 'FIRE';
-  if (upper === 'PNP' || upper === 'SECURITY' || upper === 'POLICE') return 'PNP';
+  if (upper === 'FIRE' || upper === 'BFP' || upper.includes('FIRE') || upper.includes('BFP')) return 'FIRE';
+  if (
+    upper === 'PNP' ||
+    upper === 'SECURITY' ||
+    upper === 'POLICE' ||
+    upper.includes('PNP') ||
+    upper.includes('SECURITY') ||
+    upper.includes('POLICE')
+  ) {
+    return 'PNP';
+  }
   return 'RHU';
+};
+
+const isIncidentNonIncident = (inc: ReportItem): boolean =>
+  (inc.pointerIconType || '').trim().toLowerCase() === 'non-incident' ||
+  (inc.aiVerificationStatus || '').trim().toLowerCase() === 'ai_non_incident_flagged' ||
+  resolvePointerCategory({
+    category: inc.category,
+    title: inc.title,
+    description: inc.note,
+    pointerIconType: inc.pointerIconType,
+    aiVerificationStatus: inc.aiVerificationStatus
+  }).code === 'NON_INCIDENT';
+
+const isIncidentClosedOrRejected = (inc: ReportItem): boolean => {
+  const lower = (inc.status || '').trim().toLowerCase();
+  return (
+    lower === 'resolved' ||
+    lower === 'closed' ||
+    lower === 'completed' ||
+    lower === 'rejected' ||
+    lower === 'declined' ||
+    Boolean(inc.resolvedAt || inc.closedAt)
+  );
 };
 
 const isInProgressStatus = (status?: string | null): boolean => {
@@ -320,6 +397,7 @@ export const UnitIncidentsFeed: React.FC = () => {
   const activeAgencyUnit = normalizeAgencyUnit(rawUnit);
 
   const [incidents, setIncidents] = useState<ReportItem[]>([]);
+  const [dispatchRequests, setDispatchRequests] = useState<DispatchRequestRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [filterMode, setFilterMode] = useState<FilterTabMode>('ALL');
   const [sortMode, setSortMode] = useState<SortMode>('CRITICAL_FIRST');
@@ -329,12 +407,20 @@ export const UnitIncidentsFeed: React.FC = () => {
 
   const [actionSuccessToast, setActionSuccessToast] = useState<string | null>(null);
   const [selectedDetailIncident, setSelectedDetailIncident] = useState<ReportItem | null>(null);
+  const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
+  const [respondingRequestId, setRespondingRequestId] = useState<string | null>(null);
 
   const [evidenceModalIncident, setEvidenceModalIncident] = useState<ReportItem | null>(null);
   const [evidenceMap, setEvidenceMap] = useState<Record<string, EvidenceMediaItem[]>>({});
   const [selectedEvidenceSlot, setSelectedEvidenceSlot] = useState<number>(0);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [lightboxTitle, setLightboxTitle] = useState<string>('Field Incident Photographic Evidence');
+
+  const [pendingEvidenceDataUrl, setPendingEvidenceDataUrl] = useState<string>('');
+  const [pendingEvidenceCaption, setPendingEvidenceCaption] = useState<string>('');
+  const [isCompressingUpload, setIsCompressingUpload] = useState<boolean>(false);
+  const [isUploadingEvidence, setIsUploadingEvidence] = useState<boolean>(false);
+  const galleryFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setActionSuccessToast(msg);
@@ -386,9 +472,13 @@ export const UnitIncidentsFeed: React.FC = () => {
 
   const loadIncidents = useCallback(async () => {
     try {
-      const data = await getAgencyReports(activeAgencyUnit);
+      const [data, requestsData] = await Promise.all([
+        getAgencyReports(activeAgencyUnit),
+        getDispatchRequests().catch(() => [] as DispatchRequestRecord[])
+      ]);
       const reportList = Array.isArray(data) ? data : [];
       setIncidents(reportList);
+      setDispatchRequests(Array.isArray(requestsData) ? requestsData : []);
       await Promise.all(reportList.slice(0, 20).map((inc) => refreshEvidencesForIncident(inc)));
     } catch (err) {
       console.error('Failed to load agency incident dispatches:', err);
@@ -406,6 +496,113 @@ export const UnitIncidentsFeed: React.FC = () => {
   useEffect(() => {
     void loadIncidents();
   }, [loadIncidents]);
+
+  useReportEventBus(() => {
+    void loadIncidents();
+  });
+
+  const findActiveDeployRequest = useCallback(
+    (inc: ReportItem): DispatchRequestRecord | null => {
+      const candidates = dispatchRequests.filter((req) => {
+        if (req.status !== 'DEPLOY') return false;
+        const idMatch = Boolean(req.incidentId) && req.incidentId === inc.id;
+        const codeMatch =
+          Boolean(req.incidentCode) &&
+          Boolean(inc.referenceCode) &&
+          req.incidentCode.toLowerCase() === inc.referenceCode.toLowerCase();
+        return idMatch || codeMatch;
+      });
+      if (candidates.length === 0) return null;
+      const unitExact = candidates.find((req) => {
+        const rawTarget = req.targetUnit || req.originUnit || '';
+        return rawTarget ? normalizeAgencyUnit(rawTarget) === activeAgencyUnit : false;
+      });
+      return unitExact || candidates[0];
+    },
+    [dispatchRequests, activeAgencyUnit]
+  );
+
+  const handleMarkResponded = async (
+    inc: ReportItem,
+    req: DispatchRequestRecord,
+    e?: React.MouseEvent
+  ) => {
+    e?.stopPropagation();
+    setRespondingRequestId(req.id);
+    try {
+      const updated = await updateDispatchRequestStatus(
+        req.id,
+        'RESPONDED',
+        'Responder unit confirmed on-scene response.'
+      );
+      if (updated) {
+        showToast(`Marked ${inc.referenceCode} as Responded.`);
+        await loadIncidents();
+      } else {
+        showToast('Failed to mark incident as Responded.');
+      }
+    } catch {
+      showToast('Failed to mark incident as Responded.');
+    } finally {
+      setRespondingRequestId(null);
+    }
+  };
+
+  const handleGalleryFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsCompressingUpload(true);
+    try {
+      const compressed = await compressEvidenceImageFile(file);
+      setPendingEvidenceDataUrl(compressed);
+    } catch {
+      showToast('Unable to read selected photo.');
+    } finally {
+      setIsCompressingUpload(false);
+    }
+  };
+
+  const handleUploadGalleryEvidence = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!evidenceModalIncident) return;
+    if (!pendingEvidenceDataUrl) {
+      showToast('Choose an evidence photo first.');
+      return;
+    }
+    setIsUploadingEvidence(true);
+    try {
+      const nextSlot = (evidenceMap[evidenceModalIncident.id]?.length || 0) + 1;
+      await uploadReportEvidence(
+        evidenceModalIncident.id,
+        pendingEvidenceDataUrl,
+        pendingEvidenceCaption.trim() ||
+          `${activeAgencyUnit} Field Evidence #${nextSlot} (${evidenceModalIncident.referenceCode})`
+      );
+      setPendingEvidenceDataUrl('');
+      setPendingEvidenceCaption('');
+      if (galleryFileInputRef.current) {
+        galleryFileInputRef.current.value = '';
+      }
+      await refreshEvidencesForIncident(evidenceModalIncident);
+      setSelectedEvidenceSlot(Math.max(0, nextSlot - 1));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              type: 'EVIDENCE_UPLOADED',
+              id: evidenceModalIncident.id,
+              reportId: evidenceModalIncident.id
+            }
+          })
+        );
+      }
+      showToast(`Uploaded evidence #${nextSlot} for ${evidenceModalIncident.referenceCode}.`);
+    } catch {
+      showToast('Failed to upload evidence photo.');
+    } finally {
+      setIsUploadingEvidence(false);
+    }
+  };
 
   const agencyBadge = useMemo(() => {
     switch (activeAgencyUnit) {
@@ -454,7 +651,8 @@ export const UnitIncidentsFeed: React.FC = () => {
             category: inc.category,
             title: inc.title,
             description: inc.note,
-            allocatedUnitCode: inc.allocatedUnitCode
+            allocatedUnitCode: inc.allocatedUnitCode,
+            dispatchedUnits: inc.dispatchedUnits
           },
           activeAgencyUnit
         )
@@ -641,11 +839,18 @@ export const UnitIncidentsFeed: React.FC = () => {
     navigate(`/responder?expandMap=true&focusIncidentId=${encodeURIComponent(inc.id)}`);
   };
 
-  const openEvidenceModal = async (inc: ReportItem, e?: React.MouseEvent) => {
+  const openEvidenceModal = async (inc: ReportItem, e?: React.MouseEvent, triggerPicker = false) => {
     e?.stopPropagation();
     setEvidenceModalIncident(inc);
     setSelectedEvidenceSlot(0);
+    setPendingEvidenceDataUrl('');
+    setPendingEvidenceCaption('');
     await refreshEvidencesForIncident(inc);
+    if (triggerPicker) {
+      window.setTimeout(() => {
+        galleryFileInputRef.current?.click();
+      }, 150);
+    }
   };
 
   const currentModalEvidences = evidenceModalIncident
@@ -674,7 +879,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                 <span>{agencyBadge.label}</span>
               </span>
               <span className="px-2.5 py-1 rounded-lg bg-[#E9D9D0] border border-[#670626]/20 text-xs font-mono font-bold text-[#670626]">
-                View-Only Feed
+                Active Field Operations
               </span>
             </div>
             <h1 className="text-2xl md:text-3xl font-black text-[#670626] tracking-tight">
@@ -988,34 +1193,81 @@ export const UnitIncidentsFeed: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Right: Read-Only Dispatch Controls (Navigate, Responded badge, View Evidence) */}
+                {/* Right: Operational Dispatch Controls */}
                 <div
                   className="flex flex-wrap items-center gap-2 w-full xl:w-auto justify-end pt-3 xl:pt-0 border-t xl:border-t-0 border-[#670626]/12"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <ResponderButton
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={(e) => handleNavigateGpsToTraumaBoard(inc, e)}
-                    icon={<Navigation className="w-4 h-4" />}
-                    title="Open Live Map focused on this dispatch"
-                  >
-                    Navigate
-                  </ResponderButton>
+                  {(() => {
+                    const activeDeployReq = findActiveDeployRequest(inc);
+                    const closedOrRejected = isIncidentClosedOrRejected(inc);
+                    const nonIncident = isIncidentNonIncident(inc);
+                    const canOperate = !closedOrRejected && !nonIncident;
+                    return (
+                      <>
+                        <ResponderButton
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={(e) => handleNavigateGpsToTraumaBoard(inc, e)}
+                          icon={<Navigation className="w-4 h-4" />}
+                          title="Open Live Map focused on this dispatch"
+                        >
+                          Navigate
+                        </ResponderButton>
 
-                  {renderReadonlyRespondedBadge(inc)}
+                        {activeDeployReq ? (
+                          <ResponderButton
+                            type="button"
+                            variant="action-green"
+                            size="sm"
+                            isLoading={respondingRequestId === activeDeployReq.id}
+                            onClick={(e) => void handleMarkResponded(inc, activeDeployReq, e)}
+                            icon={<CheckCircle2 className="w-4 h-4" />}
+                          >
+                            Mark Responded
+                          </ResponderButton>
+                        ) : (
+                          renderReadonlyRespondedBadge(inc)
+                        )}
 
-                  <ResponderButton
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={(e) => void openEvidenceModal(inc, e)}
-                    icon={<Camera className="w-4 h-4" />}
-                    title="Open read-only evidence gallery"
-                  >
-                    View Evidence ({incEvidences.length}/40)
-                  </ResponderButton>
+                        {canOperate && incEvidences.length < MAX_EVIDENCE_SLOTS && (
+                          <ResponderButton
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            onClick={(e) => void openEvidenceModal(inc, e, true)}
+                            icon={<Upload className="w-4 h-4" />}
+                          >
+                            Add Evidence
+                          </ResponderButton>
+                        )}
+
+                        <ResponderButton
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={(e) => void openEvidenceModal(inc, e)}
+                          icon={<Camera className="w-4 h-4" />}
+                          title="Open evidence gallery"
+                        >
+                          Evidence ({incEvidences.length}/40)
+                        </ResponderButton>
+
+                        {canOperate && (
+                          <ResponderButton
+                            type="button"
+                            variant="action-green"
+                            size="sm"
+                            onClick={() => setClosureTargetIncident(inc)}
+                            icon={<CheckCircle2 className="w-4 h-4" />}
+                          >
+                            Close / Evidence
+                          </ResponderButton>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             );
@@ -1089,28 +1341,75 @@ export const UnitIncidentsFeed: React.FC = () => {
                       className="p-4 text-right whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="flex items-center justify-end gap-1.5">
-                        <ResponderButton
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={(e) => handleNavigateGpsToTraumaBoard(inc, e)}
-                          icon={<Navigation className="w-3.5 h-3.5" />}
-                        >
-                          Navigate
-                        </ResponderButton>
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        {(() => {
+                          const activeDeployReq = findActiveDeployRequest(inc);
+                          const closedOrRejected = isIncidentClosedOrRejected(inc);
+                          const nonIncident = isIncidentNonIncident(inc);
+                          const canOperate = !closedOrRejected && !nonIncident;
+                          return (
+                            <>
+                              <ResponderButton
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                onClick={(e) => handleNavigateGpsToTraumaBoard(inc, e)}
+                                icon={<Navigation className="w-3.5 h-3.5" />}
+                              >
+                                Navigate
+                              </ResponderButton>
 
-                        {renderReadonlyRespondedBadge(inc, true)}
+                              {activeDeployReq ? (
+                                <ResponderButton
+                                  type="button"
+                                  variant="action-green"
+                                  size="xs"
+                                  isLoading={respondingRequestId === activeDeployReq.id}
+                                  onClick={(e) => void handleMarkResponded(inc, activeDeployReq, e)}
+                                  icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                                >
+                                  Mark Responded
+                                </ResponderButton>
+                              ) : (
+                                renderReadonlyRespondedBadge(inc, true)
+                              )}
 
-                        <ResponderButton
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={(e) => void openEvidenceModal(inc, e)}
-                          icon={<Camera className="w-3.5 h-3.5" />}
-                        >
-                          View Evidence
-                        </ResponderButton>
+                              {canOperate && incEvidences.length < MAX_EVIDENCE_SLOTS && (
+                                <ResponderButton
+                                  type="button"
+                                  variant="primary"
+                                  size="xs"
+                                  onClick={(e) => void openEvidenceModal(inc, e, true)}
+                                  icon={<Upload className="w-3.5 h-3.5" />}
+                                >
+                                  Add Evidence
+                                </ResponderButton>
+                              )}
+
+                              <ResponderButton
+                                type="button"
+                                variant="secondary"
+                                size="xs"
+                                onClick={(e) => void openEvidenceModal(inc, e)}
+                                icon={<Camera className="w-3.5 h-3.5" />}
+                              >
+                                Evidence
+                              </ResponderButton>
+
+                              {canOperate && (
+                                <ResponderButton
+                                  type="button"
+                                  variant="action-green"
+                                  size="xs"
+                                  onClick={() => setClosureTargetIncident(inc)}
+                                  icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                                >
+                                  Close / Evidence
+                                </ResponderButton>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                     </td>
                   </tr>
@@ -1201,10 +1500,45 @@ export const UnitIncidentsFeed: React.FC = () => {
                     Navigate
                   </ResponderButton>
 
-                  {renderReadonlyRespondedBadge(selectedDetailIncident)}
+                  {(() => {
+                    const activeDeployReq = findActiveDeployRequest(selectedDetailIncident);
+                    return activeDeployReq ? (
+                      <ResponderButton
+                        type="button"
+                        variant="action-green"
+                        size="sm"
+                        isLoading={respondingRequestId === activeDeployReq.id}
+                        onClick={() => void handleMarkResponded(selectedDetailIncident, activeDeployReq)}
+                        icon={<CheckCircle2 className="w-4 h-4" />}
+                      >
+                        Mark Responded
+                      </ResponderButton>
+                    ) : (
+                      renderReadonlyRespondedBadge(selectedDetailIncident)
+                    );
+                  })()}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {!detailIsClosedOrResolved &&
+                    !isIncidentClosedOrRejected(selectedDetailIncident) &&
+                    !isIncidentNonIncident(selectedDetailIncident) &&
+                    (evidenceMap[selectedDetailIncident.id] || []).length < MAX_EVIDENCE_SLOTS && (
+                      <ResponderButton
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        onClick={() => {
+                          const target = selectedDetailIncident;
+                          setSelectedDetailIncident(null);
+                          void openEvidenceModal(target, undefined, true);
+                        }}
+                        icon={<Upload className="w-4 h-4" />}
+                      >
+                        Add Evidence
+                      </ResponderButton>
+                    )}
+
                   <ResponderButton
                     type="button"
                     variant="secondary"
@@ -1216,8 +1550,26 @@ export const UnitIncidentsFeed: React.FC = () => {
                     }}
                     icon={<Camera className="w-4 h-4" />}
                   >
-                    View Evidence ({(evidenceMap[selectedDetailIncident.id] || []).length}/40)
+                    Evidence ({(evidenceMap[selectedDetailIncident.id] || []).length}/40)
                   </ResponderButton>
+
+                  {!detailIsClosedOrResolved &&
+                    !isIncidentClosedOrRejected(selectedDetailIncident) &&
+                    !isIncidentNonIncident(selectedDetailIncident) && (
+                      <ResponderButton
+                        type="button"
+                        variant="action-green"
+                        size="sm"
+                        onClick={() => {
+                          const target = selectedDetailIncident;
+                          setSelectedDetailIncident(null);
+                          setClosureTargetIncident(target);
+                        }}
+                        icon={<CheckCircle2 className="w-4 h-4" />}
+                      >
+                        Close / Evidence
+                      </ResponderButton>
+                    )}
                 </div>
               </div>
             }
@@ -1348,156 +1700,275 @@ export const UnitIncidentsFeed: React.FC = () => {
         );
       })()}
 
-      {/* Read-Only 40-Slot Timestamped Evidence Gallery Modal */}
-      {evidenceModalIncident && (
-        <DefaultFloatingModalCard
-          isOpen={evidenceModalIncident !== null}
-          onClose={() => setEvidenceModalIncident(null)}
-          title={`Evidence — ${evidenceModalIncident.referenceCode}`}
-          subtitle={`${currentModalEvidences.length} / ${MAX_EVIDENCE_SLOTS} items · Read-Only`}
-          size="4xl"
-          footer={
-            <div className="flex flex-wrap items-center justify-between w-full gap-2">
-              <div className="text-sm font-mono text-[#5C313E]">
-                <strong className="text-[#670626]">
-                  {currentModalEvidences.length} / {MAX_EVIDENCE_SLOTS}
-                </strong>{' '}
-                · Read-Only
+      {/* Operational 40-Slot Timestamped Evidence Gallery Modal */}
+      {evidenceModalIncident && (() => {
+        const canUploadToGallery =
+          !isIncidentClosedOrRejected(evidenceModalIncident) &&
+          !isIncidentNonIncident(evidenceModalIncident) &&
+          currentModalEvidences.length < MAX_EVIDENCE_SLOTS;
+
+        return (
+          <DefaultFloatingModalCard
+            isOpen={evidenceModalIncident !== null}
+            onClose={() => {
+              setEvidenceModalIncident(null);
+              setPendingEvidenceDataUrl('');
+              setPendingEvidenceCaption('');
+            }}
+            title={`Evidence — ${evidenceModalIncident.referenceCode}`}
+            subtitle={`${currentModalEvidences.length} / ${MAX_EVIDENCE_SLOTS} items · ${
+              canUploadToGallery ? 'Active Evidence Gallery' : 'Archived Gallery'
+            }`}
+            size="4xl"
+            footer={
+              <div className="flex flex-wrap items-center justify-between w-full gap-2">
+                <div className="text-sm font-mono text-[#5C313E]">
+                  <strong className="text-[#670626]">
+                    {currentModalEvidences.length} / {MAX_EVIDENCE_SLOTS}
+                  </strong>{' '}
+                  · {canUploadToGallery ? 'Live Upload Enabled' : 'Gallery Locked'}
+                </div>
+                <div className="flex items-center gap-2">
+                  {canUploadToGallery && (
+                    <ResponderButton
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      onClick={() => galleryFileInputRef.current?.click()}
+                      icon={<Plus className="w-4 h-4" />}
+                    >
+                      Add Evidence
+                    </ResponderButton>
+                  )}
+                  <ResponderButton
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setEvidenceModalIncident(null);
+                      setPendingEvidenceDataUrl('');
+                      setPendingEvidenceCaption('');
+                    }}
+                  >
+                    Close
+                  </ResponderButton>
+                </div>
               </div>
-              <ResponderButton
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setEvidenceModalIncident(null)}
-              >
-                Close
-              </ResponderButton>
-            </div>
-          }
-        >
-          <div className="flex flex-col gap-4">
-            {activeEvidenceItem ? (
-              <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#670626]/15 pb-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="px-3 py-0.5 rounded-lg bg-[#670626] text-[#F7F1EA] font-mono text-sm font-black">
-                      #{activeEvidenceItem.slotIndex}/{MAX_EVIDENCE_SLOTS}
+            }
+          >
+            <div className="flex flex-col gap-4">
+              {canUploadToGallery && (
+                <form
+                  onSubmit={(e) => void handleUploadGalleryEvidence(e)}
+                  className="p-4 rounded-xl bg-[#F7F1EA] border border-[#670626]/20 flex flex-col gap-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-mono font-black uppercase text-[#670626] inline-flex items-center gap-1.5">
+                      <Upload className="w-3.5 h-3.5 text-[#A83B4D]" />
+                      <span>Add Field Evidence Photo</span>
                     </span>
-                    <span className="text-sm font-mono font-bold text-[#2B010E]">
-                      {activeEvidenceItem.caption}
+                    <span className="text-xs font-mono text-[#5C313E]">
+                      Slot #{currentModalEvidences.length + 1} of {MAX_EVIDENCE_SLOTS}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="px-3 py-1 rounded-lg bg-emerald-100 border border-emerald-700/30 text-emerald-900 font-mono text-xs font-black inline-flex items-center gap-1.5">
-                      <Clock className="w-3.5 h-3.5 text-emerald-700" />
-                      <span>{activeEvidenceItem.capturedAtFormatted}</span>
-                    </span>
-                    {activeEvidenceItem.mediaType === 'image' && (
-                      <button
-                        type="button"
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+                    <div className="md:col-span-5">
+                      <input
+                        ref={galleryFileInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => void handleGalleryFileSelect(e)}
+                        className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3 py-2 text-xs font-mono text-[#2B010E] file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:bg-[#670626] file:text-[#F7F1EA] file:font-bold cursor-pointer"
+                      />
+                    </div>
+                    <div className="md:col-span-4">
+                      <input
+                        type="text"
+                        value={pendingEvidenceCaption}
+                        onChange={(e) => setPendingEvidenceCaption(e.target.value)}
+                        placeholder="Caption (optional)..."
+                        className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3 py-2 text-xs font-mono text-[#2B010E] placeholder-[#A83B4D]/75 focus:outline-none focus:border-[#670626]"
+                      />
+                    </div>
+                    <div className="md:col-span-3 flex justify-end">
+                      <ResponderButton
+                        type="submit"
+                        variant="action-green"
+                        size="sm"
+                        fullWidth
+                        isLoading={isUploadingEvidence}
+                        disabled={!pendingEvidenceDataUrl || isCompressingUpload}
+                        icon={<Upload className="w-4 h-4" />}
+                      >
+                        {isCompressingUpload ? 'Compressing...' : 'Upload Photo'}
+                      </ResponderButton>
+                    </div>
+                  </div>
+                  {pendingEvidenceDataUrl && (
+                    <div className="flex items-center gap-3 pt-1">
+                      <img
+                        src={pendingEvidenceDataUrl}
+                        alt="Pending evidence preview"
+                        className="w-16 h-16 rounded-lg object-cover border border-[#670626]/30"
+                      />
+                      <span className="text-xs font-mono text-emerald-800 font-bold">
+                        Photo ready for upload to Slot #{currentModalEvidences.length + 1}.
+                      </span>
+                    </div>
+                  )}
+                </form>
+              )}
+
+              {activeEvidenceItem ? (
+                <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#670626]/15 pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="px-3 py-0.5 rounded-lg bg-[#670626] text-[#F7F1EA] font-mono text-sm font-black">
+                        #{activeEvidenceItem.slotIndex}/{MAX_EVIDENCE_SLOTS}
+                      </span>
+                      <span className="text-sm font-mono font-bold text-[#2B010E]">
+                        {activeEvidenceItem.caption}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-3 py-1 rounded-lg bg-emerald-100 border border-emerald-700/30 text-emerald-900 font-mono text-xs font-black inline-flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-emerald-700" />
+                        <span>{activeEvidenceItem.capturedAtFormatted}</span>
+                      </span>
+                      {activeEvidenceItem.mediaType === 'image' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLightboxTitle(
+                              `${evidenceModalIncident.referenceCode} · #${activeEvidenceItem.slotIndex}/40 (${activeEvidenceItem.capturedAtFormatted})`
+                            );
+                            setLightboxImageUrl(activeEvidenceItem.url);
+                          }}
+                          className="px-3 py-1 rounded-lg bg-[#F7F1EA] hover:bg-white text-[#670626] border border-[#670626]/25 font-mono text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Zoom</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="w-full max-h-[340px] flex items-center justify-center overflow-hidden rounded-xl bg-[#4A041A]/10 border border-[#670626]/15 p-2">
+                    {activeEvidenceItem.mediaType === 'video' ? (
+                      <AuthenticatedVideo
+                        src={activeEvidenceItem.url}
+                        controls
+                        className="max-h-[320px] rounded object-contain"
+                      />
+                    ) : (
+                      <AuthenticatedImage
+                        src={activeEvidenceItem.url}
+                        alt={activeEvidenceItem.caption}
                         onClick={() => {
                           setLightboxTitle(
                             `${evidenceModalIncident.referenceCode} · #${activeEvidenceItem.slotIndex}/40 (${activeEvidenceItem.capturedAtFormatted})`
                           );
                           setLightboxImageUrl(activeEvidenceItem.url);
                         }}
-                        className="px-3 py-1 rounded-lg bg-[#F7F1EA] hover:bg-white text-[#670626] border border-[#670626]/25 font-mono text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>Zoom</span>
-                      </button>
+                        className="max-h-[320px] rounded object-contain cursor-pointer"
+                      />
                     )}
                   </div>
                 </div>
+              ) : (
+                <div className="p-8 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 text-center font-mono text-sm text-[#5C313E]">
+                  No evidence attached.
+                </div>
+              )}
 
-                <div className="w-full max-h-[340px] flex items-center justify-center overflow-hidden rounded-xl bg-[#4A041A]/10 border border-[#670626]/15 p-2">
-                  {activeEvidenceItem.mediaType === 'video' ? (
-                    <AuthenticatedVideo
-                      src={activeEvidenceItem.url}
-                      controls
-                      className="max-h-[320px] rounded object-contain"
-                    />
-                  ) : (
-                    <AuthenticatedImage
-                      src={activeEvidenceItem.url}
-                      alt={activeEvidenceItem.caption}
-                      onClick={() => {
-                        setLightboxTitle(
-                          `${evidenceModalIncident.referenceCode} · #${activeEvidenceItem.slotIndex}/40 (${activeEvidenceItem.capturedAtFormatted})`
-                        );
-                        setLightboxImageUrl(activeEvidenceItem.url);
-                      }}
-                      className="max-h-[320px] rounded object-contain cursor-pointer"
-                    />
-                  )}
+              <div>
+                <div className="flex items-center justify-between mb-2 font-mono text-sm">
+                  <span className="text-[#670626] font-bold">
+                    Evidence Slots (1–40)
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-2 max-h-60 overflow-y-auto p-2.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
+                  {Array.from({ length: MAX_EVIDENCE_SLOTS }).map((_, idx) => {
+                    const item = currentModalEvidences[idx];
+                    const isCurrent = idx === selectedEvidenceSlot && Boolean(item);
+
+                    if (!item) {
+                      return canUploadToGallery ? (
+                        <button
+                          key={`slot-${idx + 1}`}
+                          type="button"
+                          onClick={() => galleryFileInputRef.current?.click()}
+                          className="relative h-20 rounded-xl border border-dashed border-[#670626]/30 bg-[#F7F1EA]/70 hover:bg-[#F7F1EA] hover:border-[#670626] text-[#670626] font-mono text-xs flex flex-col items-center justify-center cursor-pointer transition-colors"
+                          title={`Add evidence to Slot #${idx + 1}`}
+                        >
+                          <Plus className="w-3.5 h-3.5 text-[#A83B4D]" />
+                          <span className="font-bold">#{idx + 1}</span>
+                        </button>
+                      ) : (
+                        <div
+                          key={`slot-${idx + 1}`}
+                          aria-readonly="true"
+                          className="relative h-20 rounded-xl border border-[#670626]/15 bg-[#F7F1EA]/55 text-[#7A4E59] font-mono text-xs flex flex-col items-center justify-center select-none cursor-default"
+                          title={`Empty Slot #${idx + 1}`}
+                        >
+                          <span className="font-bold">#{idx + 1}</span>
+                          <span className="text-[10px] opacity-80">Empty</span>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <button
+                        key={`slot-${idx + 1}`}
+                        type="button"
+                        onClick={() => setSelectedEvidenceSlot(idx)}
+                        className={`relative h-20 rounded-xl border font-mono text-xs flex flex-col items-center justify-center overflow-hidden transition-all cursor-pointer ${
+                          isCurrent
+                            ? 'border-2 border-[#670626] ring-2 ring-[#A83B4D]/35 bg-[#F7F1EA]'
+                            : 'border-emerald-700/45 bg-[#F7F1EA] hover:border-[#670626]'
+                        }`}
+                        title={`#${idx + 1}: ${item.capturedAtFormatted}`}
+                      >
+                        {item.mediaType === 'video' ? (
+                          <Video className="w-4 h-4 text-[#670626] mb-0.5" />
+                        ) : (
+                          <AuthenticatedImage
+                            src={item.url}
+                            alt={`Slot ${idx + 1}`}
+                            className="absolute inset-0 w-full h-full object-cover opacity-75"
+                          />
+                        )}
+                        <span className="relative z-10 px-1.5 py-0.5 rounded bg-[#670626] text-[#F7F1EA] font-black text-xs">
+                          #{idx + 1}
+                        </span>
+                        <span className="relative z-10 px-1 bg-[#F7F1EA]/90 text-xs text-[#2B010E] font-bold truncate max-w-full">
+                          {item.capturedAtFormatted.split(' ').slice(1).join(' ')}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            ) : (
-              <div className="p-8 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 text-center font-mono text-sm text-[#5C313E]">
-                No evidence attached.
-              </div>
-            )}
-
-            <div>
-              <div className="flex items-center justify-between mb-2 font-mono text-sm">
-                <span className="text-[#670626] font-bold">
-                  Evidence Slots (1–40)
-                </span>
-              </div>
-              <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-2 max-h-60 overflow-y-auto p-2.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15">
-                {Array.from({ length: MAX_EVIDENCE_SLOTS }).map((_, idx) => {
-                  const item = currentModalEvidences[idx];
-                  const isCurrent = idx === selectedEvidenceSlot && Boolean(item);
-
-                  if (!item) {
-                    return (
-                      <div
-                        key={`slot-${idx + 1}`}
-                        aria-readonly="true"
-                        className="relative h-20 rounded-xl border border-[#670626]/15 bg-[#F7F1EA]/55 text-[#7A4E59] font-mono text-xs flex flex-col items-center justify-center select-none cursor-default"
-                        title={`Empty Slot #${idx + 1}`}
-                      >
-                        <span className="font-bold">#{idx + 1}</span>
-                        <span className="text-[10px] opacity-80">Empty</span>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <button
-                      key={`slot-${idx + 1}`}
-                      type="button"
-                      onClick={() => setSelectedEvidenceSlot(idx)}
-                      className={`relative h-20 rounded-xl border font-mono text-xs flex flex-col items-center justify-center overflow-hidden transition-all cursor-pointer ${
-                        isCurrent
-                          ? 'border-2 border-[#670626] ring-2 ring-[#A83B4D]/35 bg-[#F7F1EA]'
-                          : 'border-emerald-700/45 bg-[#F7F1EA] hover:border-[#670626]'
-                      }`}
-                      title={`#${idx + 1}: ${item.capturedAtFormatted}`}
-                    >
-                      {item.mediaType === 'video' ? (
-                        <Video className="w-4 h-4 text-[#670626] mb-0.5" />
-                      ) : (
-                        <AuthenticatedImage
-                          src={item.url}
-                          alt={`Slot ${idx + 1}`}
-                          className="absolute inset-0 w-full h-full object-cover opacity-75"
-                        />
-                      )}
-                      <span className="relative z-10 px-1.5 py-0.5 rounded bg-[#670626] text-[#F7F1EA] font-black text-xs">
-                        #{idx + 1}
-                      </span>
-                      <span className="relative z-10 px-1 bg-[#F7F1EA]/90 text-xs text-[#2B010E] font-bold truncate max-w-full">
-                        {item.capturedAtFormatted.split(' ').slice(1).join(' ')}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
             </div>
-          </div>
-        </DefaultFloatingModalCard>
-      )}
+          </DefaultFloatingModalCard>
+        );
+      })()}
+
+      {/* Responder Closure Evidence Modal */}
+      <ResponderClosureEvidenceModal
+        isOpen={closureTargetIncident !== null}
+        onClose={() => setClosureTargetIncident(null)}
+        incident={closureTargetIncident}
+        responderUnit={activeAgencyUnit}
+        onSubmitted={(result: ClosureEvidenceSubmissionResult) => {
+          showToast(
+            result.message ||
+              `Updated ${closureTargetIncident?.referenceCode || 'incident'} (${result.reportStatus})`
+          );
+          setClosureTargetIncident(null);
+          void loadIncidents();
+        }}
+      />
 
       {/* High-Resolution Zoom Lightbox Modal */}
       <ImageLightboxModal

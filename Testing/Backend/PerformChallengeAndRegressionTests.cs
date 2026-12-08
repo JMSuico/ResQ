@@ -1,4 +1,4 @@
-// [Layer: Testing/Backend]
+﻿// [Layer: Testing/Backend]
 // Responsibility: Wave 3 Perform-Challenge & Regression tests covering Biometric Encryption/Decryption & Layer 4 Cosine,
 // 5-Min Timing Sync & Layer 3 / poseSamples support, Admin Investigation Status Strategy/Controller/Audit,
 // Coordinate-to-Address Beacon Sync, XSS/Truncation Guards, Visibility Scope Isolation, and Manual-Only Responder Approval.
@@ -1329,6 +1329,453 @@ public class PerformChallengeAndRegressionTests
                 Directory.Delete(tempDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public async Task ReportRepository_GetVisibleToResponderAsync_IncludesMultiUnitDeployedIncidentsAndExcludesWarningRecords()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.vis@resqtrack.gov.ph");
+        DutyUnit pnpUnit = await SeedDutyUnitAsync(db, "PNP-01", "PNP Patrol Unit 1", ResponderUnitType.PNP);
+        DutyUnit rhuUnit = await SeedDutyUnitAsync(db, "RHU-01", "RHU Ambulance Unit 1", ResponderUnitType.RHU);
+
+        var deployedReport = new Report
+        {
+            ReferenceCode = "RESQ-VIS-001",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Multi-unit highway collision",
+            Note = "Two vehicles blocking lane",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Allocated,
+            AllocatedUnitId = pnpUnit.Id,
+            AllocatedUnitCode = pnpUnit.UnitCode,
+            VisibilityScope = ResponderVisibilityScope.PnpOnly,
+            Latitude = 8.5142,
+            Longitude = 123.2855,
+            LocationLabel = "G77M+VMP, Katipunan"
+        };
+        var warningReport = new Report
+        {
+            ReferenceCode = "WRN-20261208-ABCD",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Warning: Non-Incident Image Detected",
+            Note = "Selfie blocked before dispatch",
+            Category = IncidentCategory.CrimeOrSecurity,
+            Severity = IncidentSeverity.Low,
+            Status = ReportStatus.Rejected,
+            PointerIconType = "non-incident",
+            VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly,
+            Latitude = 0,
+            Longitude = 0,
+            LocationLabel = "Pre-Submit AI Triage Guard"
+        };
+        db.Reports.AddRange(deployedReport, warningReport);
+        db.DispatchRequests.Add(new DispatchRequestRecord
+        {
+            RequestCode = "DSP-VIS-RHU1",
+            Direction = "ADMIN_DEPLOY",
+            TargetUnit = "RHU",
+            OriginUnit = "LDRRMO",
+            Title = deployedReport.Title,
+            Description = deployedReport.Note,
+            Severity = "High",
+            Status = "DEPLOY",
+            LocationLabel = deployedReport.LocationLabel,
+            Latitude = deployedReport.Latitude,
+            Longitude = deployedReport.Longitude,
+            RequestedByName = "LDRRMO Admin",
+            IncidentId = deployedReport.Id,
+            AllocatedUnitId = rhuUnit.Id
+        });
+        await db.SaveChangesAsync();
+
+        var repo = new ReportRepository(db);
+        List<Report> rhuVisible = await repo.GetVisibleToResponderAsync(ResponderUnitType.RHU, CancellationToken.None);
+        List<Report> pnpVisible = await repo.GetVisibleToResponderAsync(ResponderUnitType.PNP, CancellationToken.None);
+        List<Report> civilianVisible = await repo.GetVisibleToCivilianAsync(civilian.Id, CancellationToken.None);
+
+        Assert.Contains(rhuVisible, r => r.Id == deployedReport.Id);
+        Assert.DoesNotContain(rhuVisible, r => r.Id == warningReport.Id || r.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase));
+
+        Assert.Contains(pnpVisible, r => r.Id == deployedReport.Id);
+        Assert.DoesNotContain(pnpVisible, r => r.Id == warningReport.Id || r.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase));
+
+        Assert.Contains(civilianVisible, r => r.Id == warningReport.Id);
+    }
+
+    [Fact]
+    public async Task TriageService_ModifyDeployAsync_SupportsThreeAgenciesWithin50CharLimitAndRejectsLdrrmo()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.3ag@resqtrack.gov.ph");
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.3ag@resqtrack.gov.ph");
+        DutyUnit rhuUnit = await SeedDutyUnitAsync(db, "RHU-3AG-1", "RHU Medic Unit", ResponderUnitType.RHU);
+        DutyUnit fireUnit = await SeedDutyUnitAsync(db, "FIRE-3AG-1", "BFP Fire Truck", ResponderUnitType.FIRE);
+        DutyUnit pnpUnit = await SeedDutyUnitAsync(db, "PNP-3AG-1", "PNP Patrol Unit", ResponderUnitType.PNP);
+        DutyUnit ldrrmoUnit = await SeedDutyUnitAsync(db, "LDRRMO-HQ-1", "LDRRMO Command Desk", ResponderUnitType.LDRRMO);
+        Report report = await SeedVerifiedReportAsync(db, civilian, "RESQ-3AG-001");
+
+        TriageService triageService = CreateTriageService(db);
+
+        var (addSuccess, addNotFound, addError, addResult) = await triageService.ModifyDeployAsync(
+            report.Id,
+            admin.Id,
+            new ModifyDeployRequest(
+                AddUnitIds: [rhuUnit.Id, fireUnit.Id, pnpUnit.Id],
+                Reason: "Flaming vehicle requires Fire + Medic + Police"),
+            CancellationToken.None);
+
+        Assert.True(addSuccess, addError);
+        Assert.False(addNotFound);
+        Assert.NotNull(addResult);
+        Assert.Equal(3, addResult!.ActiveDispatchedUnits.Count);
+
+        Report persistedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.NotNull(persistedReport.RecommendedAgencyUnit);
+        Assert.True(persistedReport.RecommendedAgencyUnit!.Length <= 50);
+        Assert.Equal("Joint Dispatch: RHU + FIRE + PNP", persistedReport.RecommendedAgencyUnit);
+        Assert.Equal(ResponderVisibilityScope.AllResponders, persistedReport.VisibilityScope);
+
+        var (ldrrmoSuccess, _, ldrrmoError, _) = await triageService.ModifyDeployAsync(
+            report.Id,
+            admin.Id,
+            new ModifyDeployRequest(
+                AddUnitIds: [ldrrmoUnit.Id],
+                Reason: "Attempt invalid command unit deployment"),
+            CancellationToken.None);
+
+        Assert.False(ldrrmoSuccess);
+        Assert.Contains("LDRRMO", ldrrmoError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RespondersServiceAndAutoDispatch_NeverExposeOrDeployLdrrmoAndSupportMultiAgencyTags()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.multi.tag@resqtrack.gov.ph");
+        await SeedDutyUnitAsync(db, "RHU-TAG-1", "RHU Ambulance", ResponderUnitType.RHU, DutyStatus.OnDuty, 8.5141, 123.2851);
+        await SeedDutyUnitAsync(db, "FIRE-TAG-1", "BFP Fire Engine", ResponderUnitType.FIRE, DutyStatus.OnDuty, 8.5142, 123.2852);
+        await SeedDutyUnitAsync(db, "PNP-TAG-1", "PNP Patrol", ResponderUnitType.PNP, DutyStatus.OnDuty, 8.5143, 123.2853);
+        await SeedDutyUnitAsync(db, "LDRRMO-HQ-ONLY", "LDRRMO Command Center", ResponderUnitType.LDRRMO, DutyStatus.OnDuty, 8.5144, 123.2854);
+        Report report = await SeedVerifiedReportAsync(db, civilian, "RESQ-MULTITAG-1");
+
+        var respondersService = new RespondersService(
+            new DutyUnitRepository(db),
+            new IncidentFixtureRepository(db),
+            new AuditLogRepository(db),
+            db);
+
+        List<DutyUnitResponse> roster = await respondersService.GetRosterAsync(null, CancellationToken.None);
+        Assert.Equal(3, roster.Count);
+        Assert.DoesNotContain(roster, u => u.Agency == ResponderUnitType.LDRRMO);
+        Assert.Contains(roster, u => u.Agency == ResponderUnitType.RHU);
+        Assert.Contains(roster, u => u.Agency == ResponderUnitType.FIRE);
+        Assert.Contains(roster, u => u.Agency == ResponderUnitType.PNP);
+
+        var strategy = new ClaudeAutoDispatchResponderStrategy(db);
+        StandbyAutoDispatchResult dispatchResult = await strategy.SelectAndDispatchOptimalUnitAsync(
+            new StandbyAutoDispatchRequest(
+                IncidentId: 1,
+                IncidentLat: report.Latitude,
+                IncidentLng: report.Longitude,
+                IncidentType: IncidentCategory.StructuralFire.ToString(),
+                Severity: IncidentSeverity.Critical.ToString(),
+                ApplyDispatch: true,
+                TargetReportId: report.Id,
+                RequestedAgencies: ["FIRE", "RHU", "PNP", "LDRRMO"]),
+            CancellationToken.None);
+
+        Assert.True(dispatchResult.Success);
+        Assert.NotNull(dispatchResult.DispatchedUnits);
+        Assert.DoesNotContain(dispatchResult.DispatchedUnits!, u => string.Equals(u.AgencyType, "LDRRMO", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(dispatchResult.DispatchedUnits!, u => string.Equals(u.AgencyType, "FIRE", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(dispatchResult.DispatchedUnits!, u => string.Equals(u.AgencyType, "RHU", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(dispatchResult.DispatchedUnits!, u => string.Equals(u.AgencyType, "PNP", StringComparison.OrdinalIgnoreCase));
+
+        ReportService reportService = CreateReportService(
+            db,
+            visionStrategy: new FlamingCarMultiAgencyVisionStrategy());
+        string tempDir = Path.Combine(Path.GetTempPath(), $"resq_flamingcar_{Guid.NewGuid():N}");
+        try
+        {
+            ReportResponse created = await reportService.CreateReportAsync(
+                civilian.Id,
+                new CreateReportRequest(
+                    Title: "Flaming vehicle beside highway store",
+                    Note: "Car engulfed in flames with injured driver",
+                    Category: IncidentCategory.StructuralFire,
+                    Severity: IncidentSeverity.Critical,
+                    Latitude: 8.5145,
+                    Longitude: 123.2856,
+                    GpsAccuracyMeters: 4.5,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: false,
+                    LocationLabel: "G77M+R64, Katipunan",
+                    ImageDataUrl: TinyPngDataUrl),
+                tempDir);
+
+            Assert.Equal(ResponderVisibilityScope.AllResponders, created.VisibilityScope);
+            Assert.NotNull(created.InvolvedAgencies);
+            Assert.Contains("FIRE", created.InvolvedAgencies!);
+            Assert.Contains("RHU", created.InvolvedAgencies!);
+            Assert.Contains("PNP", created.InvolvedAgencies!);
+            Assert.DoesNotContain("LDRRMO", created.InvolvedAgencies!);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DualStageIncidentSceneAiStrategy_BlurryProceedsToManualReviewWhileSelfieTriggersNonIncidentRejection()
+    {
+        var blurryStrategy = new DualStageIncidentSceneAiStrategy(
+            new StubRoboflowDetectionStrategy("non-accident", 0.42, true),
+            new StubClaudeVisionStrategy(
+                new ClaudeIncidentVisionResult(
+                    ModelUsed: "claude-sonnet-4-6",
+                    IsGenuineIncident: false,
+                    DetectedCategory: "NonIncident",
+                    RecommendedSeverity: "Medium",
+                    PointerIconType: "alert",
+                    SituationDescription: "Severe motion blur obscures road frame.",
+                    VisibleHazards: string.Empty,
+                    UncertaintyNotes: "Motion blur too high for automated decision.",
+                    RecommendedAgencyUnit: "RHU (Medic) + PNP",
+                    RanOnline: true,
+                    RecommendedAgencies: ["RHU", "PNP"],
+                    IsBlurryDetected: true)),
+            new ClaudeIncidentAutoApprovalStrategy());
+
+        IncidentImageAiAnalysisResponseDto blurryResult = await blurryStrategy.AnalyzeAsync(
+            new AnalyzeIncidentImageRequest(
+                ImageDataUrl: TinyPngDataUrl,
+                TitleHint: "Road collision",
+                NoteHint: "Blurry dashcam shot",
+                CategoryHint: "VehicularAccident",
+                IsBlurry: true),
+            CancellationToken.None);
+
+        Assert.True(blurryResult.IsBlurryImage);
+        Assert.False(blurryResult.IsNonIncidentRejection);
+        Assert.Equal(ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview, blurryResult.AiVerificationStatus);
+        Assert.False(blurryResult.AutoApproveEligible);
+
+        var selfieStrategy = new DualStageIncidentSceneAiStrategy(
+            new StubRoboflowDetectionStrategy("non-accident", 0.94, false),
+            new StubClaudeVisionStrategy(
+                new ClaudeIncidentVisionResult(
+                    ModelUsed: "claude-sonnet-4-6",
+                    IsGenuineIncident: false,
+                    DetectedCategory: "NonIncident",
+                    RecommendedSeverity: "Low",
+                    PointerIconType: "non-incident",
+                    SituationDescription: "Smiling selfie groupie indoors with peace signs.",
+                    VisibleHazards: string.Empty,
+                    UncertaintyNotes: string.Empty,
+                    RecommendedAgencyUnit: "LDRRMO Triage (Non-Incident)",
+                    RanOnline: true,
+                    RecommendedAgencies: [],
+                    IsBlurryDetected: false)),
+            new ClaudeIncidentAutoApprovalStrategy());
+
+        IncidentImageAiAnalysisResponseDto selfieResult = await selfieStrategy.AnalyzeAsync(
+            new AnalyzeIncidentImageRequest(
+                ImageDataUrl: TinyPngDataUrl,
+                TitleHint: "Test upload",
+                NoteHint: "Groupie selfie photo",
+                CategoryHint: null,
+                IsBlurry: false),
+            CancellationToken.None);
+
+        Assert.False(selfieResult.IsBlurryImage);
+        Assert.True(selfieResult.IsNonIncidentRejection);
+        Assert.Equal("non-incident", selfieResult.PointerIconType);
+        Assert.Empty(selfieResult.RecommendedAgencies ?? []);
+        Assert.False(string.IsNullOrWhiteSpace(selfieResult.NonIncidentReason));
+    }
+
+    [Fact]
+    public async Task AlertsController_SendNonIncidentWarning_HandlesAdminReportRejectionAndCivilianPreSubmitWarning()
+    {
+        using var db = CreateInMemoryDbContext();
+        User admin = await SeedUserAsync(db, UserRole.LDRRMO_Admin, ResponderUnitType.LDRRMO, "admin.warn@resqtrack.gov.ph");
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.warn1@resqtrack.gov.ph");
+        User otherCivilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.warn2@resqtrack.gov.ph");
+        DutyUnit pnpUnit = await SeedDutyUnitAsync(db, "PNP-WARN-1", "PNP Warn Unit", ResponderUnitType.PNP, DutyStatus.Dispatched);
+
+        var report = new Report
+        {
+            ReferenceCode = "RESQ-WARN-CASE1",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Uploaded selfie check",
+            Note = "Reported photo under review",
+            Category = IncidentCategory.CrimeOrSecurity,
+            Severity = IncidentSeverity.Low,
+            Status = ReportStatus.Allocated,
+            AllocatedUnitId = pnpUnit.Id,
+            AllocatedUnitCode = pnpUnit.UnitCode,
+            VisibilityScope = ResponderVisibilityScope.PnpOnly,
+            Latitude = 8.5142,
+            Longitude = 123.2855,
+            LocationLabel = "G77M+VMP, Katipunan"
+        };
+        db.Reports.Add(report);
+        db.DispatchRequests.Add(new DispatchRequestRecord
+        {
+            RequestCode = "DSP-WARN-001",
+            Direction = "ADMIN_DEPLOY",
+            TargetUnit = "PNP",
+            OriginUnit = "LDRRMO",
+            Title = report.Title,
+            Description = report.Note,
+            Severity = "Low",
+            Status = "DEPLOY",
+            LocationLabel = report.LocationLabel,
+            Latitude = report.Latitude,
+            Longitude = report.Longitude,
+            RequestedByName = admin.FullName,
+            IncidentId = report.Id,
+            AllocatedUnitId = pnpUnit.Id
+        });
+        db.AlertReadStates.Add(new AlertReadState
+        {
+            UserId = civilian.Id,
+            ReportId = report.Id,
+            IsRead = true,
+            ReadAt = DateTime.UtcNow.AddMinutes(-5)
+        });
+        await db.SaveChangesAsync();
+
+        var alertService = new AlertService(
+            new AlertRepository(db),
+            new ReportRepository(db),
+            new AuditLogRepository(db),
+            new UserRepository(db),
+            env: null,
+            db: db);
+        var controller = new AlertsController(alertService);
+
+        void SetCaller(User caller)
+        {
+            var httpContext = new DefaultHttpContext();
+            httpContext.Items["UserId"] = caller.Id;
+            httpContext.Items["UserRole"] = caller.Role;
+            httpContext.Items["UserUnit"] = caller.Unit;
+            controller.ControllerContext = new ControllerContext { HttpContext = httpContext };
+        }
+
+        // Case C: Civilian attempting to send warning against an existing report gets 403 Forbidden
+        SetCaller(civilian);
+        IActionResult forbiddenRes = await controller.SendNonIncidentWarningAsync(
+            new CivilianNonIncidentWarningRequest(ReportId: report.Id, Reason: "Selfie"),
+            CancellationToken.None);
+        ObjectResult forbiddenObj = Assert.IsType<ObjectResult>(forbiddenRes);
+        Assert.Equal(StatusCodes.Status403Forbidden, forbiddenObj.StatusCode);
+
+        // Case A: Admin issues non-incident warning on existing report -> rejects, closes, releases unit, resets unread alert
+        SetCaller(admin);
+        IActionResult adminOk = await controller.SendNonIncidentWarningAsync(
+            new CivilianNonIncidentWarningRequest(ReportId: report.Id, Reason: "Selfie image submitted"),
+            CancellationToken.None);
+        Assert.IsType<OkObjectResult>(adminOk);
+
+        Report rejectedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == report.Id);
+        Assert.Equal(ReportStatus.Rejected, rejectedReport.Status);
+        Assert.NotNull(rejectedReport.ClosedAt);
+        Assert.Equal("non-incident", rejectedReport.PointerIconType);
+
+        DispatchRequestRecord closedDispatch = await db.DispatchRequests.AsNoTracking().FirstAsync(d => d.IncidentId == report.Id);
+        Assert.Equal("CLOSED", closedDispatch.Status);
+
+        DutyUnit releasedUnit = await db.DutyUnits.AsNoTracking().FirstAsync(u => u.Id == pnpUnit.Id);
+        Assert.Equal(DutyStatus.OnDuty, releasedUnit.Status);
+
+        List<AlertResponse> civilianAlerts = await alertService.GetAlertsAsync(civilian.Id, CancellationToken.None);
+        AlertResponse warningAlert = Assert.Single(civilianAlerts, a => a.ReportId == report.Id);
+        Assert.True(warningAlert.IsNonIncidentWarning);
+        Assert.False(warningAlert.IsRead);
+
+        // Case B: Civilian pre-submit selfie block creates WRN- alert for owning civilian only, excluded from GetAllReportsAsync
+        SetCaller(civilian);
+        IActionResult preSubmitOk = await controller.SendNonIncidentWarningAsync(
+            new CivilianNonIncidentWarningRequest(ReportId: null, Reason: "Groupie photo blocked before submit"),
+            CancellationToken.None);
+        Assert.IsType<OkObjectResult>(preSubmitOk);
+
+        List<AlertResponse> updatedCivilianAlerts = await alertService.GetAlertsAsync(civilian.Id, CancellationToken.None);
+        Assert.Contains(updatedCivilianAlerts, a => a.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase) && a.IsNonIncidentWarning);
+
+        List<AlertResponse> otherAlerts = await alertService.GetAlertsAsync(otherCivilian.Id, CancellationToken.None);
+        Assert.DoesNotContain(otherAlerts, a => a.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase));
+
+        List<ReportResponse> mapReports = await CreateReportService(db).GetAllReportsAsync(CancellationToken.None);
+        Assert.DoesNotContain(mapReports, r => r.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private sealed class FlamingCarMultiAgencyVisionStrategy : IIncidentSceneAiAnalysisStrategy
+    {
+        public Task<IncidentImageAiAnalysisResponseDto> AnalyzeAsync(
+            AnalyzeIncidentImageRequest request,
+            CancellationToken ct = default) =>
+            Task.FromResult(new IncidentImageAiAnalysisResponseDto(
+                RoboflowModelId: "accident-and-non-accident-label-image-dataset/14",
+                RoboflowPrediction: "Accident",
+                RoboflowConfidence: 0.97,
+                RoboflowNeedsReview: false,
+                RoboflowAuthTransport: "Authorization: Bearer (header)",
+                ClaudeModelUsed: "claude-sonnet-4-6",
+                IsGenuineIncident: true,
+                DetectedCategory: "StructuralFire",
+                RecommendedSeverity: "Critical",
+                PointerIconType: "fire",
+                SituationDescription: "Flaming vehicle blocking intersection with injured occupant.",
+                VisibleHazards: "Active flames, smoke, traffic obstruction",
+                UncertaintyNotes: string.Empty,
+                VerificationStatus: "AI_AUTO_APPROVED",
+                RecommendedAgencyUnit: "Joint Dispatch: RHU + FIRE + PNP",
+                AutoApproveEligible: true,
+                AiVerificationStatus: "AI_AUTO_APPROVED",
+                ClaudeRanOnline: true,
+                RecommendedAgencies: ["FIRE", "RHU", "PNP"]));
+    }
+
+    private sealed class StubRoboflowDetectionStrategy(
+        string prediction,
+        double confidence,
+        bool needsReview) : IRoboflowAccidentDetectionStrategy
+    {
+        public Task<RoboflowAccidentDetectionResult> DetectAccidentAsync(
+            RoboflowAccidentDetectionInput input,
+            CancellationToken ct = default) =>
+            Task.FromResult(new RoboflowAccidentDetectionResult(
+                ModelId: "accident-and-non-accident-label-image-dataset/14",
+                Prediction: prediction,
+                Confidence: confidence,
+                NeedsReview: needsReview,
+                AuthTransport: "Authorization: Bearer (header)",
+                RawJson: "{}"));
+    }
+
+    private sealed class StubClaudeVisionStrategy(
+        ClaudeIncidentVisionResult result) : IClaudeIncidentVisionStrategy
+    {
+        public Task<ClaudeIncidentVisionResult> AnalyzeIncidentSceneAsync(
+            ClaudeIncidentVisionInput input,
+            CancellationToken ct = default) =>
+            Task.FromResult(result);
     }
 
     private sealed class AlwaysGenuineOnlineVisionStrategy : IIncidentSceneAiAnalysisStrategy

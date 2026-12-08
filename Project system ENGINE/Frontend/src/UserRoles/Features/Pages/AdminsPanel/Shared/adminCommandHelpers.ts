@@ -8,12 +8,14 @@ import {
   postStandbyAutoDispatch,
   postStandbyAutoApproveGovId,
   StandbyAutoDispatchRequestPayload,
+  StandbyAutoDispatchedUnitDto,
   StandbyCandidateScoreDto,
   StandbyAutoDispatchApiResponseDto,
   StandbyAutoApproveGovIdApiResponseDto
 } from '@/Endpoints/adminGovernanceApi';
 import { InvestigationStatus } from '@/Endpoints/reportsApi';
 import { DutyUnit } from '@/Endpoints/responderOpsApi';
+import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
 import {
   calculateHaversineDistanceKm,
   calculateDynamicEtaMinutes,
@@ -318,16 +320,22 @@ export interface RankedAvailableUnit {
   selectionReason: string;
 }
 
+export type StandbyAutoDispatchedUnit = StandbyAutoDispatchedUnitDto;
+
 export interface StandbyAutoDispatchOutput {
   providerUsed: string;
   tacticalAiReasoning: string;
   rankedUnits: RankedAvailableUnit[];
   selectedUnit: RankedAvailableUnit | null;
+  dispatchedUnits?: StandbyAutoDispatchedUnitDto[];
 }
 
 const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const matchesAgencyRequirement = (unitAgencyRaw: string, requiredAgencyRaw?: string): boolean => {
+  if (!isFieldResponderAgencyCode(unitAgencyRaw)) {
+    return false;
+  }
   const agencyUpper = (requiredAgencyRaw || '').trim().toUpperCase();
   const unitAgency = (unitAgencyRaw || '').trim().toUpperCase();
   if (!agencyUpper || !unitAgency) {
@@ -369,13 +377,7 @@ const matchesAgencyRequirement = (unitAgencyRaw: string, requiredAgencyRaw?: str
     unitAgency.includes('POLICE') ||
     unitAgency.includes('PNP') ||
     unitAgency.includes('SECURITY');
-  if (isPoliceReq && isPoliceUnit) {
-    return true;
-  }
-
-  const isLdrrmoReq = agencyUpper.includes('LDRRMO') || agencyUpper.includes('COMMAND');
-  const isLdrrmoUnit = unitAgency.includes('LDRRMO') || unitAgency.includes('COMMAND');
-  return isLdrrmoReq && isLdrrmoUnit;
+  return isPoliceReq && isPoliceUnit;
 };
 
 export const computeStandbyUnitRanking = (
@@ -387,13 +389,14 @@ export const computeStandbyUnitRanking = (
   const safeLat = typeof lat === 'number' && !isNaN(lat) && lat !== 0 ? lat : KATIPUNAN_BASE_COORDS.latitude;
   const safeLng = typeof lng === 'number' && !isNaN(lng) && lng !== 0 ? lng : KATIPUNAN_BASE_COORDS.longitude;
 
-  const activePool = roster.filter(
+  const fieldRoster = roster.filter((u) => isFieldResponderAgencyCode(u.agency));
+  const activePool = fieldRoster.filter(
     (u) =>
       u.status !== 'OffDuty' &&
       typeof u.baseLatitude === 'number' &&
       typeof u.baseLongitude === 'number'
   );
-  const pool = activePool.length > 0 ? activePool : roster;
+  const pool = activePool.length > 0 ? activePool : fieldRoster;
 
   const ranked = pool.map((unit) => {
     const distanceKm = calculateHaversineDistanceKm(safeLat, safeLng, unit.baseLatitude, unit.baseLongitude);
@@ -420,14 +423,19 @@ export const runStandbyAutoDispatch = async (
   roster: DutyUnit[]
 ): Promise<StandbyAutoDispatchOutput> => {
   const isApplyDispatch = Boolean(req.applyDispatch);
+  const fieldRoster = roster.filter((u) => isFieldResponderAgencyCode(u.agency));
   const localRanked = computeStandbyUnitRanking(
     req.incidentLat,
     req.incidentLng,
-    roster,
+    fieldRoster,
     req.requiredAgencyType
   );
 
   try {
+    const requestedAgencies =
+      Array.isArray(req.requestedAgencies) && req.requestedAgencies.length > 0
+        ? req.requestedAgencies
+        : undefined;
     const apiRes = await postStandbyAutoDispatch({
       incidentId: req.incidentId ?? 0,
       targetReportId: req.targetReportId || undefined,
@@ -436,15 +444,20 @@ export const runStandbyAutoDispatch = async (
       incidentType: req.incidentType,
       severity: req.severity,
       requiredAgencyType: req.requiredAgencyType,
+      requestedAgencies,
       applyDispatch: isApplyDispatch
     });
+
+    const apiDispatchedUnits = Array.isArray(apiRes?.dispatchedUnits)
+      ? apiRes.dispatchedUnits.filter((du) => isFieldResponderAgencyCode(du.agencyType))
+      : undefined;
 
     if (apiRes && Array.isArray(apiRes.rankedCandidates) && apiRes.rankedCandidates.length > 0) {
       const merged = apiRes.rankedCandidates
         .map((cand): RankedAvailableUnit | null => {
           const candUnitId = (cand.unitId || '').trim().toLowerCase();
           const candUnitCode = (cand.unitCode || '').trim().toLowerCase();
-          const matchedRoster = roster.find(
+          const matchedRoster = fieldRoster.find(
             (u) =>
               (candUnitId && (u.id || '').trim().toLowerCase() === candUnitId) ||
               (candUnitCode && (u.unitCode || '').trim().toLowerCase() === candUnitCode)
@@ -471,6 +484,9 @@ export const runStandbyAutoDispatch = async (
             shiftSchedule: '24h Standard',
             updatedAt: apiRes.evaluatedAtUtc || new Date().toISOString()
           };
+          if (!isFieldResponderAgencyCode(resolvedUnit.agency)) {
+            return null;
+          }
           const dist = Number(cand.distanceKm.toFixed(2));
           return {
             unit: resolvedUnit,
@@ -512,9 +528,55 @@ export const runStandbyAutoDispatch = async (
           providerUsed: apiRes.providerUsed || 'ClaudeAutoDispatchResponderStrategy',
           tacticalAiReasoning: apiRes.tacticalAiReasoning || 'Ranked by AI composite dispatch score.',
           rankedUnits: merged,
-          selectedUnit: matchedSelected || merged[0] || null
+          selectedUnit: matchedSelected || merged[0] || null,
+          dispatchedUnits: apiDispatchedUnits
         };
       }
+    }
+
+    if (isApplyDispatch && apiRes?.success && apiDispatchedUnits && apiDispatchedUnits.length > 0) {
+      const synthesizedRanked: RankedAvailableUnit[] = apiDispatchedUnits.map((du) => {
+        const matched = fieldRoster.find(
+          (u) =>
+            u.id.trim().toLowerCase() === du.unitId.trim().toLowerCase() ||
+            u.unitCode.trim().toLowerCase() === du.unitCode.trim().toLowerCase()
+        );
+        const resolvedUnit: DutyUnit = matched || {
+          id: du.unitId,
+          unitCode: du.unitCode,
+          unitName: du.unitName,
+          agency: du.agencyType,
+          commanderName: 'Duty Commander',
+          status: 'Dispatched',
+          baseLatitude: req.incidentLat,
+          baseLongitude: req.incidentLng,
+          contactHotline: '',
+          activePersonnelCount: 4,
+          shiftSchedule: '24h Standard',
+          updatedAt: apiRes.evaluatedAtUtc || new Date().toISOString()
+        };
+        const dist = calculateHaversineDistanceKm(
+          req.incidentLat,
+          req.incidentLng,
+          resolvedUnit.baseLatitude,
+          resolvedUnit.baseLongitude
+        );
+        return {
+          unit: resolvedUnit,
+          distanceKm: dist,
+          etaMinutes: calculateDynamicEtaMinutes(dist),
+          compositeScore: 100,
+          neverChosenBefore: false,
+          selectionReason: `${resolvedUnit.unitCode} (${resolvedUnit.agency})`
+        };
+      });
+      return {
+        providerUsed: apiRes.providerUsed || 'ClaudeAutoDispatchResponderStrategy',
+        tacticalAiReasoning: apiRes.tacticalAiReasoning || 'Dispatched eligible agency units.',
+        rankedUnits: synthesizedRanked,
+        selectedUnit: synthesizedRanked[0] || null,
+        dispatchedUnits: apiDispatchedUnits
+      };
     }
 
     if (isApplyDispatch) {

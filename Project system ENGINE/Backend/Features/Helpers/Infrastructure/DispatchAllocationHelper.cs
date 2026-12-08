@@ -29,6 +29,9 @@ public static class DispatchAllocationHelper
             _ => agency.ToString().ToUpperInvariant()
         };
 
+    public static bool IsFieldResponderAgency(ResponderUnitType agency) =>
+        agency is ResponderUnitType.RHU or ResponderUnitType.FIRE or ResponderUnitType.PNP;
+
     public static ResponderAgencyMask MapUnitTypeToAgencyMask(ResponderUnitType agency) =>
         agency switch
         {
@@ -43,14 +46,23 @@ public static class DispatchAllocationHelper
         ResponderAgencyMask clean = mask & ResponderAgencyMask.All;
         if (clean == ResponderAgencyMask.None) return null;
 
-        List<string> labels = [];
-        if (clean.HasFlag(ResponderAgencyMask.Medic)) labels.Add("Medic (RHU)");
-        if (clean.HasFlag(ResponderAgencyMask.Fire)) labels.Add("Fire (BFP)");
-        if (clean.HasFlag(ResponderAgencyMask.Pnp)) labels.Add("PNP / Traffic");
+        List<string> shortTokens = [];
+        if (clean.HasFlag(ResponderAgencyMask.Medic)) shortTokens.Add("RHU");
+        if (clean.HasFlag(ResponderAgencyMask.Fire)) shortTokens.Add("FIRE");
+        if (clean.HasFlag(ResponderAgencyMask.Pnp)) shortTokens.Add("PNP");
 
-        return labels.Count == 1
-            ? labels[0]
-            : $"Joint Dispatch: {string.Join(" + ", labels)}";
+        if (shortTokens.Count == 1)
+        {
+            return shortTokens[0] switch
+            {
+                "RHU" => "Medic (RHU)",
+                "FIRE" => "Fire (BFP)",
+                "PNP" => "PNP (Traffic)",
+                _ => shortTokens[0]
+            };
+        }
+
+        return $"Joint Dispatch: {string.Join(" + ", shortTokens)}";
     }
 
     public static async Task<bool> IsUnitActiveElsewhereAsync(

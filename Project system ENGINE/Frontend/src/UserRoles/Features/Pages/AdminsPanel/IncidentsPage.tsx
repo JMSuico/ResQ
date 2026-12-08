@@ -29,9 +29,10 @@ import {
   XCircle,
   User,
   ShieldCheck,
-  Sliders
+  Sliders,
+  AlertTriangle
 } from 'lucide-react';
-import { getAllReports, updateReportSeverity, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
+import { getAllReports, updateReportSeverity, sendNonIncidentWarning, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
 import { DeployRespondersModal } from '@/Shared/DeployRespondersModal';
 import { IncidentPinData } from '@/Shared/SatelliteCommandMap';
@@ -58,6 +59,7 @@ import {
   ViewMode,
   isIncidentAlreadyDispatched
 } from '@/Shared';
+import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
 import { usePagination, useTableDraggable, useDebounce, useValueRefreshAuto } from '@/Hooks';
 import {
   calculateHaversineDistanceKm,
@@ -178,6 +180,7 @@ export const IncidentsPage: FC = () => {
   const [focusedIncidentId, setFocusedIncidentId] = useState<string>('');
   const [autoDispatchOutput, setAutoDispatchOutput] = useState<StandbyAutoDispatchOutput | null>(null);
   const [isAutoDispatchingId, setIsAutoDispatchingId] = useState<string | null>(null);
+  const [sendingWarningId, setSendingWarningId] = useState<string | null>(null);
 
   // Dispatch modal state
   const [activeDispatchIncident, setActiveDispatchIncident] = useState<ExtendedReportItem | null>(null);
@@ -212,7 +215,13 @@ export const IncidentsPage: FC = () => {
       ]);
 
       setReports(Array.isArray(r) ? (r as ExtendedReportItem[]) : []);
-      setRoster(Array.isArray(u) ? (u as ExtendedDutyUnit[]) : []);
+      setRoster(
+        Array.isArray(u)
+          ? (u as ExtendedDutyUnit[]).filter(
+              (unit) => isFieldResponderAgencyCode(unit.agency) && unit.status !== 'OffDuty'
+            )
+          : []
+      );
       setDispatchRequests(Array.isArray(reqs) ? reqs : []);
     } catch (err) {
       console.error('[DispatchManager] Data sync error:', err);
@@ -247,6 +256,7 @@ export const IncidentsPage: FC = () => {
   const activeIncidents = useMemo(
     () =>
       reports.filter((r) => {
+        if (isNonIncidentReport(r)) return false;
         const st = (r.status || '').toLowerCase();
         return st !== 'resolved' && st !== 'closed' && st !== 'rejected';
       }),
@@ -258,7 +268,7 @@ export const IncidentsPage: FC = () => {
       const matched = activeIncidents.find((r) => r.id === focusedIncidentId);
       if (matched) return matched;
     }
-    return activeIncidents[0] || reports[0] || null;
+    return activeIncidents[0] || reports.find((r) => !isNonIncidentReport(r)) || null;
   }, [focusedIncidentId, activeIncidents, reports]);
 
   // Wire getStandbyAutoDispatch for Nearby Available Units sorted by distance (km)
@@ -279,6 +289,7 @@ export const IncidentsPage: FC = () => {
           incidentType: focusedIncident.category,
           severity: focusedIncident.severity,
           requiredAgencyType: focusedIncident.recommendedAgencyUnit || undefined,
+          requestedAgencies: focusedIncident.involvedAgencies,
           applyDispatch: false
         },
         roster
@@ -371,11 +382,47 @@ export const IncidentsPage: FC = () => {
     }
   };
 
+  const handleSendNonIncidentWarning = async (incident: ExtendedReportItem): Promise<void> => {
+    setSendingWarningId(incident.id);
+    try {
+      const res = await sendNonIncidentWarning({
+        reportId: incident.id,
+        reason: incident.claudeVisibleHazards || incident.claudeSituationSummary || undefined
+      });
+      setErrorBanner(null);
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: {
+            id: incident.id,
+            reportId: incident.id,
+            referenceCode: incident.referenceCode,
+            title: incident.title
+          }
+        })
+      );
+      showToast(res?.message || `Non-incident warning sent for ${incident.referenceCode || incident.title}.`);
+      await loadData();
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : `Failed to send non-incident warning for ${incident.referenceCode || incident.title}.`;
+      console.error('[DispatchManager] Non-incident warning error:', err);
+      setErrorBanner(errMsg);
+      showToast(errMsg);
+    } finally {
+      setSendingWarningId(null);
+    }
+  };
+
   // 1-Click Standby Auto-Dispatch Action (Instructor #8)
   const handleOneClickAutoDispatch = async (
     incident: ExtendedReportItem,
     preferredUnitCode?: string
   ): Promise<boolean> => {
+    if (isNonIncidentReport(incident)) {
+      return false;
+    }
     setIsAutoDispatchingId(incident.id);
     try {
       const dispatchBaseRequest = {
@@ -385,10 +432,13 @@ export const IncidentsPage: FC = () => {
         incidentLng: Number(incident.currentLongitude ?? incident.longitude ?? KATIPUNAN_BASE_COORDS.longitude),
         incidentType: incident.category,
         severity: incident.severity,
-        requiredAgencyType: incident.recommendedAgencyUnit || undefined
+        requiredAgencyType: incident.recommendedAgencyUnit || undefined,
+        requestedAgencies: incident.involvedAgencies
       };
 
       let chosen: RankedAvailableUnit | null = null;
+      let dispatchedUnitsCount = 0;
+      let dispatchedUnitsSummary = '';
 
       if (preferredUnitCode) {
         const plan = await runStandbyAutoDispatch(
@@ -413,6 +463,10 @@ export const IncidentsPage: FC = () => {
           roster
         );
         chosen = plan.selectedUnit;
+        if (plan.dispatchedUnits && plan.dispatchedUnits.length > 0) {
+          dispatchedUnitsCount = plan.dispatchedUnits.length;
+          dispatchedUnitsSummary = plan.dispatchedUnits.map((du) => du.unitCode).join(', ');
+        }
 
         if (!chosen) {
           const noUnitMsg =
@@ -450,7 +504,9 @@ export const IncidentsPage: FC = () => {
         })
       );
       showToast(
-        `Dispatched ${chosen.unit.unitCode} (${chosen.distanceKm} km, ~${chosen.etaMinutes}m)`
+        dispatchedUnitsCount > 1 && dispatchedUnitsSummary
+          ? `Dispatched ${dispatchedUnitsSummary}`
+          : `Dispatched ${chosen.unit.unitCode} (${chosen.distanceKm} km, ~${chosen.etaMinutes}m)`
       );
       await loadData();
       return true;
@@ -515,6 +571,9 @@ export const IncidentsPage: FC = () => {
 
     return roster
       .filter((res) => {
+        if (!isFieldResponderAgencyCode(res.agency) || res.status === 'OffDuty') {
+          return false;
+        }
         if (!query) return true;
         return (
           (res.unitName || '').toLowerCase().includes(query) ||
@@ -811,7 +870,7 @@ export const IncidentsPage: FC = () => {
                 onChange={(e) => setFocusedIncidentId(e.target.value)}
                 className="bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3 py-1.5 text-xs font-bold text-[#670626] focus:outline-none focus:border-[#670626] max-w-[260px]"
               >
-                {(activeIncidents.length > 0 ? activeIncidents : reports).map((inc) => (
+                {(activeIncidents.length > 0 ? activeIncidents : reports.filter((r) => !isNonIncidentReport(r))).map((inc) => (
                   <option key={inc.id} value={inc.id}>
                     [{inc.severity}] {inc.referenceCode || inc.id} — {inc.title}
                   </option>
@@ -819,12 +878,27 @@ export const IncidentsPage: FC = () => {
               </select>
             )}
             {focusedIncident && (
-              isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+              isNonIncidentReport(focusedIncident) ? (
+                <AdminButton
+                  variant="warning"
+                  size="sm"
+                  isLoading={sendingWarningId === focusedIncident.id}
+                  onClick={() => void handleSendNonIncidentWarning(focusedIncident)}
+                  icon={<AlertTriangle className="w-3.5 h-3.5" />}
+                >
+                  Send Warning
+                </AdminButton>
+              ) : isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                  <button
+                    type="button"
+                    onClick={() => setModifyDeployIncident(toIncidentPinData(focusedIncident))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-[#A83B4D] hover:bg-[#670626] text-[#F7F1EA] cursor-pointer transition-colors"
+                    title={`Modify deployment for ${focusedIncident.referenceCode || focusedIncident.title}`}
+                  >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     Already Dispatched
-                  </span>
+                  </button>
                   <AdminButton
                     variant="outline"
                     size="sm"
@@ -874,7 +948,17 @@ export const IncidentsPage: FC = () => {
                 <div className="flex items-center justify-between text-xs font-mono pt-2 border-t border-[#670626]/10">
                   <span className="font-black text-[#670626]">{item.distanceKm} km · ~{item.etaMinutes}m</span>
                   {focusedIncident && (
-                    isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
+                    isNonIncidentReport(focusedIncident) ? (
+                      <AdminButton
+                        variant="warning"
+                        size="xs"
+                        isLoading={sendingWarningId === focusedIncident.id}
+                        onClick={() => void handleSendNonIncidentWarning(focusedIncident)}
+                        icon={<AlertTriangle className="w-3 h-3" />}
+                      >
+                        Send Warning
+                      </AdminButton>
+                    ) : isIncidentAlreadyDispatched(focusedIncident, dispatchRequests) ? (
                       <AdminButton
                         variant="outline"
                         size="xs"
@@ -1178,13 +1262,29 @@ export const IncidentsPage: FC = () => {
                               </AdminButton>
                             </>
                           )}
-                          {!isClosedOrRejected && (
+                          {isNonIncident ? (
+                            <AdminButton
+                              variant="warning"
+                              size="xs"
+                              isLoading={sendingWarningId === inc.id}
+                              onClick={() => void handleSendNonIncidentWarning(inc)}
+                              className="text-xs font-mono font-bold"
+                              icon={<AlertTriangle className="w-3.5 h-3.5" />}
+                            >
+                              Send Warning
+                            </AdminButton>
+                          ) : !isClosedOrRejected && (
                             isAlreadyDispatched ? (
                               <>
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                                <button
+                                  type="button"
+                                  onClick={() => setModifyDeployIncident(toIncidentPinData(inc))}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] hover:bg-[#670626] text-[#F7F1EA] cursor-pointer transition-colors"
+                                  title={`Modify deployment for ${inc.referenceCode || inc.title}`}
+                                >
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   Already Dispatched
-                                </span>
+                                </button>
                                 <AdminButton
                                   variant="outline"
                                   size="xs"
@@ -1400,13 +1500,28 @@ export const IncidentsPage: FC = () => {
                         </AdminButton>
                       </>
                     )}
-                    {!isClosedOrRejected && (
+                    {isNonIncident ? (
+                      <AdminButton
+                        variant="warning"
+                        size="xs"
+                        isLoading={sendingWarningId === inc.id}
+                        onClick={() => void handleSendNonIncidentWarning(inc)}
+                        icon={<AlertTriangle className="w-3 h-3" />}
+                      >
+                        Send Warning
+                      </AdminButton>
+                    ) : !isClosedOrRejected && (
                       isAlreadyDispatched ? (
                         <>
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] text-[#F7F1EA]">
+                          <button
+                            type="button"
+                            onClick={() => setModifyDeployIncident(toIncidentPinData(inc))}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[#A83B4D] hover:bg-[#670626] text-[#F7F1EA] cursor-pointer transition-colors"
+                            title={`Modify deployment for ${inc.referenceCode || inc.title}`}
+                          >
                             <CheckCircle2 className="w-3 h-3" />
                             Already Dispatched
-                          </span>
+                          </button>
                           <AdminButton
                             variant="outline"
                             size="xs"
@@ -1800,7 +1915,8 @@ export const IncidentsPage: FC = () => {
           showToast(`Dispatched ${unit.unitCode} to ${inc.id}.`);
           void loadData();
         }}
-        onModifySuccess={() => {
+        onModifySuccess={(updatedInc) => {
+          setModifyDeployIncident(updatedInc);
           void loadData();
         }}
       />

@@ -27,7 +27,8 @@ import {
   ShieldCheck,
   User,
   ClipboardList,
-  ChevronDown
+  ChevronDown,
+  AlertTriangle
 } from 'lucide-react';
 import {
   getAllReports,
@@ -36,6 +37,7 @@ import {
   autoApproveReportWithAi,
   approveReportClosure,
   updateReportInvestigationStatus,
+  sendNonIncidentWarning,
   InvestigationStatus,
   ReportItem,
   TaggedColleagueItem,
@@ -231,6 +233,7 @@ export const SubmittedReportsPage: FC = () => {
   const [aiProcessingId, setAiProcessingId] = useState<string | null>(null);
   const [closureProcessingId, setClosureProcessingId] = useState<string | null>(null);
   const [investigationUpdatingId, setInvestigationUpdatingId] = useState<string | null>(null);
+  const [sendingWarningId, setSendingWarningId] = useState<string | null>(null);
 
   const loadSubmittedReports = useCallback(async (): Promise<void> => {
     try {
@@ -646,6 +649,47 @@ export const SubmittedReportsPage: FC = () => {
         setToastMessage(msg);
       } finally {
         setAiProcessingId(null);
+        setTimeout(() => setToastMessage(null), 4000);
+      }
+    },
+    [loadSubmittedReports, reports]
+  );
+
+  const handleSendNonIncidentWarning = useCallback(
+    async (reportId: string): Promise<void> => {
+      const targetReport = reports.find((r) => r.id === reportId);
+      setSendingWarningId(reportId);
+      try {
+        const res = await sendNonIncidentWarning({
+          reportId,
+          reason:
+            targetReport?.claudeVisibleHazards ||
+            targetReport?.claudeSituationSummary ||
+            undefined
+        });
+        setErrorBanner(null);
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              id: reportId,
+              reportId,
+              referenceCode: targetReport?.referenceCode,
+              title: targetReport?.title,
+              category: targetReport?.category
+            }
+          })
+        );
+        setToastMessage(
+          res?.message ||
+            `Non-incident warning sent for ${targetReport?.referenceCode || reportId}.`
+        );
+        await loadSubmittedReports();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Failed to send non-incident warning.';
+        setErrorBanner(msg);
+        setToastMessage(msg);
+      } finally {
+        setSendingWarningId(null);
         setTimeout(() => setToastMessage(null), 4000);
       }
     },
@@ -1317,12 +1361,24 @@ export const SubmittedReportsPage: FC = () => {
 
                       <td className="py-4 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
-                          {isVerifyEligible && isResponder ? (
+                          {isNonIncident && (
+                            <AdminButton
+                              variant="warning"
+                              size="xs"
+                              isLoading={sendingWarningId === r.id}
+                              onClick={() => void handleSendNonIncidentWarning(r.id)}
+                              icon={<AlertTriangle className="w-3.5 h-3.5" />}
+                            >
+                              Send Warning
+                            </AdminButton>
+                          )}
+                          {!isNonIncident && isVerifyEligible && isResponder ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
                               <ShieldCheck className="w-3 h-3" />
                               Admin Manual Approval
                             </span>
                           ) : (
+                            !isNonIncident &&
                             isVerifyEligible &&
                             r.evidencePhotos.length > 0 && (
                               <AdminButton
@@ -1344,14 +1400,16 @@ export const SubmittedReportsPage: FC = () => {
                           )}
                           {isVerifyEligible && (
                             <>
-                              <AdminButton
-                                variant="success"
-                                size="xs"
-                                onClick={() => void handleVerifyOrRejectReport(r.id, 'Verified')}
-                                icon={<Check className="w-3.5 h-3.5" />}
-                              >
-                                Verify
-                              </AdminButton>
+                              {!isNonIncident && (
+                                <AdminButton
+                                  variant="success"
+                                  size="xs"
+                                  onClick={() => void handleVerifyOrRejectReport(r.id, 'Verified')}
+                                  icon={<Check className="w-3.5 h-3.5" />}
+                                >
+                                  Verify
+                                </AdminButton>
+                              )}
                               <AdminButton
                                 variant="danger"
                                 size="xs"
@@ -1362,7 +1420,7 @@ export const SubmittedReportsPage: FC = () => {
                               </AdminButton>
                             </>
                           )}
-                          {hasClosureEvidencePending && (
+                          {!isNonIncident && hasClosureEvidencePending && (
                             <AdminButton
                               variant="success"
                               size="xs"
@@ -1373,7 +1431,7 @@ export const SubmittedReportsPage: FC = () => {
                               Approve Done
                             </AdminButton>
                           )}
-                          {!r.isClosed && !r.isRejected && (
+                          {!isNonIncident && !r.isClosed && !r.isRejected && (
                             <AdminButton
                               variant="outline"
                               size="xs"
@@ -1534,12 +1592,24 @@ export const SubmittedReportsPage: FC = () => {
                   </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {isVerifyEligible && isResponder ? (
+                    {isNonIncident && (
+                      <AdminButton
+                        variant="warning"
+                        size="xs"
+                        isLoading={sendingWarningId === r.id}
+                        onClick={() => void handleSendNonIncidentWarning(r.id)}
+                        icon={<AlertTriangle className="w-3 h-3" />}
+                      >
+                        Send Warning
+                      </AdminButton>
+                    )}
+                    {!isNonIncident && isVerifyEligible && isResponder ? (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
                         <ShieldCheck className="w-3 h-3" />
                         Admin Manual Approval
                       </span>
                     ) : (
+                      !isNonIncident &&
                       isVerifyEligible &&
                       r.evidencePhotos.length > 0 && (
                         <AdminButton
@@ -1561,13 +1631,15 @@ export const SubmittedReportsPage: FC = () => {
                     )}
                     {isVerifyEligible && (
                       <>
-                        <AdminButton
-                          variant="success"
-                          size="xs"
-                          onClick={() => void handleVerifyOrRejectReport(r.id, 'Verified')}
-                        >
-                          Verify
-                        </AdminButton>
+                        {!isNonIncident && (
+                          <AdminButton
+                            variant="success"
+                            size="xs"
+                            onClick={() => void handleVerifyOrRejectReport(r.id, 'Verified')}
+                          >
+                            Verify
+                          </AdminButton>
+                        )}
                         <AdminButton
                           variant="danger"
                           size="xs"
@@ -1577,7 +1649,7 @@ export const SubmittedReportsPage: FC = () => {
                         </AdminButton>
                       </>
                     )}
-                    {hasClosureEvidencePending && (
+                    {!isNonIncident && hasClosureEvidencePending && (
                       <AdminButton
                         variant="success"
                         size="xs"
@@ -1588,7 +1660,7 @@ export const SubmittedReportsPage: FC = () => {
                         Approve Done
                       </AdminButton>
                     )}
-                    {!r.isClosed && !r.isRejected && (
+                    {!isNonIncident && !r.isClosed && !r.isRejected && (
                       <AdminButton
                         variant="outline"
                         size="xs"
@@ -1883,12 +1955,26 @@ export const SubmittedReportsPage: FC = () => {
                 })}
               </div>
               <div className="flex flex-wrap items-center justify-end gap-2">
-              {canVerifyOrReject(selectedReport) && isResponderSubmitted(selectedReport) ? (
+              {isNonIncidentReport(selectedReport) && (
+                <AdminButton
+                  variant="warning"
+                  size="sm"
+                  isLoading={sendingWarningId === selectedReport.id}
+                  onClick={() => void handleSendNonIncidentWarning(selectedReport.id)}
+                  icon={<AlertTriangle className="w-3.5 h-3.5" />}
+                >
+                  Send Warning
+                </AdminButton>
+              )}
+              {!isNonIncidentReport(selectedReport) &&
+              canVerifyOrReject(selectedReport) &&
+              isResponderSubmitted(selectedReport) ? (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   Admin Manual Approval
                 </span>
               ) : (
+                !isNonIncidentReport(selectedReport) &&
                 canVerifyOrReject(selectedReport) &&
                 selectedReport.evidencePhotos.length > 0 && (
                   <AdminButton
@@ -1910,17 +1996,19 @@ export const SubmittedReportsPage: FC = () => {
               )}
               {canVerifyOrReject(selectedReport) && (
                 <>
-                  <AdminButton
-                    variant="success"
-                    size="sm"
-                    onClick={() => {
-                      void handleVerifyOrRejectReport(selectedReport.id, 'Verified');
-                      setIsDetailModalOpen(false);
-                    }}
-                    icon={<Check className="w-3.5 h-3.5" />}
-                  >
-                    Verify
-                  </AdminButton>
+                  {!isNonIncidentReport(selectedReport) && (
+                    <AdminButton
+                      variant="success"
+                      size="sm"
+                      onClick={() => {
+                        void handleVerifyOrRejectReport(selectedReport.id, 'Verified');
+                        setIsDetailModalOpen(false);
+                      }}
+                      icon={<Check className="w-3.5 h-3.5" />}
+                    >
+                      Verify
+                    </AdminButton>
+                  )}
                   <AdminButton
                     variant="danger"
                     size="sm"
@@ -1934,7 +2022,8 @@ export const SubmittedReportsPage: FC = () => {
                   </AdminButton>
                 </>
               )}
-              {!selectedReport.isClosed &&
+              {!isNonIncidentReport(selectedReport) &&
+                !selectedReport.isClosed &&
                 !selectedReport.isRejected &&
                 ((selectedReport.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
                   (selectedReport.status || '').toLowerCase() === 'inprogress') && (
@@ -1951,7 +2040,7 @@ export const SubmittedReportsPage: FC = () => {
                     Approve Done
                   </AdminButton>
                 )}
-              {!selectedReport.isClosed && !selectedReport.isRejected && (
+              {!isNonIncidentReport(selectedReport) && !selectedReport.isClosed && !selectedReport.isRejected && (
                 <AdminButton
                   variant="outline"
                   size="sm"
