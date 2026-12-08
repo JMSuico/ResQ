@@ -114,16 +114,7 @@ const STEPS: readonly WizardStepItem[] = [
 const GOVERNMENT_ID_OPTIONS: readonly GovernmentIdOption[] = [
   { value: 'philsys', label: 'PhilSys National ID (ePhilID / National ID)' },
   { value: 'drivers', label: "LTO Driver's License" },
-  { value: 'passport', label: 'Philippine Passport (DFA)' },
-  { value: 'umid', label: 'UMID (Unified Multi-Purpose ID)' },
-  { value: 'prc', label: 'PRC Professional Regulation Commission ID' },
-  { value: 'postal', label: 'PHLPost Postal ID' },
-  { value: 'voters', label: "COMELEC Voter's ID / Certification" },
-  { value: 'pwd', label: 'NCDA Person With Disability (PWD) ID' },
-  { value: 'senior', label: 'OSCA Senior Citizen ID' },
-  { value: 'fire', label: 'BFP Official Agency Badge / ID', responderOnly: true },
-  { value: 'police', label: 'PNP Official Agency Badge / ID', responderOnly: true },
-  { value: 'rhu', label: 'RHU / DOH Medical Personnel ID', responderOnly: true }
+  { value: 'postal', label: 'PHLPost Postal ID' }
 ];
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB

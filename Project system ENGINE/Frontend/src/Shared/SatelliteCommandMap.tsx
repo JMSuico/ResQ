@@ -2244,10 +2244,10 @@ export const SatelliteCommandMap: FC<SatelliteCommandMapProps> = ({
 
   return (
     <div
-      className={`relative w-full h-full min-h-0 flex-1 flex flex-col overflow-hidden rounded-2xl border border-[#E9D9D0] bg-[#F7F1EA] transition-all duration-300 ${
+      className={`min-h-0 flex flex-col overflow-hidden rounded-2xl bg-[#F7F1EA] transition-all duration-300 ${
         effectiveExpanded
-          ? 'fixed inset-2 md:inset-4 z-[100001] h-[calc(100vh-1rem)] md:h-[calc(100vh-2rem)] border-2 border-[#670626] shadow-[0_24px_60px_rgba(103,6,38,0.35)]'
-          : ''
+          ? 'fixed inset-2 md:inset-4 z-[100001] border-2 border-[#670626] shadow-[0_24px_60px_rgba(103,6,38,0.45)]'
+          : 'relative w-full h-full flex-1 border border-[#E9D9D0]'
       }`}
       style={
         !effectiveExpanded && height
