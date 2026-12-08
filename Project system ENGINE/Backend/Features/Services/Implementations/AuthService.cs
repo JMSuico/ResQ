@@ -356,7 +356,7 @@ public class AuthService(
 
         DateTime now = DateTime.UtcNow;
         int trainedFrameCount = BiometricTrainingBackgroundService.CountPoseFrames(request.PoseFramesJson);
-        DateTime readyTarget = now.AddMinutes(5);
+        DateTime readyTarget = now.AddSeconds(60);
         Guid? queuedEnrollmentId = null;
 
         if (db != null)

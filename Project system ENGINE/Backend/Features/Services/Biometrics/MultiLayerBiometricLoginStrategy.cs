@@ -162,6 +162,7 @@ public class MultiLayerBiometricLoginStrategy(
 
         List<BiometricEnrollment> candidateEnrollments = [];
         User? targetUser = null;
+        string? layer3FailureReason = null;
 
         if (!string.IsNullOrWhiteSpace(normalizedEmail))
         {
@@ -192,6 +193,14 @@ public class MultiLayerBiometricLoginStrategy(
                 return result;
             }
 
+            if (!IsPortalOriginAllowed(targetUser.Role, context.PortalOrigin))
+            {
+                result.FailureReason = BuildPortalMismatchMessage(context.PortalOrigin);
+                result.Layers.Add(BuildLayer3Failure(result.FailureReason));
+                PopulateSkippedLayersAndVerdict(result, startLayer: 4);
+                return result;
+            }
+
             DateTime nowUtc = DateTime.UtcNow;
             List<BiometricEnrollment> userEnrollments = await db.BiometricEnrollments
                 .AsNoTracking()
@@ -212,16 +221,11 @@ public class MultiLayerBiometricLoginStrategy(
             if (userEnrollment != null)
             {
                 userEnrollment.User ??= targetUser;
-                if (!IsPortalOriginAllowed(userEnrollment.User.Role, context.PortalOrigin))
-                {
-                    result.FailureReason = string.Equals(context.PortalOrigin, "Admin", StringComparison.OrdinalIgnoreCase)
-                        ? "Access Denied: The Admin Command Portal on port 1996 is restricted exclusively to LDRRMO Administrators."
-                        : "Access Denied: LDRRMO Administrator personnel must sign in via the dedicated Command Portal on port 1996.";
-                    result.Layers.Add(BuildLayer3Failure(result.FailureReason));
-                    PopulateSkippedLayersAndVerdict(result, startLayer: 4);
-                    return result;
-                }
                 candidateEnrollments.Add(userEnrollment);
+            }
+            else
+            {
+                layer3FailureReason = await ResolveTargetedLayer3FailureReasonAsync(targetUser.Id, nowUtc, ct);
             }
         }
         else
@@ -299,6 +303,13 @@ public class MultiLayerBiometricLoginStrategy(
                 })
                 .Where(IsUsableEnrollment)
                 .ToList();
+
+            if (candidateEnrollments.Count == 0)
+            {
+                layer3FailureReason = metadataEnrollments.Count > 0 && portalFiltered.Count == 0
+                    ? BuildPortalMismatchMessage(context.PortalOrigin)
+                    : await ResolveIdentificationLayer3FailureReasonAsync(context.PortalOrigin, nowUtc, ct);
+            }
         }
 
         bool layer3Passed = candidateEnrollments.Count > 0;
@@ -312,7 +323,7 @@ public class MultiLayerBiometricLoginStrategy(
             Score = layer3Passed ? 1.0 : 0.0,
             Detail = layer3Passed
                 ? $"Loaded {candidateEnrollments.Count} active trained biometric template(s) ({poseGalleryCount} with cached 4-pose gallery; {(normalizedEmail != null ? "1:1 Targeted" : "1:N Identification")})."
-                : "No active biometric enrollment found for this account. Please sign in with password."
+                : layer3FailureReason ?? "No active biometric enrollment found for this account. Please sign in with password."
         });
 
         if (!layer3Passed)
@@ -912,6 +923,140 @@ public class MultiLayerBiometricLoginStrategy(
         return $"Biometric {modeLabel} hybrid verification failed: Claude cached-pose identity mismatch (similarity: {sim:F4} < {claudeThreshold:F2}). {claudeResult?.Reason}".Trim();
     }
 
+    private async Task<string> ResolveTargetedLayer3FailureReasonAsync(
+        Guid userId,
+        DateTime nowUtc,
+        CancellationToken ct)
+    {
+        List<EnrollmentDiagnosticRow> activeRows = await db.BiometricEnrollments
+            .AsNoTracking()
+            .Where(b =>
+                b.UserId == userId &&
+                b.RevokedAtUtc == null &&
+                b.EnrollmentStatus == "ACTIVE")
+            .OrderByDescending(b => b.EnrolledAtUtc)
+            .Select(b => new EnrollmentDiagnosticRow(
+                b.TrainingStatus,
+                b.TrainingReadyTargetUtc,
+                b.TrainingNotes,
+                b.EnrolledAtUtc))
+            .Take(5)
+            .ToListAsync(ct);
+
+        return TryClassifyNonReadyEnrollmentReason(activeRows, nowUtc)
+            ?? "No active biometric enrollment found for this account. Please sign in with password.";
+    }
+
+    private async Task<string> ResolveIdentificationLayer3FailureReasonAsync(
+        string? portalOrigin,
+        DateTime nowUtc,
+        CancellationToken ct)
+    {
+        var activeRows = await db.BiometricEnrollments
+            .AsNoTracking()
+            .Where(b =>
+                b.RevokedAtUtc == null &&
+                b.EnrollmentStatus == "ACTIVE" &&
+                b.User != null &&
+                !b.User.IsDeleted)
+            .OrderByDescending(b => b.EnrolledAtUtc)
+            .Select(b => new
+            {
+                b.TrainingStatus,
+                b.TrainingReadyTargetUtc,
+                b.TrainingNotes,
+                b.EnrolledAtUtc,
+                UserRole = b.User!.Role,
+                UserStatus = b.User.Status
+            })
+            .Take(100)
+            .ToListAsync(ct);
+
+        if (activeRows.Count == 0)
+        {
+            return "No active biometric enrollment found for this account. Please sign in with password.";
+        }
+
+        var portalRows = activeRows
+            .Where(r => IsPortalOriginAllowed(r.UserRole, portalOrigin))
+            .ToList();
+
+        if (portalRows.Count == 0)
+        {
+            return BuildPortalMismatchMessage(portalOrigin);
+        }
+
+        List<EnrollmentDiagnosticRow> verifiedPortalRows = portalRows
+            .Where(r => r.UserStatus == AccountStatus.Verified)
+            .Select(r => new EnrollmentDiagnosticRow(
+                r.TrainingStatus,
+                r.TrainingReadyTargetUtc,
+                r.TrainingNotes,
+                r.EnrolledAtUtc))
+            .ToList();
+
+        if (verifiedPortalRows.Count > 0)
+        {
+            string? trainingReason = TryClassifyNonReadyEnrollmentReason(verifiedPortalRows, nowUtc);
+            if (trainingReason != null)
+            {
+                return trainingReason;
+            }
+        }
+
+        if (portalRows.Any(r => r.UserStatus == AccountStatus.Pending))
+        {
+            return "Your account is pending administrative verification by LDRRMO Administration.";
+        }
+
+        if (portalRows.Any(r => r.UserStatus == AccountStatus.Suspended))
+        {
+            return "Your account has been suspended by LDRRMO Administration.";
+        }
+
+        return "No active biometric enrollment found for this account. Please sign in with password.";
+    }
+
+    private static string? TryClassifyNonReadyEnrollmentReason(
+        IReadOnlyList<EnrollmentDiagnosticRow> activeRows,
+        DateTime nowUtc)
+    {
+        EnrollmentDiagnosticRow? activeLearning = activeRows
+            .Where(r =>
+                string.Equals(r.TrainingStatus, "LEARNING", StringComparison.OrdinalIgnoreCase) &&
+                (!r.TrainingReadyTargetUtc.HasValue || r.TrainingReadyTargetUtc.Value > nowUtc))
+            .OrderBy(r => r.TrainingReadyTargetUtc ?? DateTime.MaxValue)
+            .FirstOrDefault();
+
+        if (activeLearning != null)
+        {
+            int remainingSec = ResolveRemainingLearningSeconds(activeLearning.TrainingReadyTargetUtc, nowUtc);
+            return $"AI facial template learning in progress ({remainingSec}s remaining — ready within 1 minute).";
+        }
+
+        EnrollmentDiagnosticRow? failedRow = activeRows.FirstOrDefault(r =>
+            string.Equals(r.TrainingStatus, "FAILED", StringComparison.OrdinalIgnoreCase));
+
+        return failedRow != null
+            ? BuildFailedTrainingMessage(failedRow.TrainingNotes)
+            : null;
+    }
+
+    private static int ResolveRemainingLearningSeconds(DateTime? readyTargetUtc, DateTime nowUtc) =>
+        readyTargetUtc.HasValue
+            ? Math.Max(1, (int)Math.Ceiling((readyTargetUtc.Value - nowUtc).TotalSeconds))
+            : 60;
+
+    private static string BuildFailedTrainingMessage(string? trainingNotes) =>
+        !string.IsNullOrWhiteSpace(trainingNotes)
+            ? $"Biometric template training failed: {trainingNotes.Trim()} Please sign in with password or re-enroll your facial biometrics."
+            : "Biometric template training failed. Please sign in with password or re-enroll your facial biometrics.";
+
+    private static string BuildPortalMismatchMessage(string? portalOrigin) =>
+        string.Equals(portalOrigin, "Admin", StringComparison.OrdinalIgnoreCase)
+            ? "Access Denied: The Admin Command Portal on port 1996 is restricted exclusively to LDRRMO Administrators."
+            : "Access Denied: LDRRMO Administrator personnel must sign in via the dedicated Command Portal on port 1996.";
+
     private static BiometricLoginLayerResultDto BuildLayer3Failure(string reason) =>
         new()
         {
@@ -1199,6 +1344,12 @@ public class MultiLayerBiometricLoginStrategy(
         string.Equals(portalOrigin, "Admin", StringComparison.OrdinalIgnoreCase)
             ? role == UserRole.LDRRMO_Admin
             : role != UserRole.LDRRMO_Admin;
+
+    private sealed record EnrollmentDiagnosticRow(
+        string TrainingStatus,
+        DateTime? TrainingReadyTargetUtc,
+        string? TrainingNotes,
+        DateTime EnrolledAtUtc);
 
     private sealed record RankedCandidate(
         BiometricEnrollment Enrollment,

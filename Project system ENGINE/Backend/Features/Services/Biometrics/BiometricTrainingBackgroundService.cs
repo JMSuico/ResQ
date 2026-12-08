@@ -49,7 +49,7 @@ public sealed class BiometricTrainingBackgroundService(
     ILogger<BiometricTrainingBackgroundService>? logger = null) : BackgroundService
 {
     private const int MaxExtractedTrainingFrames = 12;
-    private static readonly TimeSpan PeriodicRecoveryInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan PeriodicRecoveryInterval = TimeSpan.FromSeconds(5);
     private static readonly string[] OrderedPoseKeys = ["CENTER", "RIGHT", "LEFT", "BLINK", "UP"];
     private readonly SemaphoreSlim _processingGate = new(1, 1);
 
@@ -163,7 +163,13 @@ public sealed class BiometricTrainingBackgroundService(
 
             List<Guid> pendingIds = await db.BiometricEnrollments
                 .AsNoTracking()
-                .Where(b => b.RevokedAtUtc == null && b.EnrollmentStatus == "ACTIVE" && b.TrainingStatus == "LEARNING")
+                .Where(b =>
+                    b.RevokedAtUtc == null &&
+                    b.EnrollmentStatus == "ACTIVE" &&
+                    (b.TrainingStatus == "LEARNING" ||
+                     (b.TrainingStatus == "FAILED" &&
+                      ((b.EncryptedTemplateData != null && b.EncryptedTemplateData.Length >= 4) ||
+                       (b.PoseFramesJson != null && b.PoseFramesJson != "")))))
                 .OrderBy(b => b.EnrolledAtUtc)
                 .Select(b => b.Id)
                 .ToListAsync(ct);
@@ -303,33 +309,39 @@ public sealed class BiometricTrainingBackgroundService(
         {
             using var doc = JsonDocument.Parse(poseFramesJson);
             JsonElement root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
+            if (root.ValueKind != JsonValueKind.Object && root.ValueKind != JsonValueKind.Array)
             {
                 return collected;
             }
 
             var seenHashes = new HashSet<string>(StringComparer.Ordinal);
 
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                CollectFromArray(root, collected, seenHashes);
+                return collected;
+            }
+
             if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "frameBundles", out JsonElement bundlesEl) &&
-                bundlesEl.ValueKind == JsonValueKind.Object)
+                bundlesEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 CollectFromContainer(bundlesEl, collected, seenHashes);
             }
 
             if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "poses", out JsonElement posesEl) &&
-                posesEl.ValueKind == JsonValueKind.Object)
+                posesEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 CollectFromContainer(posesEl, collected, seenHashes);
             }
 
             if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "bestFrames", out JsonElement bestEl) &&
-                bestEl.ValueKind == JsonValueKind.Object)
+                bestEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 CollectFromContainer(bestEl, collected, seenHashes);
             }
 
             if (SharedGovIdForensicsEvaluator.TryGetPropertyCaseInsensitive(root, "poseSamples", out JsonElement poseSamplesEl) &&
-                poseSamplesEl.ValueKind == JsonValueKind.Object)
+                poseSamplesEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 CollectFromContainer(poseSamplesEl, collected, seenHashes);
             }
@@ -352,6 +364,17 @@ public sealed class BiometricTrainingBackgroundService(
         List<ExtractedTrainingFrame> collected,
         HashSet<string> seenHashes)
     {
+        if (container.ValueKind == JsonValueKind.Array)
+        {
+            CollectFromArray(container, collected, seenHashes);
+            return;
+        }
+
+        if (container.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
         foreach (string poseKey in OrderedPoseKeys)
         {
             if (collected.Count >= MaxExtractedTrainingFrames)
@@ -366,6 +389,60 @@ public sealed class BiometricTrainingBackgroundService(
 
             AppendPoseElementFrames(poseKey, poseEl, collected, seenHashes);
         }
+    }
+
+    private static void CollectFromArray(
+        JsonElement arrayEl,
+        List<ExtractedTrainingFrame> collected,
+        HashSet<string> seenHashes)
+    {
+        foreach (JsonElement item in arrayEl.EnumerateArray())
+        {
+            if (collected.Count >= MaxExtractedTrainingFrames)
+            {
+                break;
+            }
+
+            if (item.ValueKind == JsonValueKind.String)
+            {
+                TryAddImageFromElement("CENTER", item, collected, seenHashes);
+                continue;
+            }
+
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string? rawPose =
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "pose") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "poseKey") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "poseName") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "label") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "step") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(item, "angle");
+
+            string poseKey = ResolvePoseKey(rawPose);
+            int beforeCount = collected.Count;
+            AppendPoseElementFrames(poseKey, item, collected, seenHashes);
+
+            if (collected.Count == beforeCount)
+            {
+                CollectFromContainer(item, collected, seenHashes);
+            }
+        }
+    }
+
+    private static string ResolvePoseKey(string? rawPose)
+    {
+        if (string.IsNullOrWhiteSpace(rawPose))
+        {
+            return "CENTER";
+        }
+
+        string trimmed = rawPose.Trim();
+        return OrderedPoseKeys.FirstOrDefault(k => string.Equals(k, trimmed, StringComparison.OrdinalIgnoreCase))
+            ?? trimmed.ToUpperInvariant();
     }
 
     private static void AppendPoseElementFrames(
@@ -423,6 +500,7 @@ public sealed class BiometricTrainingBackgroundService(
             JsonValueKind.Object =>
                 SharedGovIdForensicsEvaluator.TryReadOptionalString(element, "bestFrameDataUrl") ??
                 SharedGovIdForensicsEvaluator.TryReadOptionalString(element, "frameDataUrl") ??
+                SharedGovIdForensicsEvaluator.TryReadOptionalString(element, "imageDataUrl") ??
                 SharedGovIdForensicsEvaluator.TryReadOptionalString(element, "dataUrl") ??
                 SharedGovIdForensicsEvaluator.TryReadOptionalString(element, "base64"),
             _ => null
