@@ -226,6 +226,10 @@ public static class DatabaseSeeder
                     );
                 END
 
+                IF OBJECT_ID(N'dbo.PoliceBlotterEntries', N'U') IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('PoliceBlotterEntries') AND name = 'IsSuspectEscaping')
+                    ALTER TABLE [PoliceBlotterEntries] ADD [IsSuspectEscaping] BIT NOT NULL CONSTRAINT DF_PoliceBlotterEntries_IsSuspectEscaping DEFAULT 0;
+
                 IF OBJECT_ID(N'dbo.IdentityVerificationRecords', N'U') IS NULL
                 BEGIN
                     CREATE TABLE [IdentityVerificationRecords] (
@@ -355,6 +359,15 @@ public static class DatabaseSeeder
                 ");
             }
             catch { /* Fallback for InMemory or non-SQL Server providers */ }
+        }
+        else if (db.Database.IsNpgsql())
+        {
+            try
+            {
+                await db.Database.ExecuteSqlRawAsync(
+                    "ALTER TABLE \"PoliceBlotterEntries\" ADD COLUMN IF NOT EXISTS \"IsSuspectEscaping\" boolean NOT NULL DEFAULT false;");
+            }
+            catch { /* Fallback if table is created later or schema is managed via migrations */ }
         }
 
         // Ensure capture and reports folders exist with fallback images

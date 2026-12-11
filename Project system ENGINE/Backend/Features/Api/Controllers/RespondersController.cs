@@ -69,9 +69,9 @@ public class RespondersController(
 
     [HttpGet("blotter")]
     public async Task<IActionResult> GetBlotterEntriesAsync([FromQuery] Guid? reportId, CancellationToken ct) =>
-        IsAuthorizedResponderOrAdmin()
+        await IsAuthorizedAgencyOrAdminAsync(ResponderUnitType.PNP, ct)
             ? Ok(await responderOpsService.GetBlotterEntriesAsync(reportId, ct))
-            : StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Responders and LDRRMO Administrators may view police blotter entries." });
+            : StatusCode(StatusCodes.Status403Forbidden, new { message = "Only PNP Police responders or LDRRMO Administrators may view police blotter entries." });
 
     [HttpGet("hydrants")]
     public async Task<IActionResult> GetHydrantsAsync(CancellationToken ct) =>

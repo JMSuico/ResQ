@@ -34,6 +34,8 @@ public class PoliceBlotterEntry
     [MaxLength(500)]
     public string? SuspectDescription { get; set; }
 
+    public bool IsSuspectEscaping { get; set; } = false;
+
     [MaxLength(250)]
     public string? Witnesses { get; set; }
 

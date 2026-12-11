@@ -27,7 +27,8 @@ public record CreateBlotterRequest(
     DateTime? IncidentDateTime,
     [MaxLength(120)] string? InvestigatingOfficerName,
     [MaxLength(50)] string? InvestigatingOfficerBadge,
-    [MaxLength(100)] string? Station
+    [MaxLength(100)] string? Station,
+    bool IsSuspectEscaping = false
 );
 
 public record BlotterResponse(
@@ -48,7 +49,8 @@ public record BlotterResponse(
     string InvestigatingOfficerBadge,
     string Station,
     string CryptographicSeal,
-    DateTime CreatedAt
+    DateTime CreatedAt,
+    bool IsSuspectEscaping = false
 );
 
 public record HydrantResponse(

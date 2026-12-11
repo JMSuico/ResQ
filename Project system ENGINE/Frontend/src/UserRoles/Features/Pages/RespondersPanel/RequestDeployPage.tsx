@@ -325,7 +325,6 @@ export const RequestDeployPage: FC = () => {
   const [formSeverity, setFormSeverity] = useState<CanonicalSeverity>('Critical');
   const [formLocation, setFormLocation] = useState<string>('');
   const [formCoordinates, setFormCoordinates] = useState<string>('');
-  const [formEvidenceUrl, setFormEvidenceUrl] = useState<string>('');
   const [formNotes, setFormNotes] = useState<string>('');
 
   const loadRequests = useCallback(async () => {
@@ -477,7 +476,6 @@ export const RequestDeployPage: FC = () => {
         severity: normalizeIncidentSeverity(formSeverity),
         location: formLocation.trim(),
         coordinates: formCoordinates.trim() || fallbackCoords,
-        evidenceUrl: formEvidenceUrl.trim() || undefined,
         originUnit: activeAgency,
         targetUnit: activeAgency,
         responderId:
@@ -495,7 +493,6 @@ export const RequestDeployPage: FC = () => {
       setFormIncidentCode('');
       setFormLocation('');
       setFormCoordinates('');
-      setFormEvidenceUrl('');
       setFormNotes('');
       addToast(
         `Submitted ${created.incidentCode} for Admin approval.`,
@@ -1812,21 +1809,6 @@ export const RequestDeployPage: FC = () => {
               }
               placeholder={`${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`}
               className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#670626] font-mono font-bold focus:outline-none focus:border-[#670626]"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
-              Evidence URL (Optional)
-            </label>
-            <input
-              type="url"
-              value={formEvidenceUrl}
-              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setFormEvidenceUrl(e.target.value)
-              }
-              placeholder="Optional image URL..."
-              className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#2B010E] font-mono placeholder-[#A83B4D]/75 focus:outline-none focus:border-[#670626]"
             />
           </div>
 

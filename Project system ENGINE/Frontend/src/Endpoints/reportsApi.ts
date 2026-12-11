@@ -3,6 +3,7 @@
 // Katipuneros Architecture: Strictly typed request/response contracts with ZERO 'any' usage.
 
 import { requestJson } from './apiClient';
+import { PoliceBlotterEntry } from './responderOpsApi';
 
 export type IncidentPointerIconType = 'car-crash' | 'fire' | 'medical' | 'crime' | 'non-incident';
 
@@ -178,6 +179,7 @@ export interface ReportItem {
   allocatedUnitId?: string | null;
   allocatedUnitCode?: string | null;
   dispatchedUnits?: DispatchedUnitSummary[];
+  policeBlotters?: PoliceBlotterEntry[] | null;
   createdAt: string;
   verifiedAt?: string | null;
   resolvedAt?: string | null;

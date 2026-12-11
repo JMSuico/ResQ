@@ -204,6 +204,7 @@ public class RespondersService(
             ComplainantAddress = InputSanitizer.Sanitize(request.ComplainantAddress ?? string.Empty),
             SuspectName = InputSanitizer.Sanitize(request.SuspectName ?? string.Empty),
             SuspectDescription = InputSanitizer.Sanitize(request.SuspectDescription ?? string.Empty),
+            IsSuspectEscaping = request.IsSuspectEscaping,
             Witnesses = InputSanitizer.Sanitize(request.Witnesses ?? string.Empty),
             NarrativeStatement = InputSanitizer.Sanitize(request.NarrativeStatement),
             IncidentLocation = InputSanitizer.Sanitize(request.IncidentLocation),
@@ -215,9 +216,37 @@ public class RespondersService(
             CreatedAt = DateTime.UtcNow
         };
 
+        if (!entry.ReportId.HasValue || entry.IsSuspectEscaping)
+        {
+            string titlePrefix = entry.IsSuspectEscaping ? "[SUSPECT ESCAPING]" : "[POLICE BLOTTER]";
+            string suspectLabel = string.IsNullOrWhiteSpace(entry.SuspectName) ? "Unidentified Suspect" : entry.SuspectName;
+            var blotterReport = new Report
+            {
+                Id = Guid.NewGuid(),
+                ReferenceCode = $"BLT-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..22].ToUpperInvariant(),
+                ReporterId = userId ?? Guid.Empty,
+                ReporterName = entry.InvestigatingOfficerName,
+                ReporterRole = UserRole.Responder,
+                Title = $"{titlePrefix} {entry.IncidentClassification} ({entry.BlotterNumber})",
+                Note = $"Blotter: {entry.BlotterNumber} | Suspect: {suspectLabel} | Escaping: {(entry.IsSuspectEscaping ? "YES - ACTIVE PURSUIT" : "NO")} | {entry.NarrativeStatement}",
+                Category = IncidentCategory.CrimeOrSecurity,
+                Severity = entry.IsSuspectEscaping ? IncidentSeverity.Critical : IncidentSeverity.High,
+                Status = ReportStatus.Verified,
+                VisibilityScope = ResponderVisibilityScope.PnpOnly,
+                Latitude = 8.5147,
+                Longitude = 123.2842,
+                LocationLabel = entry.IncidentLocation,
+                RecommendedAgencyUnit = "PNP Police",
+                CreatedAt = entry.CreatedAt,
+                VerifiedAt = entry.CreatedAt
+            };
+            await db.Reports.AddAsync(blotterReport, ct);
+            entry.ReportId ??= blotterReport.Id;
+        }
+
         await db.PoliceBlotterEntries.AddAsync(entry, ct);
         await db.SaveChangesAsync(ct);
-        await AppendAuditLogAsync(userId, "BLOTTER_ENTRY_FILED", nameof(PoliceBlotterEntry), $"Number: {entry.BlotterNumber}, Seal: {entry.CryptographicSeal}", ct);
+        await AppendAuditLogAsync(userId, "BLOTTER_ENTRY_FILED", nameof(PoliceBlotterEntry), $"Number: {entry.BlotterNumber}, Escaping: {entry.IsSuspectEscaping}, Seal: {entry.CryptographicSeal}", ct);
         return (true, null, MapToBlotterResponse(entry));
     }
 
@@ -253,7 +282,7 @@ public class RespondersService(
             b.ComplainantContact, b.ComplainantAddress, b.SuspectName, b.SuspectDescription,
             b.Witnesses, b.NarrativeStatement, b.IncidentLocation, b.IncidentDateTime,
             b.InvestigatingOfficerName, b.InvestigatingOfficerBadge, b.Station,
-            b.CryptographicSeal, b.CreatedAt);
+            b.CryptographicSeal, b.CreatedAt, b.IsSuspectEscaping);
 
     private static HydrantResponse MapToHydrantResponse(IncidentFixture f) =>
         new(f.Id, f.FixtureCode, f.Title, f.Description, f.Latitude, f.Longitude,

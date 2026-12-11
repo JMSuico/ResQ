@@ -34,6 +34,7 @@ export interface CreateBlotterPayload {
   investigatingOfficerName?: string;
   investigatingOfficerBadge?: string;
   station?: string;
+  isSuspectEscaping?: boolean;
 }
 
 export interface PoliceBlotterEntry {
@@ -55,6 +56,7 @@ export interface PoliceBlotterEntry {
   station: string;
   cryptographicSeal: string;
   createdAt: string;
+  isSuspectEscaping?: boolean;
 }
 
 export interface HydrantFixture {

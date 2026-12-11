@@ -43,6 +43,7 @@ import {
   TaggedColleagueItem,
   ResponderVisibilityScope
 } from '@/Endpoints/reportsApi';
+import { PoliceBlotterEntry } from '@/Endpoints/responderOpsApi';
 import { AuthenticatedImage } from '@/Shared';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import {
@@ -128,6 +129,7 @@ export interface SubmittedReportRecord {
   investigationStatus?: InvestigationStatus;
   investigationStatusUpdatedAt?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
+  policeBlotters?: PoliceBlotterEntry[];
 }
 
 const isResponderSubmitted = (r: { reporterRole?: string | null }): boolean =>
@@ -253,6 +255,7 @@ export const SubmittedReportsPage: FC = () => {
           notes: rep.note || '',
           roboflowModelId: rep.roboflowModelId,
           roboflowPrediction: rep.roboflowPrediction,
+          policeBlotters: Array.isArray(rep.policeBlotters) ? rep.policeBlotters : [],
           roboflowConfidence: rep.roboflowConfidence,
           roboflowNeedsReview: rep.roboflowNeedsReview,
           claudeModelUsed: rep.claudeModelUsed,
@@ -1715,6 +1718,53 @@ export const SubmittedReportsPage: FC = () => {
                 {selectedReport.latitude.toFixed(6)}° N, {selectedReport.longitude.toFixed(6)}° E
               </span>
             </div>
+
+            {Array.isArray(selectedReport.policeBlotters) && selectedReport.policeBlotters.length > 0 && (
+              <div className="space-y-2.5">
+                <h4 className="text-sm font-bold text-[#670626] uppercase tracking-wider flex items-center gap-1.5 font-mono">
+                  <ShieldCheck className="w-4 h-4 text-[#A83B4D]" />
+                  PNP Police Blotter Records ({selectedReport.policeBlotters.length})
+                </h4>
+                <div className="space-y-2">
+                  {selectedReport.policeBlotters.map((blotter) => (
+                    <div
+                      key={blotter.id}
+                      className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 space-y-1.5 text-xs font-mono text-[#2B010E]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-black text-[#670626]">{blotter.blotterNumber}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {blotter.isSuspectEscaping && (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-700 text-white font-black uppercase tracking-wider text-[10px]">
+                              Suspect Escaping Alert
+                            </span>
+                          )}
+                          <span className="px-2 py-0.5 rounded-full bg-[#670626]/10 text-[#670626] font-bold">
+                            {blotter.station}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="font-sans font-bold text-sm text-[#3B1722]">
+                        {blotter.incidentClassification}
+                      </div>
+                      <div className="text-[#5B2A35]">
+                        Complainant: <strong>{blotter.complainantName}</strong> | Suspect:{' '}
+                        <strong>{blotter.suspectName || 'Unidentified'}</strong>
+                      </div>
+                      <p className="font-sans text-xs text-[#2B010E] leading-relaxed">
+                        {blotter.narrativeStatement}
+                      </p>
+                      <div className="text-[11px] text-[#7A4E59] flex flex-wrap justify-between gap-1 pt-0.5">
+                        <span>
+                          Officer: {blotter.investigatingOfficerName} ({blotter.investigatingOfficerBadge})
+                        </span>
+                        <span>Seal: {blotter.cryptographicSeal.slice(0, 16)}...</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div>
               <h4 className="text-sm font-bold text-[#670626] uppercase tracking-wider flex items-center gap-1.5 font-mono mb-2.5">

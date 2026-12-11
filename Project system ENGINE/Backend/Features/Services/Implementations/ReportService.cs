@@ -636,7 +636,8 @@ public class ReportService(
     public async Task<List<ReportResponse>> GetAllReportsAsync(CancellationToken ct = default) =>
         await MapReportsWithFeedbackAsync(
             (await reportRepo.GetAllAsync(ct)).Where(r => !IsWarningRecord(r)).ToList(),
-            ct);
+            ct,
+            includePoliceBlotters: true);
 
     public async Task<List<ReportResponse>> GetMyReportsAsync(Guid userId, CancellationToken ct = default) =>
         await MapReportsWithFeedbackAsync(
@@ -646,12 +647,14 @@ public class ReportService(
     public async Task<List<ReportResponse>> GetAgencyReportsAsync(ResponderUnitType agency, CancellationToken ct = default) =>
         await MapReportsWithFeedbackAsync(
             (await reportRepo.GetByUnitAgencyAsync(agency, ct)).Where(r => !IsWarningRecord(r)).ToList(),
-            ct);
+            ct,
+            includePoliceBlotters: agency == ResponderUnitType.PNP);
 
     public async Task<List<ReportResponse>> GetScopedReportsForResponderAsync(ResponderUnitType agency, CancellationToken ct = default) =>
         await MapReportsWithFeedbackAsync(
             (await reportRepo.GetVisibleToResponderAsync(agency, ct)).Where(r => !IsWarningRecord(r)).ToList(),
-            ct);
+            ct,
+            includePoliceBlotters: agency == ResponderUnitType.PNP);
 
     public async Task<List<ReportResponse>> GetReportsForCivilianAsync(Guid reporterId, CancellationToken ct = default) =>
         await MapReportsWithFeedbackAsync(
@@ -1442,7 +1445,10 @@ public class ReportService(
     private async Task<ReportResponse> MapSingleReportAsync(Report report, CancellationToken ct) =>
         MapToResponse(report, dispatchedUnits: await GetDispatchedUnitsForReportAsync(report, ct));
 
-    private async Task<List<ReportResponse>> MapReportsWithFeedbackAsync(List<Report> reports, CancellationToken ct)
+    private async Task<List<ReportResponse>> MapReportsWithFeedbackAsync(
+        List<Report> reports,
+        CancellationToken ct,
+        bool includePoliceBlotters = false)
     {
         if (reports.Count == 0) return [];
         if (db is null)
@@ -1500,6 +1506,14 @@ public class ReportService(
             .GroupBy(d => d.IncidentId!.Value)
             .ToDictionary(g => g.Key, g => g.ToList());
 
+        List<PoliceBlotterEntry> candidateBlotters = includePoliceBlotters
+            ? await db.PoliceBlotterEntries
+                .AsNoTracking()
+                .OrderByDescending(b => b.CreatedAt)
+                .Take(500)
+                .ToListAsync(ct)
+            : [];
+
         return reports
             .Select(r =>
             {
@@ -1511,9 +1525,30 @@ public class ReportService(
                     reportDispatches,
                     unitsById);
 
+                List<BlotterResponse>? blottersForReport = includePoliceBlotters
+                    ? candidateBlotters
+                        .Where(b =>
+                            b.ReportId == r.Id ||
+                            (r.ReferenceCode.StartsWith("BLT-", StringComparison.OrdinalIgnoreCase) &&
+                             !string.IsNullOrWhiteSpace(b.BlotterNumber) &&
+                             r.Title.Contains(b.BlotterNumber, StringComparison.OrdinalIgnoreCase)))
+                        .Select(b => new BlotterResponse(
+                            b.Id, b.BlotterNumber, b.ReportId, b.IncidentClassification, b.ComplainantName,
+                            b.ComplainantContact, b.ComplainantAddress, b.SuspectName, b.SuspectDescription,
+                            b.Witnesses, b.NarrativeStatement, b.IncidentLocation, b.IncidentDateTime,
+                            b.InvestigatingOfficerName, b.InvestigatingOfficerBadge, b.Station,
+                            b.CryptographicSeal, b.CreatedAt, b.IsSuspectEscaping))
+                        .ToList()
+                    : null;
+
+                if (blottersForReport is { Count: 0 })
+                {
+                    blottersForReport = null;
+                }
+
                 return latestFeedbackByReport.TryGetValue(r.Id, out var fb)
-                    ? MapToResponse(r, fb.Rating, fb.Comment, dispatchedUnits)
-                    : MapToResponse(r, dispatchedUnits: dispatchedUnits);
+                    ? MapToResponse(r, fb.Rating, fb.Comment, dispatchedUnits, blottersForReport)
+                    : MapToResponse(r, dispatchedUnits: dispatchedUnits, policeBlotters: blottersForReport);
             })
             .ToList();
     }
@@ -1547,7 +1582,8 @@ public class ReportService(
         Report r,
         int? feedbackRating = null,
         string? feedbackComment = null,
-        List<DispatchedUnitSummaryDto>? dispatchedUnits = null)
+        List<DispatchedUnitSummaryDto>? dispatchedUnits = null,
+        List<BlotterResponse>? policeBlotters = null)
     {
         var (aiAutoApproved, aiVerificationStatus) = ExtractAiApprovalMetadata(r);
         bool isNonIncidentReport =
@@ -1644,7 +1680,8 @@ public class ReportService(
             involvedAgencies,
             Enum.IsDefined(r.InvestigationStatus) ? r.InvestigationStatus : InvestigationStatus.Unspecified,
             r.InvestigationStatusUpdatedAt,
-            resolvedDispatchedUnits
+            resolvedDispatchedUnits,
+            policeBlotters
         );
     }
 

@@ -206,7 +206,8 @@ public record ReportResponse(
     List<string>? InvolvedAgencies = null,
     InvestigationStatus InvestigationStatus = InvestigationStatus.Unspecified,
     DateTime? InvestigationStatusUpdatedAt = null,
-    List<DispatchedUnitSummaryDto>? DispatchedUnits = null
+    List<DispatchedUnitSummaryDto>? DispatchedUnits = null,
+    List<BlotterResponse>? PoliceBlotters = null
 );
 
 public record ModifyDeployResponse(
