@@ -2137,6 +2137,158 @@ public class PerformChallengeAndRegressionTests
         Assert.False(impostorEval.IsValidated);
     }
 
+    [Fact]
+    public async Task RespondersController_BlotterEndpoints_AllowPnpAndAdminOnly_BlockFireAndMedic()
+    {
+        using var db = CreateInMemoryDbContext();
+        User pnpUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, "pnp.blotter@resqtrack.gov.ph");
+        User fireUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.FIRE, "fire.blotter@resqtrack.gov.ph");
+        User rhuUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.RHU, "rhu.blotter@resqtrack.gov.ph");
+
+        var service = new RespondersService(
+            new DutyUnitRepository(db),
+            new IncidentFixtureRepository(db),
+            new AuditLogRepository(db),
+            db);
+
+        RespondersController BuildControllerForUser(User u) =>
+            new(service, new UserRepository(db))
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext
+                    {
+                        Items =
+                        {
+                            ["UserId"] = u.Id,
+                            ["UserRole"] = u.Role,
+                            ["UserUnit"] = u.Unit,
+                            ["User"] = u
+                        }
+                    }
+                }
+            };
+
+        CreateBlotterRequest payload = new(
+            ReportId: null,
+            IncidentClassification: "Suspect Trying to Escape / Fleeing",
+            ComplainantName: "Citizen Witness",
+            ComplainantContact: "09171112233",
+            ComplainantAddress: "Barangay Uno",
+            SuspectName: "Alias Cardo",
+            SuspectDescription: "Red jacket, fleeing north",
+            Witnesses: null,
+            NarrativeStatement: "Suspect fled on foot toward public market.",
+            IncidentLocation: "Katipunan Public Market",
+            IncidentDateTime: DateTime.UtcNow,
+            InvestigatingOfficerName: "P/Cpl. Santos",
+            InvestigatingOfficerBadge: "PNP-9012",
+            Station: "Katipunan Municipal Police Station",
+            IsSuspectEscaping: true);
+
+        ObjectResult firePost = Assert.IsType<ObjectResult>(await BuildControllerForUser(fireUser).FileBlotterAsync(payload, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, firePost.StatusCode);
+
+        ObjectResult fireGet = Assert.IsType<ObjectResult>(await BuildControllerForUser(fireUser).GetBlotterEntriesAsync(null, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, fireGet.StatusCode);
+
+        ObjectResult rhuPost = Assert.IsType<ObjectResult>(await BuildControllerForUser(rhuUser).FileBlotterAsync(payload, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, rhuPost.StatusCode);
+
+        ObjectResult rhuGet = Assert.IsType<ObjectResult>(await BuildControllerForUser(rhuUser).GetBlotterEntriesAsync(null, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, rhuGet.StatusCode);
+
+        OkObjectResult pnpPost = Assert.IsType<OkObjectResult>(await BuildControllerForUser(pnpUser).FileBlotterAsync(payload, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status200OK, pnpPost.StatusCode);
+
+        OkObjectResult pnpGet = Assert.IsType<OkObjectResult>(await BuildControllerForUser(pnpUser).GetBlotterEntriesAsync(null, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status200OK, pnpGet.StatusCode);
+    }
+
+    [Fact]
+    public async Task RespondersService_FileBlotterWithEscapingSuspect_JoinsSubmittedReportsForPnpAndAdminOnly()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.escape@resqtrack.gov.ph");
+        User pnpUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, "pnp.escape@resqtrack.gov.ph");
+
+        var baseReport = new Report
+        {
+            Id = Guid.NewGuid(),
+            ReferenceCode = "RESQ-20261211-BLT1",
+            ReporterId = civilian.Id,
+            ReporterName = civilian.FullName,
+            ReporterRole = UserRole.Civilian,
+            Title = "Multi-agency road incident",
+            Note = "Initial dispatch report",
+            Category = IncidentCategory.VehicularAccident,
+            Severity = IncidentSeverity.High,
+            Status = ReportStatus.Verified,
+            VisibilityScope = ResponderVisibilityScope.AllResponders,
+            LocationLabel = "Barangay Dos"
+        };
+        await db.Reports.AddAsync(baseReport);
+        await db.SaveChangesAsync();
+
+        var respondersService = new RespondersService(
+            new DutyUnitRepository(db),
+            new IncidentFixtureRepository(db),
+            new AuditLogRepository(db),
+            db);
+
+        var blotterRes = await respondersService.FileBlotterAsync(
+            new CreateBlotterRequest(
+                ReportId: baseReport.Id,
+                IncidentClassification: "Suspect Trying to Escape / Fleeing",
+                ComplainantName: civilian.FullName,
+                ComplainantContact: "09170001122",
+                ComplainantAddress: "Barangay Dos",
+                SuspectName: "Unknown Driver",
+                SuspectDescription: "Black motorcycle without plate",
+                Witnesses: "Barangay Tanod",
+                NarrativeStatement: "Driver fled scene during PNP arrival.",
+                IncidentLocation: "Barangay Dos Highway",
+                IncidentDateTime: DateTime.UtcNow,
+                InvestigatingOfficerName: "P/Cpl. Cruz",
+                InvestigatingOfficerBadge: "PNP-4410",
+                Station: "Katipunan Municipal Police Station",
+                IsSuspectEscaping: true),
+            pnpUser.Id);
+
+        Assert.True(blotterRes.Success, blotterRes.Error);
+        Assert.NotNull(blotterRes.Blotter);
+        Assert.True(blotterRes.Blotter!.IsSuspectEscaping);
+
+        ReportService reportService = CreateReportService(db);
+
+        List<ReportResponse> adminReports = await reportService.GetAllReportsAsync();
+        Assert.Equal(2, adminReports.Count);
+        ReportResponse adminBase = adminReports.Single(r => r.Id == baseReport.Id);
+        Assert.NotNull(adminBase.PoliceBlotters);
+        Assert.Single(adminBase.PoliceBlotters!);
+        ReportResponse adminEscapeAlert = adminReports.Single(r => r.ReferenceCode.StartsWith("BLT-", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("[SUSPECT ESCAPING]", adminEscapeAlert.Title);
+        Assert.Equal(IncidentSeverity.Critical, adminEscapeAlert.Severity);
+        Assert.Equal(ResponderVisibilityScope.PnpOnly, adminEscapeAlert.VisibilityScope);
+        Assert.NotNull(adminEscapeAlert.PoliceBlotters);
+
+        List<ReportResponse> pnpReports = await reportService.GetScopedReportsForResponderAsync(ResponderUnitType.PNP);
+        Assert.Equal(2, pnpReports.Count);
+        Assert.All(pnpReports, r => Assert.NotNull(r.PoliceBlotters));
+
+        List<ReportResponse> fireReports = await reportService.GetScopedReportsForResponderAsync(ResponderUnitType.FIRE);
+        Assert.Single(fireReports);
+        Assert.Null(fireReports[0].PoliceBlotters);
+
+        List<ReportResponse> rhuReports = await reportService.GetScopedReportsForResponderAsync(ResponderUnitType.RHU);
+        Assert.Single(rhuReports);
+        Assert.Null(rhuReports[0].PoliceBlotters);
+
+        List<ReportResponse> civReports = await reportService.GetReportsForCivilianAsync(civilian.Id);
+        Assert.Single(civReports);
+        Assert.Null(civReports[0].PoliceBlotters);
+    }
+
     private sealed class StubClaudeBiometricStrategy(ClaudeBiometricIdentityResult result) : IClaudeBiometricIdentityStrategy
     {
         public bool IsConfigured => true;

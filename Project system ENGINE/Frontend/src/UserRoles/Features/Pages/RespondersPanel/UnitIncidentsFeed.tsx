@@ -1662,6 +1662,43 @@ export const UnitIncidentsFeed: React.FC = () => {
                 </div>
               </div>
 
+              {activeAgencyUnit === 'PNP' &&
+                Array.isArray(selectedDetailIncident.policeBlotters) &&
+                selectedDetailIncident.policeBlotters.length > 0 && (
+                  <div className="p-4 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 space-y-2.5 text-xs font-mono text-[#2B010E]">
+                    <div className="flex items-center gap-1.5 font-black uppercase text-[#670626]">
+                      <Shield className="w-4 h-4 text-[#A83B4D]" />
+                      <span>PNP Police Blotter Records ({selectedDetailIncident.policeBlotters.length})</span>
+                    </div>
+                    <div className="space-y-2">
+                      {selectedDetailIncident.policeBlotters.map((blotter) => (
+                        <div
+                          key={blotter.id}
+                          className="p-3 rounded-lg bg-[#F7F1EA] border border-[#670626]/15 space-y-1"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-black text-[#670626]">{blotter.blotterNumber}</span>
+                            {blotter.isSuspectEscaping && (
+                              <span className="px-2 py-0.5 rounded-full bg-rose-700 text-white font-black uppercase text-[10px]">
+                                Suspect Escaping
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-sans font-bold text-[#3B1722]">
+                            {blotter.incidentClassification}
+                          </div>
+                          <div className="text-[#5B2A35]">
+                            Suspect: <strong>{blotter.suspectName || 'Unidentified'}</strong>
+                          </div>
+                          <p className="font-sans text-xs text-[#2B010E] leading-relaxed">
+                            {blotter.narrativeStatement}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
               {(selectedDetailIncident.closureApprovalMode || selectedDetailIncident.closureSummary) && (
                 <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-700/25 space-y-1.5 text-xs font-mono text-emerald-950">
                   {selectedDetailIncident.closureApprovalMode && (

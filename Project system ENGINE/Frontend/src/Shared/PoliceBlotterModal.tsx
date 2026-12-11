@@ -19,6 +19,7 @@ export interface PoliceBlotterModalProps {
 const CLASSIFICATIONS = [
   'Reckless Imprudence Resulting to Physical Injuries / Damage to Property',
   'Vehicular Hit-and-Run Incident',
+  'Suspect Trying to Escape / Fleeing',
   'Alarm and Scandal / Public Disturbance',
   'Robbery / Theft Under Investigation',
   'Physical Assault / Grave Threats',
@@ -38,6 +39,7 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
   const [complainantAddress, setComplainantAddress] = useState('');
   const [suspectName, setSuspectName] = useState('Unidentified / At Large');
   const [suspectDescription, setSuspectDescription] = useState('');
+  const [isSuspectEscaping, setIsSuspectEscaping] = useState(false);
   const [witnesses, setWitnesses] = useState('');
   const [narrativeStatement, setNarrativeStatement] = useState('');
   const [location, setLocation] = useState(defaultLocation);
@@ -50,6 +52,7 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setLocation(defaultLocation);
+      setIsSuspectEscaping(false);
       setErrorMessage(null);
     }
   }, [isOpen, defaultLocation, reportId]);
@@ -73,6 +76,7 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
         complainantAddress: complainantAddress.trim() || undefined,
         suspectName: suspectName.trim() || undefined,
         suspectDescription: suspectDescription.trim() || undefined,
+        isSuspectEscaping,
         witnesses: witnesses.trim() || undefined,
         narrativeStatement: narrativeStatement.trim(),
         incidentLocation: location.trim(),
@@ -181,6 +185,17 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               placeholder="Witnesses (Optional)"
               className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] placeholder-[#9B727D] text-sm focus:outline-none focus:border-[#670626]"
             />
+            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={isSuspectEscaping}
+                onChange={e => setIsSuspectEscaping(e.target.checked)}
+                className="mt-0.5 rounded border-[#670626]/40 text-[#670626] focus:ring-[#670626]"
+              />
+              <span className="text-xs font-semibold text-[#991B1B] leading-snug">
+                Suspect Trying to Escape / Fleeing (creates additional PNP-only alert in Submitted Reports)
+              </span>
+            </label>
           </div>
         </div>
 

@@ -72,12 +72,28 @@ docker compose up -d --build
 docker compose exec -it resqtrack-backend dotnet Backend.dll userdelete
 ```
 
+### Option E: Clear All Sent Reports ONLY (Keep All User Accounts, Biometrics, DutyUnits & Settings)
+Use this when you want to wipe all submitted incident reports, closure evidences, feedbacks, police blotters, dispatch requests, and broadcast alerts **without touching any `Users`, `BiometricEnrollments`, `IdentityVerificationRecords`, `UserConsents`, `DutyUnits`, `IncidentFixtures`, or `Settings`**:
+
+```powershell
+docker exec -i resqtrack-postgres-primary psql -U postgres -d ResQTrackDb -c "TRUNCATE TABLE \"ReportEvidences\", \"ReportFeedbacks\", \"AlertReadStates\", \"PoliceBlotterEntries\", \"DispatchRequests\", \"Reports\" RESTART IDENTITY CASCADE; UPDATE \"DutyUnits\" SET \"Status\" = 1;"
+docker exec -i resqtrack-redis-cache redis-cli FLUSHALL
+```
+
+*(Note: `"DutyUnits"."Status" = 1` resets all units back to `OnDuty` so previously dispatched units become available again.)*
+
 ---
 
 ## 2. Local SQL Server (`localhost\SQLEXPRESS01` / `ResQTrackDb`)
 
 If running without Docker against local SQL Server Express:
 
+Full database recreate:
 ```powershell
 sqlcmd -S "localhost\SQLEXPRESS01" -E -Q "IF DB_ID('ResQTrackDb') IS NOT NULL BEGIN ALTER DATABASE [ResQTrackDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [ResQTrackDb]; END; CREATE DATABASE [ResQTrackDb];"
+```
+
+Clear sent reports ONLY (keep all User accounts):
+```powershell
+sqlcmd -S "localhost\SQLEXPRESS01" -E -d "ResQTrackDb" -Q "DELETE FROM [ReportEvidences]; DELETE FROM [ReportFeedbacks]; DELETE FROM [AlertReadStates]; DELETE FROM [PoliceBlotterEntries]; DELETE FROM [DispatchRequests]; DELETE FROM [Reports]; UPDATE [DutyUnits] SET [Status] = 1;"
 ```
