@@ -314,6 +314,46 @@ public static class OpenLocationCodeHelper
         return string.Equals(Encode(latitude, longitude, area.CodeLength), fullCode, StringComparison.Ordinal);
     }
 
+    public static bool IsValidWgs84Coordinate(double latitude, double longitude) =>
+        double.IsFinite(latitude) &&
+        double.IsFinite(longitude) &&
+        latitude is >= -LatitudeMax and <= LatitudeMax &&
+        longitude is >= -LongitudeMax and <= LongitudeMax &&
+        (Math.Abs(latitude) >= 0.0001 || Math.Abs(longitude) >= 0.0001);
+
+    public static bool TryResolveCoordinates(
+        double latitude,
+        double longitude,
+        string? locationLabel,
+        out double resolvedLatitude,
+        out double resolvedLongitude)
+    {
+        if (IsValidWgs84Coordinate(latitude, longitude))
+        {
+            resolvedLatitude = latitude;
+            resolvedLongitude = longitude;
+            return true;
+        }
+
+        if (TryExtractLeadingPlusCode(locationLabel, out string leadingCode))
+        {
+            string fullCode = IsFull(leadingCode)
+                ? leadingCode
+                : RecoverNearest(leadingCode, KatipunanReferenceLatitude, KatipunanReferenceLongitude);
+            PlusCodeArea area = Decode(fullCode);
+            if (IsValidWgs84Coordinate(area.CenterLatitude, area.CenterLongitude))
+            {
+                resolvedLatitude = area.CenterLatitude;
+                resolvedLongitude = area.CenterLongitude;
+                return true;
+            }
+        }
+
+        resolvedLatitude = 0.0;
+        resolvedLongitude = 0.0;
+        return false;
+    }
+
     /// <summary>Prepends the municipal Plus Code for the coordinates unless the label already starts with a matching Plus Code.</summary>
     public static string FormatWithPlusCode(double latitude, double longitude, string? barangayMunicipalityProvince)
     {
@@ -324,6 +364,11 @@ public static class OpenLocationCodeHelper
         if (MatchesCoordinates(cleanedLabel, safeLat, safeLng, KatipunanReferenceLatitude, KatipunanReferenceLongitude))
         {
             return TruncateLabel(cleanedLabel);
+        }
+
+        if (TryExtractLeadingPlusCode(cleanedLabel, out string mismatchedCode))
+        {
+            cleanedLabel = cleanedLabel[mismatchedCode.Length..].TrimStart(' ', ',', ';', '-');
         }
 
         string displayCode = Shorten(

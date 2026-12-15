@@ -115,9 +115,45 @@ public class DispatchRequestService(
             string.Equals(originUnit, "LDRRMO", StringComparison.Ordinal) ? "RHU" : "LDRRMO");
 
         string sanitizedLocationLabel = InputSanitizer.Sanitize(request.LocationLabel);
-        string resolvedLocationLabel = string.IsNullOrWhiteSpace(sanitizedLocationLabel)
-            ? OpenLocationCodeHelper.FormatWithPlusCode(request.Latitude, request.Longitude, "Katipunan, Zamboanga del Norte (7109)")
-            : sanitizedLocationLabel;
+        double resolvedLatitude;
+        double resolvedLongitude;
+        if (!OpenLocationCodeHelper.TryResolveCoordinates(
+                request.Latitude,
+                request.Longitude,
+                sanitizedLocationLabel,
+                out resolvedLatitude,
+                out resolvedLongitude))
+        {
+            if (request.IncidentId is { } sourceIncidentId && sourceIncidentId != Guid.Empty && reportRepo is not null)
+            {
+                Report? linkedReport = await reportRepo.GetByIdAsync(sourceIncidentId, ct);
+                if (linkedReport is not null &&
+                    OpenLocationCodeHelper.IsValidWgs84Coordinate(
+                        linkedReport.CurrentLatitude ?? linkedReport.Latitude,
+                        linkedReport.CurrentLongitude ?? linkedReport.Longitude))
+                {
+                    resolvedLatitude = linkedReport.CurrentLatitude ?? linkedReport.Latitude;
+                    resolvedLongitude = linkedReport.CurrentLongitude ?? linkedReport.Longitude;
+                }
+                else
+                {
+                    resolvedLatitude = OpenLocationCodeHelper.KatipunanReferenceLatitude;
+                    resolvedLongitude = OpenLocationCodeHelper.KatipunanReferenceLongitude;
+                }
+            }
+            else
+            {
+                resolvedLatitude = OpenLocationCodeHelper.KatipunanReferenceLatitude;
+                resolvedLongitude = OpenLocationCodeHelper.KatipunanReferenceLongitude;
+            }
+        }
+
+        string resolvedLocationLabel = OpenLocationCodeHelper.FormatWithPlusCode(
+            resolvedLatitude,
+            resolvedLongitude,
+            string.IsNullOrWhiteSpace(sanitizedLocationLabel)
+                ? "Katipunan, Zamboanga del Norte (7109)"
+                : sanitizedLocationLabel);
 
         var record = new DispatchRequestRecord
         {
@@ -130,8 +166,8 @@ public class DispatchRequestService(
             Severity = Truncate(InputSanitizer.Sanitize(string.IsNullOrWhiteSpace(request.Severity) ? "High" : request.Severity), 32),
             Status = Truncate(initialStatus, 32),
             LocationLabel = Truncate(resolvedLocationLabel, 255),
-            Latitude = request.Latitude,
-            Longitude = request.Longitude,
+            Latitude = resolvedLatitude,
+            Longitude = resolvedLongitude,
             IpAddress = TruncateOptional(InputSanitizer.Sanitize(request.IpAddress ?? ipAddress), 64),
             RequestedByUserId = effectiveUserId == Guid.Empty ? null : effectiveUserId,
             RequestedByName = Truncate(resolvedRequesterName, 150),

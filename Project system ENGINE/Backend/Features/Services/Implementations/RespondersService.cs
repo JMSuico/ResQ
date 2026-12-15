@@ -220,6 +220,25 @@ public class RespondersService(
         {
             string titlePrefix = entry.IsSuspectEscaping ? "[SUSPECT ESCAPING]" : "[POLICE BLOTTER]";
             string suspectLabel = string.IsNullOrWhiteSpace(entry.SuspectName) ? "Unidentified Suspect" : entry.SuspectName;
+            double reportLat = OpenLocationCodeHelper.KatipunanReferenceLatitude;
+            double reportLng = OpenLocationCodeHelper.KatipunanReferenceLongitude;
+            if (entry.ReportId is { } sourceReportId && sourceReportId != Guid.Empty)
+            {
+                Report? sourceReport = await db.Reports
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(r => r.Id == sourceReportId, ct);
+                if (sourceReport is not null)
+                {
+                    double candidateLat = sourceReport.CurrentLatitude ?? sourceReport.Latitude;
+                    double candidateLng = sourceReport.CurrentLongitude ?? sourceReport.Longitude;
+                    if (OpenLocationCodeHelper.IsValidWgs84Coordinate(candidateLat, candidateLng))
+                    {
+                        reportLat = candidateLat;
+                        reportLng = candidateLng;
+                    }
+                }
+            }
+
             var blotterReport = new Report
             {
                 Id = Guid.NewGuid(),
@@ -233,9 +252,9 @@ public class RespondersService(
                 Severity = entry.IsSuspectEscaping ? IncidentSeverity.Critical : IncidentSeverity.High,
                 Status = ReportStatus.Verified,
                 VisibilityScope = ResponderVisibilityScope.PnpOnly,
-                Latitude = 8.5147,
-                Longitude = 123.2842,
-                LocationLabel = entry.IncidentLocation,
+                Latitude = reportLat,
+                Longitude = reportLng,
+                LocationLabel = OpenLocationCodeHelper.FormatWithPlusCode(reportLat, reportLng, entry.IncidentLocation),
                 RecommendedAgencyUnit = "PNP Police",
                 CreatedAt = entry.CreatedAt,
                 VerifiedAt = entry.CreatedAt
