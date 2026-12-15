@@ -49,8 +49,22 @@ public class ReportService(
             throw new ArgumentException("Incident title cannot be empty.");
         }
 
+        if (!OpenLocationCodeHelper.TryResolveCoordinates(
+                request.Latitude,
+                request.Longitude,
+                request.LocationLabel,
+                out double resolvedLatitude,
+                out double resolvedLongitude))
+        {
+            throw new ArgumentException("Valid GPS coordinates (non-zero latitude and longitude) or a valid Plus Code are required.");
+        }
+
         string sanitizedNote = Truncate(InputSanitizer.Sanitize(request.Note), 2000);
-        string sanitizedLocationLabel = Truncate(InputSanitizer.Sanitize(request.LocationLabel), 255);
+        string rawLocationLabel = Truncate(InputSanitizer.Sanitize(request.LocationLabel), 255);
+        string sanitizedLocationLabel = OpenLocationCodeHelper.FormatWithPlusCode(
+            resolvedLatitude,
+            resolvedLongitude,
+            rawLocationLabel);
 
         var reporter = await userRepo.GetByIdAsync(reporterId, ct);
 
@@ -302,8 +316,8 @@ public class ReportService(
             Category = safeCategory,
             Severity = safeSeverity,
             Status = aiAutoApproved ? ReportStatus.Verified : ReportStatus.Reported,
-            Latitude = request.Latitude,
-            Longitude = request.Longitude,
+            Latitude = resolvedLatitude,
+            Longitude = resolvedLongitude,
             GpsAccuracyMeters = request.GpsAccuracyMeters,
             IsHardwareGeolocated = request.IsHardwareGeolocated ?? false,
             IsBlurry = isBlurryReport,
@@ -1059,6 +1073,11 @@ public class ReportService(
 
     public async Task<bool> RecordDistressBeaconAsync(Guid reportId, DistressBeaconRequest beacon, CancellationToken ct = default)
     {
+        if (!OpenLocationCodeHelper.IsValidWgs84Coordinate(beacon.Latitude, beacon.Longitude))
+        {
+            return false;
+        }
+
         var report = await reportRepo.GetByIdAsync(reportId, ct);
         if (report == null) return false;
 
@@ -1074,7 +1093,16 @@ public class ReportService(
         }
         if (SanitizeOptionalSingleLine(beacon.LocationLabel, 255) is { } sanitizedLocationLabel)
         {
-            report.LocationLabel = sanitizedLocationLabel;
+            report.LocationLabel = OpenLocationCodeHelper.TryExtractLeadingPlusCode(sanitizedLocationLabel, out _)
+                ? OpenLocationCodeHelper.FormatWithPlusCode(beacon.Latitude, beacon.Longitude, sanitizedLocationLabel)
+                : sanitizedLocationLabel;
+        }
+        else if (OpenLocationCodeHelper.TryExtractLeadingPlusCode(report.LocationLabel, out _))
+        {
+            report.LocationLabel = OpenLocationCodeHelper.FormatWithPlusCode(
+                beacon.Latitude,
+                beacon.Longitude,
+                report.LocationLabel);
         }
 
         await reportRepo.UpdateAsync(report, ct);

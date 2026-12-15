@@ -2289,6 +2289,116 @@ public class PerformChallengeAndRegressionTests
         Assert.Null(civReports[0].PoliceBlotters);
     }
 
+    [Fact]
+    public async Task BackendLocationAccuracy_CreateReportBeaconAndEscapingBlotter_ReconcilePlusCodesAndRejectNullIsland()
+    {
+        using var db = CreateInMemoryDbContext();
+        User civilian = await SeedUserAsync(db, UserRole.Civilian, ResponderUnitType.None, "civ.locfix@resqtrack.gov.ph");
+        User pnpUser = await SeedUserAsync(db, UserRole.Responder, ResponderUnitType.PNP, "pnp.locfix@resqtrack.gov.ph");
+        string uploadsRoot = Path.Combine(Path.GetTempPath(), $"resq_locfix_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(uploadsRoot);
+
+        try
+        {
+            ReportService reportService = CreateReportService(db);
+
+            // 1. Null Island (0, 0) without Plus Code must fail closed
+            await Assert.ThrowsAsync<ArgumentException>(() => reportService.CreateReportAsync(
+                civilian.Id,
+                new CreateReportRequest(
+                    Title: "Invalid zero coordinate incident",
+                    Note: "Missing GPS",
+                    Category: IncidentCategory.VehicularAccident,
+                    Severity: IncidentSeverity.High,
+                    Latitude: 0.0,
+                    Longitude: 0.0,
+                    GpsAccuracyMeters: null,
+                    IsHardwareGeolocated: false,
+                    IsBlurry: false,
+                    RequiresManualVerification: false,
+                    LocationLabel: "Barangay Uno",
+                    ImageDataUrl: null),
+                uploadsRoot));
+
+            // 2. Stale leading Plus Code must be replaced cleanly with the accurate Plus Code for submitted GPS
+            const double trueLat = 8.5198;
+            const double trueLng = 123.2914;
+            string expectedShortCode = OpenLocationCodeHelper.Shorten(
+                OpenLocationCodeHelper.Encode(trueLat, trueLng, 11),
+                OpenLocationCodeHelper.KatipunanReferenceLatitude,
+                OpenLocationCodeHelper.KatipunanReferenceLongitude);
+
+            ReportResponse created = await reportService.CreateReportAsync(
+                civilian.Id,
+                new CreateReportRequest(
+                    Title: "Highway incident with stale Plus Code",
+                    Note: "Real GPS moved",
+                    Category: IncidentCategory.VehicularAccident,
+                    Severity: IncidentSeverity.High,
+                    Latitude: trueLat,
+                    Longitude: trueLng,
+                    GpsAccuracyMeters: 5.0,
+                    IsHardwareGeolocated: true,
+                    IsBlurry: false,
+                    RequiresManualVerification: false,
+                    LocationLabel: "G76J+526, Barangay Uno, Katipunan",
+                    ImageDataUrl: null),
+                uploadsRoot);
+
+            Assert.StartsWith(expectedShortCode, created.LocationLabel, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("G76J+526", created.LocationLabel, StringComparison.OrdinalIgnoreCase);
+
+            // 3. Distress beacon (0, 0) glitch must be rejected without corrupting saved coordinates
+            bool invalidBeaconAccepted = await reportService.RecordDistressBeaconAsync(
+                created.Id,
+                new DistressBeaconRequest(Latitude: 0.0, Longitude: 0.0, GpsAccuracyMeters: 12.0));
+            Assert.False(invalidBeaconAccepted);
+
+            Report unchangedReport = await db.Reports.AsNoTracking().FirstAsync(r => r.Id == created.Id);
+            Assert.Equal(trueLat, unchangedReport.Latitude, precision: 4);
+            Assert.Equal(trueLng, unchangedReport.Longitude, precision: 4);
+
+            // 4. Linked escaping-suspect blotter inherits exact report coordinates
+            var respondersService = new RespondersService(
+                new DutyUnitRepository(db),
+                new IncidentFixtureRepository(db),
+                new AuditLogRepository(db),
+                db);
+
+            var blotterResult = await respondersService.FileBlotterAsync(
+                new CreateBlotterRequest(
+                    ReportId: created.Id,
+                    IncidentClassification: "Suspect Trying to Escape / Fleeing",
+                    ComplainantName: civilian.FullName,
+                    ComplainantContact: null,
+                    ComplainantAddress: "Barangay Uno",
+                    SuspectName: "Fleeing Driver",
+                    SuspectDescription: "Blue shirt",
+                    Witnesses: null,
+                    NarrativeStatement: "Suspect ran east from collision.",
+                    IncidentLocation: "Barangay Uno, Katipunan",
+                    IncidentDateTime: DateTime.UtcNow,
+                    InvestigatingOfficerName: "P/Cpl. Reyes",
+                    InvestigatingOfficerBadge: "PNP-7701",
+                    Station: "Katipunan Municipal Police Station",
+                    IsSuspectEscaping: true),
+                pnpUser.Id);
+            Assert.True(blotterResult.Success, blotterResult.Error);
+
+            Report escapeReport = await db.Reports.AsNoTracking()
+                .FirstAsync(r => r.ReferenceCode.StartsWith("BLT-"));
+            Assert.Equal(trueLat, escapeReport.Latitude, precision: 4);
+            Assert.Equal(trueLng, escapeReport.Longitude, precision: 4);
+        }
+        finally
+        {
+            if (Directory.Exists(uploadsRoot))
+            {
+                Directory.Delete(uploadsRoot, recursive: true);
+            }
+        }
+    }
+
     private sealed class StubClaudeBiometricStrategy(ClaudeBiometricIdentityResult result) : IClaudeBiometricIdentityStrategy
     {
         public bool IsConfigured => true;
