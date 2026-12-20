@@ -131,6 +131,58 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'VisibilityScope') IS NULL ALTER TABLE [dbo].[Reports] ADD [VisibilityScope] INT NOT NULL CONSTRAINT [DF_Reports_VisibilityScope] DEFAULT 0;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'InvestigationStatus') IS NULL ALTER TABLE [dbo].[Reports] ADD [InvestigationStatus] INT NOT NULL CONSTRAINT [DF_Reports_InvestigationStatus] DEFAULT 0;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'InvestigationStatusUpdatedAt') IS NULL ALTER TABLE [dbo].[Reports] ADD [InvestigationStatusUpdatedAt] DATETIME2 NULL;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'ClientRequestId') IS NULL ALTER TABLE [dbo].[Reports] ADD [ClientRequestId] UNIQUEIDENTIFIER NULL;",
+            """
+            IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL
+               AND COL_LENGTH('dbo.Reports', 'ClientRequestId') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys.indexes
+                   WHERE name = N'IX_Reports_ClientRequestId'
+                     AND object_id = OBJECT_ID(N'dbo.Reports')
+               )
+            BEGIN
+                CREATE UNIQUE INDEX [IX_Reports_ClientRequestId] ON [dbo].[Reports]([ClientRequestId]) WHERE [ClientRequestId] IS NOT NULL;
+            END
+            """,
+            """
+            IF OBJECT_ID(N'dbo.UserDeviceTokens', N'U') IS NULL AND OBJECT_ID(N'dbo.Users', N'U') IS NOT NULL
+            BEGIN
+                CREATE TABLE [dbo].[UserDeviceTokens] (
+                    [Id] UNIQUEIDENTIFIER NOT NULL CONSTRAINT [PK_UserDeviceTokens] PRIMARY KEY,
+                    [UserId] UNIQUEIDENTIFIER NOT NULL CONSTRAINT [FK_UserDeviceTokens_Users_UserId] FOREIGN KEY REFERENCES [dbo].[Users]([Id]) ON DELETE CASCADE,
+                    [PushToken] NVARCHAR(512) NOT NULL,
+                    [Platform] NVARCHAR(16) NOT NULL CONSTRAINT [DF_UserDeviceTokens_Platform] DEFAULT N'android',
+                    [AppVersion] NVARCHAR(32) NOT NULL CONSTRAINT [DF_UserDeviceTokens_AppVersion] DEFAULT N'',
+                    [IsActive] BIT NOT NULL CONSTRAINT [DF_UserDeviceTokens_IsActive] DEFAULT 1,
+                    [RegisteredAtUtc] DATETIME2 NOT NULL,
+                    [LastSeenAtUtc] DATETIME2 NOT NULL
+                );
+                CREATE UNIQUE INDEX [IX_UserDeviceTokens_PushToken] ON [dbo].[UserDeviceTokens]([PushToken]);
+                CREATE INDEX [IX_UserDeviceTokens_UserId] ON [dbo].[UserDeviceTokens]([UserId]);
+            END
+            """,
+            """
+            IF OBJECT_ID(N'dbo.UserDeviceTokens', N'U') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys.indexes
+                   WHERE name = N'IX_UserDeviceTokens_PushToken'
+                     AND object_id = OBJECT_ID(N'dbo.UserDeviceTokens')
+               )
+            BEGIN
+                CREATE UNIQUE INDEX [IX_UserDeviceTokens_PushToken] ON [dbo].[UserDeviceTokens]([PushToken]);
+            END
+            """,
+            """
+            IF OBJECT_ID(N'dbo.UserDeviceTokens', N'U') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys.indexes
+                   WHERE name = N'IX_UserDeviceTokens_UserId'
+                     AND object_id = OBJECT_ID(N'dbo.UserDeviceTokens')
+               )
+            BEGIN
+                CREATE INDEX [IX_UserDeviceTokens_UserId] ON [dbo].[UserDeviceTokens]([UserId]);
+            END
+            """,
             """
             IF OBJECT_ID('BiometricEnrollments') IS NOT NULL
             BEGIN
@@ -493,6 +545,34 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"VisibilityScope\" integer NOT NULL DEFAULT 0;",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"InvestigationStatus\" integer NOT NULL DEFAULT 0;",
             "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"InvestigationStatusUpdatedAt\" timestamp with time zone NULL;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"ClientRequestId\" uuid;",
+            """
+            DO $$
+            BEGIN
+                IF COALESCE(to_regclass('"Reports"'), to_regclass('public."Reports"')) IS NOT NULL THEN
+                    CREATE UNIQUE INDEX IF NOT EXISTS "IX_Reports_ClientRequestId" ON "Reports"("ClientRequestId") WHERE "ClientRequestId" IS NOT NULL;
+                END IF;
+            END $$;
+            """,
+            """
+            DO $$
+            BEGIN
+                IF COALESCE(to_regclass('"Users"'), to_regclass('public."Users"')) IS NOT NULL THEN
+                    CREATE TABLE IF NOT EXISTS "UserDeviceTokens" (
+                        "Id" uuid PRIMARY KEY,
+                        "UserId" uuid NOT NULL REFERENCES "Users"("Id") ON DELETE CASCADE,
+                        "PushToken" character varying(512) NOT NULL,
+                        "Platform" character varying(16) NOT NULL DEFAULT 'android',
+                        "AppVersion" character varying(32) NOT NULL DEFAULT '',
+                        "IsActive" boolean NOT NULL DEFAULT true,
+                        "RegisteredAtUtc" timestamp with time zone NOT NULL,
+                        "LastSeenAtUtc" timestamp with time zone NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserDeviceTokens_PushToken" ON "UserDeviceTokens"("PushToken");
+                    CREATE INDEX IF NOT EXISTS "IX_UserDeviceTokens_UserId" ON "UserDeviceTokens"("UserId");
+                END IF;
+            END $$;
+            """,
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"VerificationTokenId\" character varying(64);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"AuthenticityVerdict\" character varying(40);",
             "ALTER TABLE IF EXISTS \"IdentityVerificationRecords\" ADD COLUMN IF NOT EXISTS \"FaceToIdMatchScore\" numeric(5,4);",

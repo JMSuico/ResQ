@@ -76,19 +76,51 @@ public class SessionVerificationMiddleware(RequestDelegate next)
         return false;
     }
 
+    private static bool IsMobilePortalRequest(HttpRequest request) =>
+        request.Headers.TryGetValue("X-Client-Portal", out var portalVal) &&
+        string.Equals(portalVal.ToString().Trim(), "Mobile", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ExtractSessionToken(HttpRequest request, bool isTacticalHub)
+    {
+        string authHeader = request.Headers.Authorization.ToString();
+        if (authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            string bearerToken = authHeader["Bearer ".Length..].Trim();
+            if (!string.IsNullOrWhiteSpace(bearerToken))
+                return bearerToken;
+        }
+
+        if (request.Headers.TryGetValue("X-Session-Token", out var sessionTokenHeader))
+        {
+            string customToken = sessionTokenHeader.ToString().Trim();
+            if (!string.IsNullOrWhiteSpace(customToken))
+                return customToken;
+        }
+
+        if (isTacticalHub && request.Query.TryGetValue("access_token", out var accessTokenVal))
+        {
+            string queryToken = accessTokenVal.ToString().Trim();
+            if (!string.IsNullOrWhiteSpace(queryToken))
+                return queryToken;
+        }
+
+        return SessionCookieHelper.ExtractToken(request);
+    }
+
     public async Task InvokeAsync(HttpContext context, ISessionRepository sessionRepo, IUserRepository userRepo)
     {
         string rawPath = context.Request.Path.Value?.ToLowerInvariant() ?? string.Empty;
         string path = rawPath.TrimEnd('/');
+        bool isTacticalHub = path == "/hubs/tactical" || path.StartsWith("/hubs/tactical/");
 
         // Skip only explicit public routes: health checks, static non-API paths, and pre-registration identity extraction endpoints.
-        if (path == "/api/health" || path == "/health" || path.StartsWith("/api/health") || !path.StartsWith("/api") || PublicPaths.Contains(path) || PublicIdentityPaths.Contains(path))
+        if (path == "/api/health" || path == "/health" || path.StartsWith("/api/health") || (!path.StartsWith("/api") && !isTacticalHub) || PublicPaths.Contains(path) || PublicIdentityPaths.Contains(path))
         {
             await next(context);
             return;
         }
 
-        string? token = SessionCookieHelper.ExtractToken(context.Request);
+        string? token = ExtractSessionToken(context.Request, isTacticalHub);
         if (string.IsNullOrWhiteSpace(token))
         {
             // For session endpoint, allow null to return empty/unauthorized without throwing
@@ -131,6 +163,18 @@ public class SessionVerificationMiddleware(RequestDelegate next)
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             await context.Response.WriteAsJsonAsync(new { message = "Port 1996 is restricted to LDRRMO Admin personnel." });
+            return;
+        }
+
+        // Enforce Mobile Portal Isolation: LDRRMO_Admin must sign in on the LDRRMO Web Command Portal
+        if (IsMobilePortalRequest(context.Request) && user.Role == UserRole.LDRRMO_Admin)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                message = "Admin accounts must sign in on the LDRRMO Web Command Portal.",
+                code = "ADMIN_MOBILE_FORBIDDEN"
+            });
             return;
         }
 

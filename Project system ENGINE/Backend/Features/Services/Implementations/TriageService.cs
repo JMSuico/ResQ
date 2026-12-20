@@ -28,7 +28,8 @@ public class TriageService(
     IAlertRepository? alertRepo = null,
     IStandbyResponderAutoDispatchStrategy? standbyDispatchStrategy = null,
     ISettingsRepository? settingsRepo = null,
-    AppDbContext? db = null) : ITriageService
+    AppDbContext? db = null,
+    ITacticalRealtimePublisher? realtimePublisher = null) : ITriageService
 {
     private const string LdrrmoNotDeployableError =
         "LDRRMO is a command authority and cannot be dispatched as a field responder. Allowed agencies: RHU (Medic), FIRE (BFP), PNP.";
@@ -121,8 +122,10 @@ public class TriageService(
         if (request.Status == ReportStatus.Verified && report.AllocatedUnitId == null)
         {
             await TryAutoDispatchVerifiedReportAsync(report, ct);
+            report = await reportRepo.GetByIdAsync(reportId, ct) ?? report;
         }
 
+        await PublishReportUpdatedAsync(report, ct: ct);
         return (true, null);
     }
 
@@ -367,6 +370,7 @@ public class TriageService(
             : $"ReportId: {reportId}, Append: {effectiveAppend}, AllocatedUnits: {string.Join(", ", resolvedUnits.Select(u => $"{u.UnitCode} ({u.Agency})"))}, AdminId: {adminId}";
 
         await AppendAuditLogAsync(adminId, auditAction, auditPayload, ct);
+        await PublishReportUpdatedAsync(report, ct: ct);
 
         return (true, null);
     }
@@ -586,6 +590,7 @@ public class TriageService(
             await tx.CommitAsync(ct);
 
         ReportResponse reportResponse = ReportService.MapToResponse(report, dispatchedUnits: activeUnits);
+        await PublishReportUpdatedAsync(report, activeUnits, ct);
         string summaryMessage = activeUnits.Count == 0
             ? "All unit deployments cancelled for this incident."
             : $"Deployment updated ({activeUnits.Count} active unit(s), {addedUnitIds.Count} added, {cancelledUnitIds.Count} cancelled).";
@@ -614,7 +619,25 @@ public class TriageService(
             $"ReportId: {reportId}, Severity: {severity}, VerifierId: {adminId}",
             ct);
 
+        await PublishReportUpdatedAsync(report, ct: ct);
         return (true, null);
+    }
+
+    private async Task PublishReportUpdatedAsync(
+        Report report,
+        List<DispatchedUnitSummaryDto>? preloadedUnits = null,
+        CancellationToken ct = default)
+    {
+        if (realtimePublisher is null)
+            return;
+
+        List<DispatchedUnitSummaryDto> activeUnits = preloadedUnits ?? (db is not null
+            ? await DispatchAllocationHelper.LoadActiveDispatchedUnitsForReportAsync(db, report, ct)
+            : DispatchAllocationHelper.BuildActiveDispatchedUnitList(report, [], new Dictionary<Guid, DutyUnit>()));
+
+        await realtimePublisher.PublishReportUpdatedAsync(
+            ReportService.MapToResponse(report, dispatchedUnits: activeUnits),
+            ct);
     }
 
     private async Task<(DutyUnit? Unit, string? Error, bool IsNotFound, List<DutyUnit>? CachedUnits)> TryResolveDeployableUnitAsync(

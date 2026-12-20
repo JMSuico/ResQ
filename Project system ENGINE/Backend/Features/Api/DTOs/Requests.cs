@@ -116,7 +116,8 @@ public record CreateReportRequest(
     List<string>? RequestedResponderAgencies = null,
     List<Guid>? RequestedResponderUnitIds = null,
     bool? AutoSelectRespondersWithAi = null,
-    ResponderVisibilityScope? VisibilityScope = null
+    ResponderVisibilityScope? VisibilityScope = null,
+    Guid? ClientRequestId = null
 );
 
 public record SubmitClosureEvidenceRequest(

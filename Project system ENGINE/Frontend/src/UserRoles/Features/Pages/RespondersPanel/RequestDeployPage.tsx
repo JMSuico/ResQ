@@ -35,6 +35,7 @@ import {
   Upload
 } from 'lucide-react';
 import {
+  AuthenticatedImage,
   SearchBar,
   TableCardToggle,
   useTableCardView,
@@ -1087,7 +1088,7 @@ export const RequestDeployPage: FC = () => {
                         <td className="py-4 px-4">
                           <div className="flex items-center gap-3">
                             {item.evidenceUrl ? (
-                              <img
+                              <AuthenticatedImage
                                 src={item.evidenceUrl}
                                 alt={item.incidentTitle}
                                 className="w-12 h-12 rounded-xl object-cover border border-[#670626]/20 flex-shrink-0"
@@ -1259,7 +1260,7 @@ export const RequestDeployPage: FC = () => {
                   <div>
                     <div className="relative h-44 w-full bg-[#4A041A] overflow-hidden flex items-center justify-center">
                       {item.evidenceUrl ? (
-                        <img
+                        <AuthenticatedImage
                           src={item.evidenceUrl}
                           alt={item.incidentTitle}
                           className="w-full h-full object-cover opacity-90"
@@ -1601,7 +1602,7 @@ export const RequestDeployPage: FC = () => {
           <div className="space-y-5 text-sm text-[#2B010E]">
             <div className="relative h-56 w-full rounded-xl overflow-hidden border border-[#670626]/20 bg-[#4A041A] flex items-center justify-center">
               {selectedRecord.evidenceUrl ? (
-                <img
+                <AuthenticatedImage
                   src={selectedRecord.evidenceUrl}
                   alt={selectedRecord.incidentTitle}
                   className="w-full h-full object-cover"

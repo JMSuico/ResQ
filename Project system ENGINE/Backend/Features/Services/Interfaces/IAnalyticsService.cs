@@ -16,4 +16,5 @@ public interface IAnalyticsService
     Task<HeatmapMatrixResponse> GetHeatmapMatrixAsync(CancellationToken ct = default);
     Task<AnalyticsOverviewResponse> GetOverviewAsync(CancellationToken ct = default);
     Task<RoleAnalyticsDashboardResponse> GetRoleDashboardAsync(UserRole role, Guid userId, ResponderUnitType callerUnit, string horizon = "30d", CancellationToken ct = default);
+    Task<ResponderUnitType> ResolveUserUnitAsync(Guid userId, CancellationToken ct = default);
 }

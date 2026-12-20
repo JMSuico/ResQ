@@ -19,6 +19,7 @@ public interface IReportService
     Task<List<ReportResponse>> GetReportsForCivilianAsync(Guid reporterId, CancellationToken ct = default);
     Task<string?> GetReportImagePathAsync(Guid reportId, CancellationToken ct = default);
     Task<Guid> ResolveReporterIdAsync(Guid? currentUserId, CancellationToken ct = default);
+    Task<ResponderUnitType> ResolveUserUnitAsync(Guid userId, CancellationToken ct = default);
     Task<bool> RecordDistressBeaconAsync(Guid reportId, DistressBeaconRequest beacon, CancellationToken ct = default);
     Task<AiAutoApproveReportResult> AutoApprovePendingReportWithAiAsync(Guid reportId, Guid actorUserId, CancellationToken ct = default);
     Task<List<ReportEvidenceResponse>> GetReportEvidencesAsync(Guid reportId, CancellationToken ct = default);

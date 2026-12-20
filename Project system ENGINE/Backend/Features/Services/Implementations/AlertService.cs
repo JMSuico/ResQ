@@ -22,7 +22,8 @@ public class AlertService(
     IAuditLogRepository auditRepo,
     IUserRepository userRepo,
     IWebHostEnvironment? env = null,
-    AppDbContext? db = null) : IAlertService
+    AppDbContext? db = null,
+    ITacticalRealtimePublisher? realtimePublisher = null) : IAlertService
 {
     private const string DefaultNonIncidentWarningMessage =
         "Warning: Non-incident, selfie, groupie, or joke images are not permitted for emergency dispatch.";
@@ -244,6 +245,30 @@ public class AlertService(
             Timestamp = now
         }, ct);
 
+        if (realtimePublisher is not null)
+        {
+            var alertDto = new AlertResponse(
+                ReportId: report.Id,
+                ReferenceCode: report.ReferenceCode,
+                Title: report.Title,
+                Category: report.Category,
+                Severity: report.Severity,
+                Status: report.Status,
+                Timestamp: report.VerifiedAt ?? report.CreatedAt,
+                IsRead: false,
+                HasImage: !string.IsNullOrWhiteSpace(report.ImageCapturePath),
+                ImageUrl: !string.IsNullOrWhiteSpace(report.ImageCapturePath) ? $"/api/reports/{report.Id}/image" : null,
+                TargetAudience: "ALL",
+                TargetUnit: "ALL",
+                ReporterId: report.ReporterId,
+                MilestoneStatus: report.Status.ToString(),
+                Message: report.Note,
+                AiVerificationStatus: null,
+                IsNonIncidentWarning: false
+            );
+            await realtimePublisher.PublishAlertBroadcastAsync(alertDto, ct);
+        }
+
         return new { message = "Broadcast successfully dispatched to all operational units and civilians.", alertId = reportId.ToString() };
     }
 
@@ -300,6 +325,31 @@ public class AlertService(
                 "CIVILIAN_NON_INCIDENT_WARNING_SENT",
                 $"ReportId: {report.Id}, Code: {report.ReferenceCode}, ReporterId: {report.ReporterId}, Reason: {Truncate(sanitizedWarning, 300)}",
                 ct);
+
+            if (realtimePublisher is not null)
+            {
+                await realtimePublisher.PublishAlertBroadcastAsync(
+                    new AlertResponse(
+                        ReportId: report.Id,
+                        ReferenceCode: report.ReferenceCode,
+                        Title: report.Title,
+                        Category: Enum.IsDefined(report.Category) ? report.Category : IncidentCategory.VehicularAccident,
+                        Severity: Enum.IsDefined(report.Severity) ? report.Severity : IncidentSeverity.Medium,
+                        Status: report.Status,
+                        Timestamp: now,
+                        IsRead: false,
+                        HasImage: !string.IsNullOrWhiteSpace(report.ImageCapturePath),
+                        ImageUrl: !string.IsNullOrWhiteSpace(report.ImageCapturePath) ? $"/api/reports/{report.Id}/image" : null,
+                        TargetAudience: "CIVILIAN",
+                        TargetUnit: "CIVILIAN",
+                        ReporterId: report.ReporterId,
+                        MilestoneStatus: report.Status.ToString(),
+                        Message: sanitizedWarning,
+                        AiVerificationStatus: ExtractAlertAiVerificationStatus(report, true),
+                        IsNonIncidentWarning: true),
+                    ct);
+                await realtimePublisher.PublishReportUpdatedAsync(ReportService.MapToResponse(report), ct);
+            }
 
             return (true, false, false, null, report.Id);
         }

@@ -139,4 +139,6 @@ public class Report
     public InvestigationStatus InvestigationStatus { get; set; } = InvestigationStatus.Unspecified;
 
     public DateTime? InvestigationStatusUpdatedAt { get; set; }
+
+    public Guid? ClientRequestId { get; set; }
 }

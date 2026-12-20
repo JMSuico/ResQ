@@ -56,6 +56,11 @@ public class AnalyticsService(AppDbContext db) : IAnalyticsService
         CancellationToken ct = default) =>
         await ExecuteGetRoleDashboardAsync(role, userId, callerUnit, horizon, ct);
 
+    public async Task<ResponderUnitType> ResolveUserUnitAsync(Guid userId, CancellationToken ct = default) =>
+        userId == Guid.Empty || db is null
+            ? ResponderUnitType.None
+            : await db.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Unit).FirstOrDefaultAsync(ct);
+
     private static DateTime ToPht(DateTime utc) =>
         DateTime.SpecifyKind(utc, DateTimeKind.Utc).Add(PhtOffset);
 
