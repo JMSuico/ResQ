@@ -78,10 +78,22 @@ public class AuthController(
     {
         string ip = ClientNetworkHelper.ResolveClientIpAddress(HttpContext) ?? "127.0.0.1";
         string ua = Request.Headers.UserAgent.ToString();
+        LoginRequest effectiveRequest = string.IsNullOrWhiteSpace(request.PortalOrigin) && IsMobileClientPortalHeader()
+            ? request with { PortalOrigin = "Mobile" }
+            : request;
 
-        var (success, error, rawToken, session) = await authService.LoginAsync(request, ip, ua, ct);
+        var (success, error, rawToken, session) = await authService.LoginAsync(effectiveRequest, ip, ua, ct);
         if (!success || session == null || string.IsNullOrWhiteSpace(rawToken))
         {
+            if (IsMobileAdminForbiddenError(error))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    message = "Admin accounts must sign in on the LDRRMO Web Command Portal.",
+                    code = "ADMIN_MOBILE_FORBIDDEN"
+                });
+            }
+
             bool isForbidden = error?.Contains("suspended", StringComparison.OrdinalIgnoreCase) == true
                             || error?.Contains("restricted", StringComparison.OrdinalIgnoreCase) == true
                             || error?.Contains("Access Denied", StringComparison.OrdinalIgnoreCase) == true;
@@ -100,10 +112,25 @@ public class AuthController(
     {
         string ip = ClientNetworkHelper.ResolveClientIpAddress(HttpContext) ?? "127.0.0.1";
         string ua = Request.Headers.UserAgent.ToString();
+        BiometricLoginRequest effectiveRequest = string.IsNullOrWhiteSpace(request.PortalOrigin) && IsMobileClientPortalHeader()
+            ? request with { PortalOrigin = "Mobile" }
+            : request;
 
-        var (success, error, rawToken, session, errorDetails) = await authService.BiometricLoginWithDetailsAsync(request, ip, ua, ct);
+        var (success, error, rawToken, session, errorDetails) = await authService.BiometricLoginWithDetailsAsync(effectiveRequest, ip, ua, ct);
         if (!success || session == null || string.IsNullOrWhiteSpace(rawToken))
         {
+            if (IsMobileAdminForbiddenError(error))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    message = "Admin accounts must sign in on the LDRRMO Web Command Portal.",
+                    code = "ADMIN_MOBILE_FORBIDDEN",
+                    validationVerdict = errorDetails?.ValidationVerdict ?? "INVALID",
+                    biometricStrategyUsed = errorDetails?.BiometricStrategyUsed ?? "MultiLayerClaudeBiometricLoginStrategy",
+                    validationLayers = errorDetails?.ValidationLayers ?? []
+                });
+            }
+
             bool isForbidden = (error?.Contains("suspended", StringComparison.OrdinalIgnoreCase) == true
                             || error?.Contains("restricted", StringComparison.OrdinalIgnoreCase) == true
                             || error?.Contains("Access Denied", StringComparison.OrdinalIgnoreCase) == true)
@@ -127,6 +154,15 @@ public class AuthController(
             validationLayers = session is LoginResponse lr3 ? lr3.ValidationLayers : null
         });
     }
+
+    private bool IsMobileClientPortalHeader() =>
+        Request.Headers.TryGetValue("X-Client-Portal", out var portalVal) &&
+        string.Equals(portalVal.ToString().Trim(), "Mobile", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMobileAdminForbiddenError(string? error) =>
+        !string.IsNullOrWhiteSpace(error) &&
+        (error.Contains("ADMIN_MOBILE_FORBIDDEN", StringComparison.OrdinalIgnoreCase) ||
+         error.Contains("LDRRMO Web Command Portal", StringComparison.OrdinalIgnoreCase));
 
     [HttpGet("session")]
     [HttpGet("auth/session")]

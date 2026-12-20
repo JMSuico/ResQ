@@ -6,7 +6,6 @@ using Microsoft.AspNetCore.Mvc;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
-using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 
 namespace Backend.Features.Api.Controllers;
@@ -16,8 +15,7 @@ namespace Backend.Features.Api.Controllers;
 [Route("api/responders")]
 [Route("api/responder-ops")]
 public class RespondersController(
-    IResponderOpsService responderOpsService,
-    IUserRepository? userRepo = null) : ControllerBase
+    IResponderOpsService responderOpsService) : ControllerBase
 {
     [HttpGet("roster")]
     public async Task<IActionResult> GetRosterAsync([FromQuery] ResponderUnitType? agency, CancellationToken ct) =>
@@ -106,14 +104,9 @@ public class RespondersController(
             return ctxUser.Unit;
 
         Guid? uid = GetCurrentUserId();
-        if (uid.HasValue && uid.Value != Guid.Empty && userRepo is not null)
-        {
-            User? dbUser = await userRepo.GetByIdAsync(uid.Value, ct);
-            if (dbUser is not null)
-                return dbUser.Unit;
-        }
-
-        return ResponderUnitType.None;
+        return uid.HasValue && uid.Value != Guid.Empty
+            ? await responderOpsService.ResolveUserUnitAsync(uid.Value, ct)
+            : ResponderUnitType.None;
     }
 
     private async Task<bool> CallerMayMutateUnitAsync(Guid? unitId, string? unitCode, CancellationToken ct)

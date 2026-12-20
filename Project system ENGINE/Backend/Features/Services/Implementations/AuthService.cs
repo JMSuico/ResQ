@@ -633,6 +633,13 @@ public class AuthService(
                 return (false, "Access Denied: The Admin Command Portal on port 1996 is restricted exclusively to LDRRMO Administrators. Please sign in via the Emergency Responders & Civilians portal on port 1997 / 1998.", null, null);
             }
         }
+        else if (string.Equals(request.PortalOrigin, "Mobile", StringComparison.OrdinalIgnoreCase))
+        {
+            if (user.Role == UserRole.LDRRMO_Admin)
+            {
+                return (false, "Access Denied [ADMIN_MOBILE_FORBIDDEN]: Admin accounts must sign in on the LDRRMO Web Command Portal.", null, null);
+            }
+        }
         else
         {
             if (user.Role == UserRole.LDRRMO_Admin)
@@ -783,6 +790,26 @@ public class AuthService(
                         layer3Detail: "Invalid credentials. Account not found in trained biometric repository.",
                         strategyName: strategyUsedName));
             }
+
+            if (string.Equals(request.PortalOrigin, "Mobile", StringComparison.OrdinalIgnoreCase) && user.Role == UserRole.LDRRMO_Admin)
+            {
+                const string mobileAdminError = "Access Denied [ADMIN_MOBILE_FORBIDDEN]: Admin accounts must sign in on the LDRRMO Web Command Portal.";
+                return (
+                    false,
+                    mobileAdminError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: mobileAdminError,
+                        failedLayer: 3,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: livenessPassed,
+                        layer2Passed: livenessPassed,
+                        layer1Detail: layer1Detail,
+                        layer2Detail: layer2Detail,
+                        layer3Detail: mobileAdminError,
+                        strategyName: strategyUsedName));
+            }
         }
 
         var activeStrategy = biometricLoginStrategy ?? (db != null ? new MultiLayerBiometricLoginStrategy(db) : null);
@@ -815,6 +842,11 @@ public class AuthService(
                 string failureMessage = string.IsNullOrWhiteSpace(evalResult.FailureReason)
                     ? "Biometric verification failed."
                     : evalResult.FailureReason;
+                if (string.Equals(request.PortalOrigin, "Mobile", StringComparison.OrdinalIgnoreCase) &&
+                    failureMessage.Contains("dedicated Command Portal", StringComparison.OrdinalIgnoreCase))
+                {
+                    failureMessage = "Access Denied [ADMIN_MOBILE_FORBIDDEN]: Admin accounts must sign in on the LDRRMO Web Command Portal.";
+                }
                 string verdict = string.IsNullOrWhiteSpace(evalResult.ValidationVerdict)
                     ? "INVALID"
                     : evalResult.ValidationVerdict;
@@ -826,7 +858,7 @@ public class AuthService(
 
                 return (
                     false,
-                    evalResult.FailureReason,
+                    failureMessage,
                     null,
                     null,
                     new BiometricLoginErrorResponse(
@@ -848,6 +880,23 @@ public class AuthService(
                     BuildErrorFromLayers(
                         strategyLayers,
                         missingUserError,
+                        strategyUsedName,
+                        matchedCosineSimilarity,
+                        biometricSimilarityThreshold,
+                        failedLayer: 3));
+            }
+
+            if (string.Equals(request.PortalOrigin, "Mobile", StringComparison.OrdinalIgnoreCase) && user.Role == UserRole.LDRRMO_Admin)
+            {
+                const string mobileAdminError = "Access Denied [ADMIN_MOBILE_FORBIDDEN]: Admin accounts must sign in on the LDRRMO Web Command Portal.";
+                return (
+                    false,
+                    mobileAdminError,
+                    null,
+                    null,
+                    BuildErrorFromLayers(
+                        strategyLayers,
+                        mobileAdminError,
                         strategyUsedName,
                         matchedCosineSimilarity,
                         biometricSimilarityThreshold,
@@ -899,6 +948,26 @@ public class AuthService(
                         layer1Detail: $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).",
                         layer2Detail: "Live facial optical capture / 128-D descriptor payload validated.",
                         layer3Detail: infraError,
+                        strategyName: strategyUsedName));
+            }
+
+            if (string.Equals(request.PortalOrigin, "Mobile", StringComparison.OrdinalIgnoreCase) && user.Role == UserRole.LDRRMO_Admin)
+            {
+                const string mobileAdminError = "Access Denied [ADMIN_MOBILE_FORBIDDEN]: Admin accounts must sign in on the LDRRMO Web Command Portal.";
+                return (
+                    false,
+                    mobileAdminError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: mobileAdminError,
+                        failedLayer: 3,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: true,
+                        layer2Passed: true,
+                        layer1Detail: $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).",
+                        layer2Detail: "Live facial optical capture / 128-D descriptor payload validated.",
+                        layer3Detail: mobileAdminError,
                         strategyName: strategyUsedName));
             }
         }

@@ -26,6 +26,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<DispatchRequestRecord> DispatchRequests => Set<DispatchRequestRecord>();
     public DbSet<ReportEvidenceRecord> ReportEvidences => Set<ReportEvidenceRecord>();
     public DbSet<ReportFeedbackRecord> ReportFeedbacks => Set<ReportFeedbackRecord>();
+    public DbSet<UserDeviceToken> UserDeviceTokens => Set<UserDeviceToken>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -87,6 +88,17 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             entity.HasIndex(r => r.Category);
             entity.HasIndex(r => r.CreatedAt);
             entity.HasIndex(r => r.InvestigationStatus);
+
+            var clientRequestIdIndex = entity.HasIndex(r => r.ClientRequestId).IsUnique();
+            var reportProviderName = Database.ProviderName ?? string.Empty;
+            if (reportProviderName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase))
+            {
+                clientRequestIdIndex.HasFilter("[ClientRequestId] IS NOT NULL");
+            }
+            else if (reportProviderName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase))
+            {
+                clientRequestIdIndex.HasFilter("\"ClientRequestId\" IS NOT NULL");
+            }
 
             entity.HasOne(r => r.Reporter)
                   .WithMany(u => u.Reports)
@@ -238,6 +250,21 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             entity.HasOne<Report>()
                   .WithMany()
                   .HasForeignKey(f => f.ReportId)
+                  .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        // UserDeviceToken configuration
+        modelBuilder.Entity<UserDeviceToken>(entity =>
+        {
+            entity.HasIndex(t => t.PushToken).IsUnique();
+            entity.HasIndex(t => t.UserId);
+
+            entity.HasQueryFilter(t => t.User == null || !t.User.IsDeleted);
+
+            entity.HasOne(t => t.User)
+                  .WithMany()
+                  .HasForeignKey(t => t.UserId)
+                  .IsRequired(false)
                   .OnDelete(DeleteBehavior.Cascade);
         });
     }

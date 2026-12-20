@@ -18,7 +18,8 @@ public class RespondersService(
     IDutyUnitRepository unitRepo,
     IIncidentFixtureRepository fixtureRepo,
     IAuditLogRepository auditRepo,
-    AppDbContext db) : IResponderOpsService
+    AppDbContext db,
+    ITacticalRealtimePublisher? realtimePublisher = null) : IResponderOpsService
 {
     public async Task<List<DutyUnitResponse>> GetRosterAsync(ResponderUnitType? agency, CancellationToken ct = default)
     {
@@ -47,6 +48,11 @@ public class RespondersService(
 
     public async Task<(bool Success, string? Error, BlotterResponse? Blotter)> FileBlotterAsync(CreateBlotterRequest request, Guid? userId = null, CancellationToken ct = default) =>
         await ExecuteBlotterSaveAsync(request, userId, ct);
+
+    public async Task<ResponderUnitType> ResolveUserUnitAsync(Guid userId, CancellationToken ct = default) =>
+        userId == Guid.Empty || db is null
+            ? ResponderUnitType.None
+            : await db.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Unit).FirstOrDefaultAsync(ct);
 
     public async Task<List<BlotterResponse>> GetBlotterEntriesAsync(Guid? reportId = null, CancellationToken ct = default) =>
         (await db.PoliceBlotterEntries
@@ -169,7 +175,12 @@ public class RespondersService(
         unit.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
         await AppendAuditLogAsync(actorId, "DUTY_STATUS_UPDATED", nameof(DutyUnit), $"Unit: {unit.UnitCode}, Status: {status}", ct);
-        return (true, null, MapDutyUnitToResponse(unit));
+        DutyUnitResponse unitDto = MapDutyUnitToResponse(unit);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishDutyUnitStatusChangedAsync(unitDto, ct);
+        }
+        return (true, null, unitDto);
     }
 
     private async Task<(bool Success, string? Error)> MutateUnitStatusOnlyAsync(DutyUnit unit, DutyStatus status, CancellationToken ct)
@@ -178,6 +189,10 @@ public class RespondersService(
         unit.UpdatedAt = DateTime.UtcNow;
         await unitRepo.UpdateStatusAsync(unit.Id, status, ct);
         await AppendAuditLogAsync(null, "DUTY_STATUS_UPDATED", nameof(DutyUnit), $"Unit: {unit.UnitCode}, Status: {status}", ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishDutyUnitStatusChangedAsync(MapDutyUnitToResponse(unit), ct);
+        }
         return (true, null);
     }
 

@@ -29,7 +29,8 @@ public class ReportService(
     IStandbyResponderAutoDispatchStrategy? standbyDispatchStrategy = null,
     ISettingsRepository? settingsRepo = null,
     IConfiguration? configuration = null,
-    IInvestigationStatusTransitionStrategy? investigationStatusStrategy = null) : IReportService
+    IInvestigationStatusTransitionStrategy? investigationStatusStrategy = null,
+    ITacticalRealtimePublisher? realtimePublisher = null) : IReportService
 {
     private readonly IIncidentSceneAiAnalysisStrategy _incidentVisionStrategy =
         incidentVisionStrategy ?? new DualStageIncidentSceneAiStrategy();
@@ -43,6 +44,18 @@ public class ReportService(
 
     public async Task<ReportResponse> CreateReportAsync(Guid reporterId, CreateReportRequest request, string reportsRootPath, CancellationToken ct = default, string? submittedIpAddress = null)
     {
+        if (request.ClientRequestId is Guid cid && cid != Guid.Empty && db is not null)
+        {
+            Report? existingReport = await db.Reports
+                .AsNoTracking()
+                .Include(r => r.AllocatedUnit)
+                .FirstOrDefaultAsync(r => r.ClientRequestId == cid && r.ReporterId == reporterId, ct);
+            if (existingReport is not null)
+            {
+                return await MapSingleReportAsync(existingReport, ct);
+            }
+        }
+
         string sanitizedTitle = Truncate(InputSanitizer.Sanitize(request.Title), 200);
         if (string.IsNullOrWhiteSpace(sanitizedTitle))
         {
@@ -306,6 +319,7 @@ public class ReportService(
         var report = new Report
         {
             ReferenceCode = refCode,
+            ClientRequestId = request.ClientRequestId is Guid newCid && newCid != Guid.Empty ? newCid : null,
             ReporterId = reporterId,
             ReporterName = Truncate(reporter?.FullName ?? "Anonymous Resident", 150),
             ReporterRole = reporter?.Role ?? UserRole.Civilian,
@@ -400,7 +414,13 @@ public class ReportService(
                 ct);
         }
 
-        return await MapSingleReportAsync(report, ct);
+        ReportResponse createdResponse = await MapSingleReportAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishReportUpdatedAsync(createdResponse, ct);
+        }
+
+        return createdResponse;
     }
 
     public async Task<AiAutoApproveReportResult> AutoApprovePendingReportWithAiAsync(
@@ -627,12 +647,18 @@ public class ReportService(
             report = await TryAutoDispatchOnAiApprovalAsync(report, aiRecommendedAgencies, null, ct);
         }
 
+        ReportResponse autoApprovedReportDto = await MapSingleReportAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishReportUpdatedAsync(autoApprovedReportDto, ct);
+        }
+
         return new AiAutoApproveReportResult(
             AutoApproved: effectiveAutoApproved,
             Status: report.Status,
             AiVerificationStatus: effectiveVerificationStatus,
             Message: decision.Reason,
-            Report: await MapSingleReportAsync(report, ct));
+            Report: autoApprovedReportDto);
     }
 
     public async Task<List<DispatchedUnitSummaryDto>> GetDispatchedUnitsAsync(Guid reportId, CancellationToken ct = default)
@@ -958,6 +984,12 @@ public class ReportService(
                     ? "Progress evidence recorded; incident marked InProgress."
                     : "Closure evidence recorded; awaiting manual LDRRMO approval.");
 
+        ReportResponse closureReportDto = await MapSingleReportAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishReportUpdatedAsync(closureReportDto, ct);
+        }
+
         return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
             Success: true,
             Message: message,
@@ -967,7 +999,7 @@ public class ReportService(
             ReportStatus: report.Status,
             AiReasoning: eval.Reasoning ?? string.Empty,
             ModelUsed: eval.ModelUsed ?? "unknown",
-            Report: await MapSingleReportAsync(report, ct),
+            Report: closureReportDto,
             Evidence: MapToEvidenceResponse(evidence)));
     }
 
@@ -1058,6 +1090,12 @@ public class ReportService(
                 actorUserId != Guid.Empty ? actorUserId : null,
                 now);
 
+        ReportResponse approvedReportDto = await MapSingleReportAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishReportUpdatedAsync(approvedReportDto, ct);
+        }
+
         return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
             Success: true,
             Message: $"Incident manually approved as {targetStatus}.",
@@ -1067,7 +1105,7 @@ public class ReportService(
             ReportStatus: report.Status,
             AiReasoning: report.ClosureSummary ?? "Manually approved by LDRRMO Administrator.",
             ModelUsed: "manual-admin-approval",
-            Report: await MapSingleReportAsync(report, ct),
+            Report: approvedReportDto,
             Evidence: evidenceResponse));
     }
 
@@ -1106,6 +1144,22 @@ public class ReportService(
         }
 
         await reportRepo.UpdateAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            ResponderVisibilityScope visibilityScope = ResolveEffectiveVisibilityScope(report);
+            await realtimePublisher.PublishBeaconMovedAsync(
+                new TacticalBeaconMovedEvent(
+                    report.Id,
+                    report.CurrentLatitude ?? report.Latitude,
+                    report.CurrentLongitude ?? report.Longitude,
+                    report.LocationLabel,
+                    report.LastBeaconAt ?? DateTime.UtcNow,
+                    report.BeaconCount),
+                visibilityScope,
+                report.ReporterId,
+                ct);
+        }
+
         return true;
     }
 
@@ -1141,7 +1195,13 @@ public class ReportService(
             $"Report: {report.ReferenceCode}, PreviousStatus: {transition.PreviousStatus}, NewStatus: {transition.NewStatus}, Group: {transition.CategoryGroup}, Label: {transition.DisplayLabel}, AdminId: {adminId}, Note: {sanitizedAdminNote ?? "None"}",
             ct);
 
-        return (true, false, null, await MapSingleReportAsync(report, ct));
+        ReportResponse updatedReportDto = await MapSingleReportAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishReportUpdatedAsync(updatedReportDto, ct);
+        }
+
+        return (true, false, null, updatedReportDto);
     }
 
     public async Task<Guid> ResolveReporterIdAsync(Guid? currentUserId, CancellationToken ct = default) =>
@@ -1151,6 +1211,11 @@ public class ReportService(
               ?? (await userRepo.SearchUsersAsync(null, UserRole.Civilian, null, null, 1, 1, ct)).FirstOrDefault()?.Id
               ?? (await userRepo.GetAllAsync(ct)).FirstOrDefault()?.Id
               ?? Guid.NewGuid();
+
+    public async Task<ResponderUnitType> ResolveUserUnitAsync(Guid userId, CancellationToken ct = default) =>
+        userId == Guid.Empty
+            ? ResponderUnitType.None
+            : (await userRepo.GetByIdAsync(userId, ct))?.Unit ?? ResponderUnitType.None;
 
     private static string DetermineRecommendedAgency(IncidentCategory category, IncidentSeverity severity, string title, string? note)
     {

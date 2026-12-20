@@ -116,8 +116,7 @@ public class PerformChallengeAndRegressionTests
     {
         var controller = new ReportsController(
             reportService,
-            new TestWebHostEnvironment(tempRoot),
-            new UserRepository(db));
+            new TestWebHostEnvironment(tempRoot));
 
         var httpContext = new DefaultHttpContext();
         httpContext.Items["UserRole"] = role;
@@ -2152,7 +2151,7 @@ public class PerformChallengeAndRegressionTests
             db);
 
         RespondersController BuildControllerForUser(User u) =>
-            new(service, new UserRepository(db))
+            new(service)
             {
                 ControllerContext = new ControllerContext
                 {

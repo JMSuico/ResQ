@@ -8,7 +8,6 @@ using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
 using Backend.Features.Helpers.Infrastructure;
-using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 
 namespace Backend.Features.Api.Controllers;
@@ -17,8 +16,7 @@ namespace Backend.Features.Api.Controllers;
 [Route("api/reports")]
 public class ReportsController(
     IReportService reportService,
-    IWebHostEnvironment env,
-    IUserRepository? userRepo = null) : ControllerBase
+    IWebHostEnvironment env) : ControllerBase
 {
     private string ReportsDirectory => Path.Combine(env.ContentRootPath, "server-data", "uploads", "reports");
     private string EvidencesDirectory => Path.Combine(ReportsDirectory, "evidences");
@@ -310,16 +308,9 @@ public class ReportsController(
             if (string.IsNullOrWhiteSpace(name)) name = ctxUser.FullName;
         }
 
-        if ((unit == ResponderUnitType.None || string.IsNullOrWhiteSpace(name)) &&
-            CurrentUserId != Guid.Empty &&
-            userRepo is not null)
+        if (unit == ResponderUnitType.None && CurrentUserId != Guid.Empty)
         {
-            User? dbUser = await userRepo.GetByIdAsync(CurrentUserId, ct);
-            if (dbUser is not null)
-            {
-                if (unit == ResponderUnitType.None) unit = dbUser.Unit;
-                if (string.IsNullOrWhiteSpace(name)) name = dbUser.FullName;
-            }
+            unit = await reportService.ResolveUserUnitAsync(CurrentUserId, ct);
         }
 
         return (unit, name);

@@ -5,6 +5,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Scalar.AspNetCore;
+using Backend.Features.Api.Hubs;
 using Backend.Features.Api.Middleware;
 using Backend.Features.Data;
 using Backend.Features.DBInfrastructure;
@@ -49,9 +50,11 @@ if (!string.IsNullOrWhiteSpace(fallbackBindUrl))
     builder.WebHost.UseUrls(fallbackBindUrl);
 }
 
-// Add Controllers and JSON Options
+// Add Controllers, SignalR, and JSON Options
 builder.Services.AddControllers()
     .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
+builder.Services.AddSignalR()
+    .AddJsonProtocol(options => options.PayloadSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpClient();
@@ -114,6 +117,7 @@ builder.Services.AddScoped<IIncidentFixtureRepository, IncidentFixtureRepository
 builder.Services.AddScoped<IAlertRepository, AlertRepository>();
 builder.Services.AddScoped<ISettingsRepository, SettingsRepository>();
 builder.Services.AddScoped<IAuditLogRepository, AuditLogRepository>();
+builder.Services.AddScoped<IMobileReadRepository, MobileReadRepository>();
 
 // Dependency Injection: Verification Strategy & Decorator Providers
 builder.Services.Configure<VerificationProviderOptions>(
@@ -136,6 +140,8 @@ builder.Services.AddScoped<IDispatchRequestService, DispatchRequestService>();
 builder.Services.AddScoped<IUserGovernanceService, UserGovernanceService>();
 builder.Services.AddScoped<ISettingsService, SettingsService>();
 builder.Services.AddScoped<IAnalyticsService, AnalyticsService>();
+builder.Services.AddScoped<IMobileService, MobileService>();
+builder.Services.AddScoped<ITacticalRealtimePublisher, SignalRTacticalRealtimePublisher>();
 
 // Dependency Injection: Verification Token Cache, Account Auto-Approval, Gov-ID Forensics & Standby AI Governance Strategies
 builder.Services.AddOptions<VerificationTokenOptions>()
@@ -295,7 +301,8 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
-// Exception Handling Middleware
+// Telemetry & Exception Handling Middleware
+app.UseMiddleware<ApiTelemetryLoggingMiddleware>();
 app.UseMiddleware<GlobalExceptionMiddleware>();
 
 // OpenAPI / Scalar Documentation (Always available for interactive API inspection & testing)
@@ -347,5 +354,6 @@ app.Use(async (context, next) =>
 });
 
 app.MapControllers();
+app.MapHub<TacticalHub>("/hubs/tactical");
 
 app.Run();

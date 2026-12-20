@@ -6,7 +6,6 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
-using Backend.Features.Repositories.Interfaces;
 using Backend.Features.Services.Interfaces;
 
 namespace Backend.Features.Api.Controllers;
@@ -14,8 +13,7 @@ namespace Backend.Features.Api.Controllers;
 [ApiController]
 [Route("api/analytics")]
 public class AnalyticsController(
-    IAnalyticsService analyticsService,
-    IUserRepository? userRepo = null) : ControllerBase
+    IAnalyticsService analyticsService) : ControllerBase
 {
     [AllowAnonymous]
     [HttpGet("overview")]
@@ -71,13 +69,8 @@ public class AnalyticsController(
         if (HttpContext?.Items["User"] is User ctxUser && ctxUser.Unit != ResponderUnitType.None)
             return ctxUser.Unit;
 
-        if (userRepo is not null)
-        {
-            User? dbUser = await userRepo.GetByIdAsync(userId, ct);
-            if (dbUser is not null)
-                return dbUser.Unit;
-        }
-
-        return ResponderUnitType.None;
+        return userId != Guid.Empty
+            ? await analyticsService.ResolveUserUnitAsync(userId, ct)
+            : ResponderUnitType.None;
     }
 }

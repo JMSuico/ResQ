@@ -1120,7 +1120,7 @@ public class IncidentWorkflowAnalyticsClosureTests
             Assert.IsType<OkObjectResult>(await incidentsController.AllocateUnitAsync(report.Id, new AllocateReportRequest(UnitId: unit.Id), CancellationToken.None));
 
             // 2. ReportsController + ReportService: SubmitClosureEvidence works for Responder, ApproveClosure (UseAi true & false) is Admin-only
-            var reportsController = new ReportsController(reportService, new InlineWebHostEnvironment(tempDir), new UserRepository(db))
+            var reportsController = new ReportsController(reportService, new InlineWebHostEnvironment(tempDir))
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
             };

@@ -19,7 +19,8 @@ public class DispatchRequestService(
     IAuditLogRepository auditRepo,
     IUserRepository? userRepo = null,
     IReportRepository? reportRepo = null,
-    IDutyUnitRepository? unitRepo = null) : IDispatchRequestService
+    IDutyUnitRepository? unitRepo = null,
+    ITacticalRealtimePublisher? realtimePublisher = null) : IDispatchRequestService
 {
     private static readonly HashSet<string> AllowedStatuses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -195,7 +196,13 @@ public class DispatchRequestService(
             $"Code: {record.RequestCode}, Direction: {record.Direction}, Origin: {record.OriginUnit}, Target: {record.TargetUnit}, Title: {record.Title}",
             ct);
 
-        return MapToResponse(record);
+        DispatchRequestResponse response = MapToResponse(record);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishDispatchOrderChangedAsync(response, ct);
+        }
+
+        return response;
     }
 
     public async Task<(bool Success, string? Error, bool NotFound, DispatchRequestResponse? Record)> UpdateStatusAsync(
@@ -241,7 +248,13 @@ public class DispatchRequestService(
             $"Code: {record.RequestCode}, Id: {record.Id}, Status: {record.Status}, RespondedBy: {record.RespondedByName}",
             ct);
 
-        return (true, null, false, MapToResponse(record));
+        DispatchRequestResponse response = MapToResponse(record);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishDispatchOrderChangedAsync(response, ct);
+        }
+
+        return (true, null, false, response);
     }
 
     private async Task<string> ResolveActorDisplayNameAsync(Guid actorUserId, string? fallbackName, CancellationToken ct)
@@ -753,27 +766,59 @@ public class DispatchRequestService(
         if (reportRepo is not null)
         {
             await reportRepo.UpdateAsync(report, ct);
-            return;
+        }
+        else
+        {
+            db.Reports.Update(report);
+            await db.SaveChangesAsync(ct);
         }
 
-        db.Reports.Update(report);
-        await db.SaveChangesAsync(ct);
+        if (realtimePublisher is not null)
+        {
+            List<DispatchedUnitSummaryDto> activeUnits = await DispatchAllocationHelper.LoadActiveDispatchedUnitsForReportAsync(db, report, ct);
+            await realtimePublisher.PublishReportUpdatedAsync(ReportService.MapToResponse(report, dispatchedUnits: activeUnits), ct);
+        }
     }
 
     private async Task SetDutyUnitStatusAsync(Guid unitId, DutyStatus status, CancellationToken ct)
     {
+        DutyUnit? updatedUnit = null;
         if (unitRepo is not null)
         {
             await unitRepo.UpdateStatusAsync(unitId, status, ct);
-            return;
+        }
+        else
+        {
+            updatedUnit = await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == unitId, ct);
+            if (updatedUnit is not null)
+            {
+                updatedUnit.Status = status;
+                updatedUnit.UpdatedAt = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct);
+            }
         }
 
-        DutyUnit? unit = await db.DutyUnits.FirstOrDefaultAsync(u => u.Id == unitId, ct);
-        if (unit is not null)
+        if (realtimePublisher is not null)
         {
-            unit.Status = status;
-            unit.UpdatedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync(ct);
+            updatedUnit ??= await LoadDutyUnitByIdAsync(unitId, ct);
+            if (updatedUnit is not null)
+            {
+                await realtimePublisher.PublishDutyUnitStatusChangedAsync(
+                    new DutyUnitResponse(
+                        updatedUnit.Id,
+                        updatedUnit.UnitCode,
+                        updatedUnit.UnitName,
+                        updatedUnit.Agency,
+                        updatedUnit.CommanderName,
+                        updatedUnit.Status,
+                        updatedUnit.BaseLatitude,
+                        updatedUnit.BaseLongitude,
+                        updatedUnit.ContactHotline,
+                        updatedUnit.ActivePersonnelCount,
+                        updatedUnit.ShiftSchedule,
+                        updatedUnit.UpdatedAt),
+                    ct);
+            }
         }
     }
 

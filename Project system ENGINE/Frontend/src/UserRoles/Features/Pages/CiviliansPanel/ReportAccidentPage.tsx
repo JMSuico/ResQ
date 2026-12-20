@@ -549,6 +549,15 @@ export const ReportAccidentPage: React.FC = () => {
   }, [isLiveCameraMode, effectiveStreetAddress, title]);
 
   useEffect(() => {
+    const roleUpper = (session?.role || '').trim().toUpperCase();
+    const canQueryDutyRoster =
+      roleUpper === 'RESPONDER' || roleUpper === 'LDRRMO_ADMIN' || roleUpper.includes('ADMIN');
+
+    if (!canQueryDutyRoster) {
+      setAvailableDutyUnits([]);
+      return;
+    }
+
     let isMounted = true;
     const loadRosterSafely = async (): Promise<void> => {
       try {
@@ -563,7 +572,7 @@ export const ReportAccidentPage: React.FC = () => {
           );
         }
       } catch {
-        // Civilians may receive 401/403 on responder roster endpoint; fail gracefully
+        // Guard against transient auth changes; fail gracefully
         if (isMounted) {
           setAvailableDutyUnits([]);
         }
@@ -573,7 +582,7 @@ export const ReportAccidentPage: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [session?.role]);
 
   const scrollToStep = (ref: React.RefObject<HTMLDivElement | null>): void => {
     ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
