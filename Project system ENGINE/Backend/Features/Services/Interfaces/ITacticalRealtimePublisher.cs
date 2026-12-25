@@ -14,4 +14,6 @@ public interface ITacticalRealtimePublisher
     Task PublishDispatchOrderChangedAsync(DispatchRequestResponse dispatch, CancellationToken ct = default);
     Task PublishAlertBroadcastAsync(AlertResponse alert, CancellationToken ct = default);
     Task PublishDutyUnitStatusChangedAsync(DutyUnitResponse unit, CancellationToken ct = default);
+    Task PublishResponderMessageAsync(IReadOnlyList<string> targetGroups, object messagePayload, CancellationToken ct = default) =>
+        Task.CompletedTask;
 }

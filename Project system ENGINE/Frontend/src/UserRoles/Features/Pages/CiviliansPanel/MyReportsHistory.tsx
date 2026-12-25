@@ -9,7 +9,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Check,
-  FileText,
+  FileClock,
   MapPin,
   Ambulance,
   ZoomIn,
@@ -656,7 +656,7 @@ export const MyReportsHistory: React.FC = () => {
       ) : filteredReports.length === 0 ? (
         <div className="clay-surface p-12 text-center flex flex-col items-center justify-center gap-3 rounded-2xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 shadow-[0_14px_32px_rgba(74,4,26,0.22)]">
           <div className="w-14 h-14 rounded-2xl bg-[#E9D9D0] border border-[#670626]/20 flex items-center justify-center text-[#670626]">
-            <FileText className="w-6 h-6" />
+            <FileClock className="w-6 h-6" />
           </div>
           <h3 className="text-lg font-black text-[#670626]">No Reports Found</h3>
           <p className="text-sm text-[#A83B4D] max-w-sm">

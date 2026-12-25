@@ -33,10 +33,14 @@ public class DualBffContractRegressionTests
         Assert.Contains("SubmittedIpAddress", reportProps);
 
         HashSet<string> dispatchProps = GetPropertyNames<DispatchRequestResponse>();
-        Assert.Equal(22, dispatchProps.Count);
+        // F1 Panelist Defense: appended DeclineReason, DeclinedAtUtc, IsAutoDeclined (22 -> 25)
+        Assert.Equal(25, dispatchProps.Count);
         Assert.Contains("IpAddress", dispatchProps);
         Assert.Contains("RequestedByUserId", dispatchProps);
         Assert.Contains("EvidenceUrl", dispatchProps);
+        Assert.Contains("DeclineReason", dispatchProps);
+        Assert.Contains("DeclinedAtUtc", dispatchProps);
+        Assert.Contains("IsAutoDeclined", dispatchProps);
 
         HashSet<string> userDetailProps = GetPropertyNames<UserDetailResponse>();
         Assert.Equal(69, userDetailProps.Count);

@@ -297,7 +297,14 @@ public sealed record IncidentImageAiAnalysisResponseDto(
     IReadOnlyList<string>? RecommendedAgencies = null,
     bool IsBlurryImage = false,
     bool IsNonIncidentRejection = false,
-    string? NonIncidentReason = null
+    string? NonIncidentReason = null,
+    string? VisibleLandmarks = null,
+    string? RoadContext = null,
+    string? LocationContextUsed = null,
+    bool? RoboflowOnline = null,
+    bool? ClaudeOnline = null,
+    string? DiagnosticReason = null,
+    bool RequiresManualVerification = false
 );
 
 public sealed record AiAutoApproveReportResult(

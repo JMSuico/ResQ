@@ -168,6 +168,9 @@ export interface DispatchRequestRecord {
   requestedAt: string;
   updatedAt: string;
   notes?: string;
+  declineReason?: string | null;
+  declinedAtUtc?: string | null;
+  isAutoDeclined?: boolean;
 }
 
 export interface CreateMedicDispatchRequestPayload {
@@ -241,6 +244,9 @@ export interface RawBackendDispatchRequest {
   updatedAtUtc?: string;
   notes?: string;
   description?: string;
+  declineReason?: string | null;
+  declinedAtUtc?: string | null;
+  isAutoDeclined?: boolean;
 }
 
 export type RawDispatchRecord = RawBackendDispatchRequest;
@@ -348,7 +354,10 @@ const mapDispatchRecord = (raw: RawBackendDispatchRequest): DispatchRequestRecor
     status: normalizeDispatchStatus(raw.status),
     requestedAt: createdAt,
     updatedAt,
-    notes: raw.notes ?? raw.description
+    notes: raw.notes ?? raw.description,
+    declineReason: raw.declineReason ?? null,
+    declinedAtUtc: raw.declinedAtUtc ?? null,
+    isAutoDeclined: Boolean(raw.isAutoDeclined)
   };
 };
 
@@ -478,18 +487,28 @@ export const createMedicDispatchRequest = async (
   return created;
 };
 
+export interface DispatchDeclineOptions {
+  declineReason?: string;
+  isAutoDeclined?: boolean;
+}
+
 export const updateDispatchRequestStatus = async (
   id: string,
   status: DispatchRequestStatus,
-  notes?: string
+  notes?: string,
+  declineOptions?: DispatchDeclineOptions
 ): Promise<DispatchRequestRecord | null> => {
+  const trimmedDeclineReason = declineOptions?.declineReason?.trim();
+  const isAutoDeclined = Boolean(declineOptions?.isAutoDeclined);
   const res = await requestJson<
     RawBackendDispatchRequest | { data?: RawBackendDispatchRequest; request?: RawBackendDispatchRequest }
   >(`/api/dispatch-requests/${encodeURIComponent(id)}/status`, {
     method: 'PUT',
     body: JSON.stringify({
       status,
-      notes
+      notes,
+      declineReason: trimmedDeclineReason || undefined,
+      isAutoDeclined
     })
   });
 
@@ -506,7 +525,10 @@ export const updateDispatchRequestStatus = async (
 
   pushResponderNotification({
     title: `Incident Status Updated: ${updatedRecord.status} (${updatedRecord.incidentCode})`,
-    message: `"${updatedRecord.incidentTitle}" transitioned to ${updatedRecord.status}.`,
+    message:
+      updatedRecord.status === 'DECLINED' && updatedRecord.declineReason
+        ? `"${updatedRecord.incidentTitle}" declined: ${updatedRecord.declineReason}`
+        : `"${updatedRecord.incidentTitle}" transitioned to ${updatedRecord.status}.`,
     category: categoryMap[updatedRecord.status],
     incidentId: updatedRecord.incidentId
   });
@@ -550,15 +572,28 @@ export const approveMedicRequestByAdmin = async (
 
 export const respondToAdminDeployOrder = async (
   id: string,
-  decision: 'ACCEPT' | 'DECLINE'
+  decision: 'ACCEPT' | 'DECLINE',
+  declineReason?: string,
+  isAutoDeclined?: boolean
 ): Promise<DispatchRequestRecord | null> => {
   const nextStatus: DispatchRequestStatus = decision === 'ACCEPT' ? 'DEPLOY' : 'DECLINED';
+  const trimmedDeclineReason = declineReason?.trim();
   const notes =
     decision === 'ACCEPT'
       ? 'Responder ACCEPTED Admin deployment order — Unit actively DEPLOYED to scene.'
-      : 'Responder DECLINED Admin deployment order — Flagged for unit reassignment.';
+      : trimmedDeclineReason || 'Responder DECLINED Admin deployment order — Flagged for unit reassignment.';
 
-  const updatedRecord = await updateDispatchRequestStatus(id, nextStatus, notes);
+  const updatedRecord = await updateDispatchRequestStatus(
+    id,
+    nextStatus,
+    notes,
+    decision === 'DECLINE'
+      ? {
+          declineReason: trimmedDeclineReason,
+          isAutoDeclined: Boolean(isAutoDeclined)
+        }
+      : undefined
+  );
 
   if (updatedRecord && typeof window !== 'undefined') {
     window.dispatchEvent(

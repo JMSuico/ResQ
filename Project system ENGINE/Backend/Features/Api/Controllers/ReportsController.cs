@@ -51,7 +51,9 @@ public class ReportsController(
 
     [HttpPost("analyze-image")]
     public async Task<IActionResult> AnalyzeIncidentImageAsync([FromBody] AnalyzeIncidentImageRequest request, CancellationToken ct) =>
-        Ok(await reportService.AnalyzeIncidentImageAsync(request, ct));
+        Ok(await reportService.AnalyzeIncidentImageAsync(
+            request with { SubmittedIpAddress = ClientNetworkHelper.ResolveClientIpAddress(HttpContext) },
+            ct));
 
     [HttpGet]
     public async Task<IActionResult> GetAllReportsAsync(CancellationToken ct)

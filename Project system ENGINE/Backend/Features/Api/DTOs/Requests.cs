@@ -140,7 +140,14 @@ public record AnalyzeIncidentImageRequest(
     string? NoteHint = null,
     string? CategoryHint = null,
     string? CaptureSource = null,
-    bool? IsBlurry = null
+    bool? IsBlurry = null,
+    double? Latitude = null,
+    double? Longitude = null,
+    double? GpsAccuracyMeters = null,
+    string? PlusCode = null,
+    string? LocationLabel = null,
+    string? CameraFovMode = null,
+    string? SubmittedIpAddress = null
 );
 
 public record CivilianNonIncidentWarningRequest(

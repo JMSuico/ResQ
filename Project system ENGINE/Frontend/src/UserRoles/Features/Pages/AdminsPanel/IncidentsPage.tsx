@@ -71,6 +71,10 @@ import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import { AdminButton } from './Shared/AdminButton';
 import { AdminModalCard } from './Shared/AdminModalCard';
 import {
+  DeclineDispatchConfirmModal,
+  DeclineDispatchConfirmPayload
+} from '../RespondersPanel/Shared/DeclineDispatchConfirmModal';
+import {
   CLAY_SURFACE,
   CLAY_WELL,
   formatIncidentStatusBadge,
@@ -202,6 +206,8 @@ export const IncidentsPage: FC = () => {
   const [requestSortOrder, setRequestSortOrder] = useState<string>('pending_first');
   const [requestStatusFilter, setRequestStatusFilter] = useState<'ALL' | 'PENDING' | 'DEPLOY'>('ALL');
   const [isProcessingRequestId, setIsProcessingRequestId] = useState<string | null>(null);
+  const [declineTargetRequest, setDeclineTargetRequest] = useState<DispatchRequestRecord | null>(null);
+  const [declineModalError, setDeclineModalError] = useState<string | null>(null);
 
   const showToast = (msg: string): void => {
     setToastMessage(msg);
@@ -690,18 +696,41 @@ export const IncidentsPage: FC = () => {
     }
   };
 
-  const handleDeclineDispatchRequest = async (req: DispatchRequestRecord): Promise<void> => {
+  const openDeclineDispatchModal = (req: DispatchRequestRecord): void => {
+    setDeclineModalError(null);
+    setDeclineTargetRequest(req);
+  };
+
+  const handleConfirmDeclineDispatchRequest = async ({
+    declineReason,
+    isAutoDeclined
+  }: DeclineDispatchConfirmPayload): Promise<void> => {
+    if (!declineTargetRequest) return;
     try {
-      setIsProcessingRequestId(req.id);
-      const updated = await respondToAdminDeployOrder(req.id, 'DECLINE');
+      setIsProcessingRequestId(declineTargetRequest.id);
+      setDeclineModalError(null);
+      const updated = await respondToAdminDeployOrder(
+        declineTargetRequest.id,
+        'DECLINE',
+        declineReason,
+        isAutoDeclined
+      );
       if (updated) {
         setErrorBanner(null);
-        setDispatchRequests((prev) => prev.map((item) => (item.id === req.id ? updated : item)));
-        showToast(`Declined: ${req.responderName}`);
+        setDispatchRequests((prev) =>
+          prev.map((item) => (item.id === declineTargetRequest.id ? updated : item))
+        );
+        showToast(`Declined: ${declineTargetRequest.responderName}`);
+        setDeclineTargetRequest(null);
+      } else {
+        const fallbackMsg = 'Error declining dispatch request.';
+        setDeclineModalError(fallbackMsg);
+        setErrorBanner(fallbackMsg);
       }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Error declining dispatch request.';
       console.error('[DispatchManager] Failed to decline request:', err);
+      setDeclineModalError(errMsg);
       setErrorBanner(errMsg);
       showToast(errMsg);
     } finally {
@@ -1868,6 +1897,27 @@ export const IncidentsPage: FC = () => {
                         </p>
                       )}
 
+                      {req.status === 'DECLINED' && req.declineReason && (
+                        <div className="p-3 rounded-xl bg-[#670626]/10 border border-[#670626]/25 text-xs space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono font-bold uppercase tracking-wider text-[#670626]">
+                              Decline Reason
+                            </span>
+                            {req.isAutoDeclined && (
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-700/30">
+                                Auto-declined
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[#2B010E] font-medium">{req.declineReason}</p>
+                          {req.declinedAtUtc && (
+                            <p className="text-[11px] font-mono text-[#A83B4D]">
+                              Declined: {formatDateTimeWithSecondsAmPm(req.declinedAtUtc)}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
                       <div className="flex items-center justify-between pt-2.5 border-t border-[#670626]/15">
                         <span className="text-xs font-mono text-[#A83B4D]">
                           {isPending ? 'Approving sets status to DEPLOY' : 'Actioned'}
@@ -1889,7 +1939,7 @@ export const IncidentsPage: FC = () => {
                                 variant="outline"
                                 size="sm"
                                 disabled={isProcessing}
-                                onClick={() => void handleDeclineDispatchRequest(req)}
+                                onClick={() => openDeclineDispatchModal(req)}
                                 icon={<X className="w-3.5 h-3.5" />}
                               >
                                 DECLINE
@@ -1933,6 +1983,22 @@ export const IncidentsPage: FC = () => {
           setModifyDeployIncident(updatedInc);
           void loadData();
         }}
+      />
+
+      <DeclineDispatchConfirmModal
+        isOpen={Boolean(declineTargetRequest)}
+        orderTitle={declineTargetRequest?.incidentTitle || ''}
+        orderCode={declineTargetRequest?.incidentCode}
+        targetUnit={declineTargetRequest?.targetUnit || declineTargetRequest?.responderId}
+        callerUnit="LDRRMO"
+        category={declineTargetRequest?.category}
+        submitting={Boolean(declineTargetRequest && isProcessingRequestId === declineTargetRequest.id)}
+        errorMessage={declineModalError}
+        onCancel={() => {
+          setDeclineTargetRequest(null);
+          setDeclineModalError(null);
+        }}
+        onConfirm={handleConfirmDeclineDispatchRequest}
       />
     </div>
   );

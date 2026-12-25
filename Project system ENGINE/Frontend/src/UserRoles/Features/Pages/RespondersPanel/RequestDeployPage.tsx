@@ -74,6 +74,10 @@ import {
 } from '@/Endpoints/responderOpsApi';
 import { ResponderButton } from './Shared/ResponderButton';
 import { ResponderModalCard } from './Shared/ResponderModalCard';
+import {
+  DeclineDispatchConfirmModal,
+  DeclineDispatchConfirmPayload
+} from './Shared/DeclineDispatchConfirmModal';
 
 type AgencyScope = 'RHU' | 'FIRE' | 'PNP';
 
@@ -320,6 +324,9 @@ export const RequestDeployPage: FC = () => {
   const evidenceFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
+  const [declineTargetRecord, setDeclineTargetRecord] = useState<DispatchRequestRecord | null>(null);
+  const [isDecliningOrder, setIsDecliningOrder] = useState<boolean>(false);
+  const [declineError, setDeclineError] = useState<string | null>(null);
 
   const [formTitle, setFormTitle] = useState<string>('');
   const [formIncidentCode, setFormIncidentCode] = useState<string>('');
@@ -529,24 +536,69 @@ export const RequestDeployPage: FC = () => {
     }
   };
 
-  const handleAdminOrderDecision = async (
-    record: DispatchRequestRecord,
-    decision: 'ACCEPT' | 'DECLINE'
-  ) => {
+  const openDeclineModal = (record: DispatchRequestRecord): void => {
+    setDeclineError(null);
+    setDeclineTargetRecord(record);
+  };
+
+  const handleConfirmDeclineOrder = async ({
+    declineReason,
+    isAutoDeclined
+  }: DeclineDispatchConfirmPayload): Promise<void> => {
+    if (!declineTargetRecord) return;
+    setIsDecliningOrder(true);
+    setDeclineError(null);
     try {
-      const updated = await respondToAdminDeployOrder(record.id, decision);
+      const updated = await respondToAdminDeployOrder(
+        declineTargetRecord.id,
+        'DECLINE',
+        declineReason,
+        isAutoDeclined
+      );
       if (updated) {
         await loadRequests();
         if (selectedRecord?.id === updated.id) {
           setSelectedRecord(updated);
         }
         setHighlightedId(updated.id);
+        setDeclineTargetRecord(null);
         addToast(
-          decision === 'ACCEPT'
-            ? `Accepted ${updated.incidentCode} -> DEPLOY.`
+          isAutoDeclined
+            ? `Auto-declined ${updated.incidentCode} for Admin rerouting.`
             : `Declined ${updated.incidentCode}.`,
-          decision === 'ACCEPT' ? 'success' : 'warning'
+          'warning'
         );
+      } else {
+        const fallbackMsg = 'Order decline failed.';
+        setDeclineError(fallbackMsg);
+        addToast(fallbackMsg, 'warning');
+      }
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Order decline failed.';
+      setDeclineError(errMsg);
+      addToast(errMsg, 'warning');
+    } finally {
+      setIsDecliningOrder(false);
+    }
+  };
+
+  const handleAdminOrderDecision = async (
+    record: DispatchRequestRecord,
+    decision: 'ACCEPT' | 'DECLINE'
+  ) => {
+    if (decision === 'DECLINE') {
+      openDeclineModal(record);
+      return;
+    }
+    try {
+      const updated = await respondToAdminDeployOrder(record.id, 'ACCEPT');
+      if (updated) {
+        await loadRequests();
+        if (selectedRecord?.id === updated.id) {
+          setSelectedRecord(updated);
+        }
+        setHighlightedId(updated.id);
+        addToast(`Accepted ${updated.incidentCode} -> DEPLOY.`, 'success');
       } else {
         addToast('Order update failed.', 'warning');
       }
@@ -747,7 +799,8 @@ export const RequestDeployPage: FC = () => {
         String(req.coordinates ?? '').toLowerCase().includes(query) ||
         String(req.ipAddress ?? '').toLowerCase().includes(query) ||
         String(req.status ?? '').toLowerCase().includes(query) ||
-        String(req.responderName ?? '').toLowerCase().includes(query)
+        String(req.responderName ?? '').toLowerCase().includes(query) ||
+        String(req.declineReason ?? '').toLowerCase().includes(query)
       );
     });
 
@@ -1137,7 +1190,26 @@ export const RequestDeployPage: FC = () => {
                           </div>
                         </td>
 
-                        <td className="py-4 px-4">{renderStatusBadge(item.status)}</td>
+                        <td className="py-4 px-4">
+                          <div className="flex flex-col items-start gap-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {renderStatusBadge(item.status)}
+                              {item.status === 'DECLINED' && item.isAutoDeclined && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-700/30">
+                                  Auto-declined
+                                </span>
+                              )}
+                            </div>
+                            {item.status === 'DECLINED' && item.declineReason && (
+                              <span
+                                className="text-xs text-[#670626] font-medium max-w-[220px] truncate"
+                                title={item.declineReason}
+                              >
+                                Reason: {item.declineReason}
+                              </span>
+                            )}
+                          </div>
+                        </td>
 
                         <td
                           className="py-4 px-4 text-right"
@@ -1158,7 +1230,7 @@ export const RequestDeployPage: FC = () => {
                                   variant="danger"
                                   size="xs"
                                   icon={<X className="w-3.5 h-3.5" />}
-                                  onClick={() => void handleAdminOrderDecision(item, 'DECLINE')}
+                                  onClick={() => openDeclineModal(item)}
                                 >
                                   DECLINE
                                 </ResponderButton>
@@ -1315,6 +1387,23 @@ export const RequestDeployPage: FC = () => {
                           {item.notes}
                         </p>
                       )}
+                      {item.status === 'DECLINED' && item.declineReason && (
+                        <div className="rounded-xl bg-[#670626]/10 border border-[#670626]/20 p-2.5 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-[#670626]">
+                              Decline Reason
+                            </span>
+                            {item.isAutoDeclined && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-700/30">
+                                Auto-declined
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[#2B010E] font-medium line-clamp-2">
+                            {item.declineReason}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1338,7 +1427,7 @@ export const RequestDeployPage: FC = () => {
                           size="xs"
                           fullWidth
                           icon={<X className="w-3.5 h-3.5" />}
-                          onClick={() => void handleAdminOrderDecision(item, 'DECLINE')}
+                          onClick={() => openDeclineModal(item)}
                         >
                           DECLINE
                         </ResponderButton>
@@ -1544,7 +1633,7 @@ export const RequestDeployPage: FC = () => {
                       variant="danger"
                       size="sm"
                       icon={<X className="w-4 h-4" />}
-                      onClick={() => void handleAdminOrderDecision(selectedRecord, 'DECLINE')}
+                      onClick={() => openDeclineModal(selectedRecord)}
                     >
                       Decline
                     </ResponderButton>
@@ -1714,6 +1803,28 @@ export const RequestDeployPage: FC = () => {
                 <p className="text-[#2B010E] pt-2 border-t border-[#670626]/15">
                   {selectedRecord.notes}
                 </p>
+              )}
+              {selectedRecord.status === 'DECLINED' && selectedRecord.declineReason && (
+                <div className="mt-2 rounded-xl bg-[#F7F1EA] border border-[#670626]/25 p-3 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-mono uppercase tracking-wider font-bold text-[#670626]">
+                      Decline Reason
+                    </span>
+                    {selectedRecord.isAutoDeclined && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-amber-100 text-amber-900 border border-amber-700/30">
+                        Auto-declined
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm text-[#2B010E] font-medium">
+                    {selectedRecord.declineReason}
+                  </p>
+                  {selectedRecord.declinedAtUtc && (
+                    <p className="text-xs font-mono text-[#A83B4D]">
+                      Declined: {new Date(selectedRecord.declinedAtUtc).toLocaleString()}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -1938,6 +2049,23 @@ export const RequestDeployPage: FC = () => {
           setClosureTargetIncident(null);
           void loadRequests();
         }}
+      />
+
+      {/* Decline Dispatch Confirmation Modal */}
+      <DeclineDispatchConfirmModal
+        isOpen={Boolean(declineTargetRecord)}
+        orderTitle={declineTargetRecord?.incidentTitle || ''}
+        orderCode={declineTargetRecord?.incidentCode}
+        targetUnit={declineTargetRecord?.targetUnit || declineTargetRecord?.responderId}
+        callerUnit={activeAgency}
+        category={declineTargetRecord?.category}
+        submitting={isDecliningOrder}
+        errorMessage={declineError}
+        onCancel={() => {
+          setDeclineTargetRecord(null);
+          setDeclineError(null);
+        }}
+        onConfirm={handleConfirmDeclineOrder}
       />
     </div>
   );

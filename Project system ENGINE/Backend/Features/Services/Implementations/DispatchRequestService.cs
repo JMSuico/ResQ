@@ -2,6 +2,7 @@
 // Responsibility: Implements PostgreSQL/EF Core persistence and audit logging for inter-agency dispatch requests using Universal Lambdas (=>).
 // Zero emojis.
 
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data;
@@ -20,8 +21,10 @@ public class DispatchRequestService(
     IUserRepository? userRepo = null,
     IReportRepository? reportRepo = null,
     IDutyUnitRepository? unitRepo = null,
-    ITacticalRealtimePublisher? realtimePublisher = null) : IDispatchRequestService
+    ITacticalRealtimePublisher? realtimePublisher = null,
+    IDispatchDeclinePolicyStrategy? declinePolicy = null) : IDispatchRequestService
 {
+    private readonly IDispatchDeclinePolicyStrategy _declinePolicy = declinePolicy ?? new DispatchDeclinePolicyStrategy();
     private static readonly HashSet<string> AllowedStatuses = new(StringComparer.OrdinalIgnoreCase)
     {
         "PENDING",
@@ -205,11 +208,33 @@ public class DispatchRequestService(
         return response;
     }
 
+    public async Task<DispatchRequestResponse?> GetByIdOrCodeAsync(string idOrCode, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(idOrCode))
+            return null;
+
+        string trimmedKey = idOrCode.Trim();
+        DispatchRequestRecord? record = Guid.TryParse(trimmedKey, out Guid parsedId)
+            ? await db.DispatchRequests.AsNoTracking().FirstOrDefaultAsync(d => d.Id == parsedId || d.RequestCode == trimmedKey, ct)
+            : await db.DispatchRequests.AsNoTracking().FirstOrDefaultAsync(d => d.RequestCode.ToUpper() == trimmedKey.ToUpperInvariant(), ct);
+
+        return record is null ? null : MapToResponse(record);
+    }
+
+    public Task<(bool Success, string? Error, bool NotFound, DispatchRequestResponse? Record)> UpdateStatusAsync(
+        string idOrCode,
+        UpdateDispatchStatusRequest request,
+        Guid? actorUserId,
+        string? actorName,
+        CancellationToken ct = default) =>
+        UpdateStatusAsync(idOrCode, request, actorUserId, actorName, callerUnit: null, ct);
+
     public async Task<(bool Success, string? Error, bool NotFound, DispatchRequestResponse? Record)> UpdateStatusAsync(
         string idOrCode,
         UpdateDispatchStatusRequest request,
         Guid? actorUserId,
         string? actorName,
+        string? callerUnit,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(idOrCode))
@@ -230,22 +255,61 @@ public class DispatchRequestService(
         Guid effectiveUserId = actorUserId.HasValue && actorUserId.Value != Guid.Empty ? actorUserId.Value : Guid.Empty;
         string responderName = await ResolveActorDisplayNameAsync(effectiveUserId, request.RespondedByName ?? actorName, ct);
 
-        record.Status = Truncate(normalizedStatus, 32);
-        record.RespondedByName = Truncate(responderName, 150);
-        if (!string.IsNullOrWhiteSpace(request.Notes))
+        if (normalizedStatus == "DECLINED")
         {
-            record.Description = Truncate(InputSanitizer.Sanitize(request.Notes), 2000);
+            string? resolvedCallerUnit = !string.IsNullOrWhiteSpace(callerUnit)
+                ? callerUnit
+                : await ResolveActorUnitAsync(effectiveUserId, ct);
+            string? rawReason = !string.IsNullOrWhiteSpace(request.DeclineReason)
+                ? request.DeclineReason
+                : request.Notes;
+            DispatchAgencyApplicabilityResult applicability = _declinePolicy.EvaluateApplicability(
+                resolvedCallerUnit,
+                record.TargetUnit,
+                record.Category);
+            string sanitizedReason = _declinePolicy.ValidateAndSanitizeReason(
+                rawReason,
+                request.IsAutoDeclined,
+                applicability);
+
+            DateTime declinedAtUtc = DateTime.UtcNow;
+            record.Status = Truncate(normalizedStatus, 32);
+            record.RespondedByName = Truncate(responderName, 150);
+            record.DeclineReason = Truncate(sanitizedReason, 500);
+            record.DeclinedAtUtc = declinedAtUtc;
+            record.IsAutoDeclined = request.IsAutoDeclined;
+            record.UpdatedAtUtc = declinedAtUtc;
         }
-        record.UpdatedAtUtc = DateTime.UtcNow;
+        else
+        {
+            record.Status = Truncate(normalizedStatus, 32);
+            record.RespondedByName = Truncate(responderName, 150);
+            if (!string.IsNullOrWhiteSpace(request.Notes))
+            {
+                record.Description = Truncate(InputSanitizer.Sanitize(request.Notes), 2000);
+            }
+            record.UpdatedAtUtc = DateTime.UtcNow;
+        }
 
         await db.SaveChangesAsync(ct);
 
         await SyncLinkedIncidentAndUnitAsync(record, normalizedStatus, ct);
 
+        string auditPayload = JsonSerializer.Serialize(new
+        {
+            Code = record.RequestCode,
+            Id = record.Id,
+            Status = record.Status,
+            RespondedBy = record.RespondedByName,
+            DeclineReason = record.DeclineReason,
+            DeclinedAtUtc = record.DeclinedAtUtc,
+            IsAutoDeclined = record.IsAutoDeclined
+        });
+
         await AppendAuditLogAsync(
             effectiveUserId == Guid.Empty ? null : effectiveUserId,
             "DISPATCH_REQUEST_STATUS_UPDATED",
-            $"Code: {record.RequestCode}, Id: {record.Id}, Status: {record.Status}, RespondedBy: {record.RespondedByName}",
+            auditPayload,
             ct);
 
         DispatchRequestResponse response = MapToResponse(record);
@@ -255,6 +319,20 @@ public class DispatchRequestService(
         }
 
         return (true, null, false, response);
+    }
+
+    private async Task<string?> ResolveActorUnitAsync(Guid actorUserId, CancellationToken ct)
+    {
+        if (actorUserId == Guid.Empty)
+            return null;
+
+        User? user = userRepo is not null
+            ? await userRepo.GetByIdAsync(actorUserId, ct)
+            : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == actorUserId, ct);
+
+        return user is not null && user.Unit != ResponderUnitType.None
+            ? user.Unit.ToString()
+            : null;
     }
 
     private async Task<string> ResolveActorDisplayNameAsync(Guid actorUserId, string? fallbackName, CancellationToken ct)
@@ -313,7 +391,10 @@ public class DispatchRequestService(
             d.IncidentId,
             d.Category,
             d.EvidenceUrl,
-            d.AllocatedUnitId);
+            d.AllocatedUnitId,
+            d.DeclineReason,
+            d.DeclinedAtUtc,
+            d.IsAutoDeclined);
 
     private async Task SyncLinkedIncidentAndUnitAsync(DispatchRequestRecord record, string normalizedStatus, CancellationToken ct)
     {

@@ -27,6 +27,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<ReportEvidenceRecord> ReportEvidences => Set<ReportEvidenceRecord>();
     public DbSet<ReportFeedbackRecord> ReportFeedbacks => Set<ReportFeedbackRecord>();
     public DbSet<UserDeviceToken> UserDeviceTokens => Set<UserDeviceToken>();
+    public DbSet<ResponderMessage> ResponderMessages => Set<ResponderMessage>();
+    public DbSet<ResponderMessageReadCursor> ResponderMessageReadCursors => Set<ResponderMessageReadCursor>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -266,6 +268,34 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
                   .HasForeignKey(t => t.UserId)
                   .IsRequired(false)
                   .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        // ResponderMessage configuration (F4 Responder-to-Responder Messaging)
+        modelBuilder.Entity<ResponderMessage>(entity =>
+        {
+            entity.HasIndex(m => m.ChannelKey);
+            entity.HasIndex(m => m.CreatedAtUtc);
+            entity.HasIndex(m => m.SenderId);
+            entity.HasIndex(m => m.IncidentId);
+            entity.HasIndex(m => new { m.ChannelKey, m.CreatedAtUtc });
+
+            var clientMessageIdIndex = entity.HasIndex(m => new { m.SenderId, m.ClientMessageId }).IsUnique();
+            var messageProviderName = Database.ProviderName ?? string.Empty;
+            if (messageProviderName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase))
+            {
+                clientMessageIdIndex.HasFilter("[ClientMessageId] IS NOT NULL");
+            }
+            else if (messageProviderName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase))
+            {
+                clientMessageIdIndex.HasFilter("\"ClientMessageId\" IS NOT NULL");
+            }
+        });
+
+        // ResponderMessageReadCursor configuration
+        modelBuilder.Entity<ResponderMessageReadCursor>(entity =>
+        {
+            entity.HasKey(c => new { c.UserId, c.ChannelKey });
+            entity.HasIndex(c => c.ChannelKey);
         });
     }
 }
