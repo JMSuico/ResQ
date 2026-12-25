@@ -122,6 +122,22 @@ public class SignalRTacticalRealtimePublisher(
         return SendToGroupsAsync(groups, "DutyUnitStatusChanged", unit, ct);
     }
 
+    public Task PublishResponderMessageAsync(
+        IReadOnlyList<string> targetGroups,
+        object messagePayload,
+        CancellationToken ct = default)
+    {
+        if (messagePayload is null || targetGroups is null || targetGroups.Count == 0)
+            return Task.CompletedTask;
+
+        HashSet<string> distinctGroups = targetGroups
+            .Where(g => !string.IsNullOrWhiteSpace(g))
+            .Select(g => g.Trim())
+            .ToHashSet(StringComparer.Ordinal);
+
+        return SendToGroupsAsync(distinctGroups, "ResponderMessageReceived", messagePayload, ct);
+    }
+
     private async Task SendToGroupsAsync(
         HashSet<string> groups,
         string eventName,

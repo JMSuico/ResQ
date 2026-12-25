@@ -120,6 +120,10 @@ public class ReportService(
             !string.IsNullOrWhiteSpace(request.PointerIconType);
 
         string? normalizedCaptureSource = NormalizeCaptureSource(request.CaptureSource);
+        string? resolvedPlusCode = OpenLocationCodeHelper.TryExtractLeadingPlusCode(sanitizedLocationLabel, out string leadingPlusCode)
+            ? leadingPlusCode
+            : OpenLocationCodeHelper.Encode(resolvedLatitude, resolvedLongitude, 11);
+        string? sanitizedForwardIp = SanitizeOptionalField(submittedIpAddress, 64);
         if (!string.IsNullOrWhiteSpace(request.ImageDataUrl) &&
             (!hasCompletePreAnalyzedFields || incidentAutoApprovalStrategy is not null))
         {
@@ -130,7 +134,14 @@ public class ReportService(
                     NoteHint: sanitizedNote,
                     CategoryHint: safeCategory.ToString(),
                     CaptureSource: normalizedCaptureSource,
-                    IsBlurry: request.IsBlurry),
+                    IsBlurry: request.IsBlurry,
+                    Latitude: resolvedLatitude,
+                    Longitude: resolvedLongitude,
+                    GpsAccuracyMeters: request.GpsAccuracyMeters,
+                    PlusCode: resolvedPlusCode,
+                    LocationLabel: sanitizedLocationLabel,
+                    CameraFovMode: null,
+                    SubmittedIpAddress: sanitizedForwardIp),
                 ct);
         }
 
@@ -154,7 +165,13 @@ public class ReportService(
         }
 
         bool isBlurryReport = (request.IsBlurry ?? false) || (aiAnalysis?.IsBlurryImage == true);
+        bool isOfflineManualReview =
+            aiAnalysis is not null &&
+            aiAnalysis.RoboflowOnline == false &&
+            aiAnalysis.ClaudeOnline == false &&
+            !aiAnalysis.IsNonIncidentRejection;
         bool isNonIncidentAi =
+            !isOfflineManualReview &&
             (!isBlurryReport || (aiAnalysis?.IsNonIncidentRejection == true)) &&
             ((aiAnalysis is not null &&
               (aiAnalysis.IsNonIncidentRejection ||
@@ -492,6 +509,12 @@ public class ReportService(
         }
 
         string dataUrl = $"data:{contentType};base64,{Convert.ToBase64String(bytes)}";
+        bool hasValidReportCoords = OpenLocationCodeHelper.IsValidWgs84Coordinate(report.Latitude, report.Longitude);
+        string? reportPlusCode = OpenLocationCodeHelper.TryExtractLeadingPlusCode(report.LocationLabel, out string storedPlusCode)
+            ? storedPlusCode
+            : (hasValidReportCoords
+                ? OpenLocationCodeHelper.Encode(report.Latitude, report.Longitude, 11)
+                : null);
         IncidentImageAiAnalysisResponseDto analysis = await _incidentVisionStrategy.AnalyzeAsync(
             new AnalyzeIncidentImageRequest(
                 ImageDataUrl: dataUrl,
@@ -499,7 +522,14 @@ public class ReportService(
                 NoteHint: report.Note,
                 CategoryHint: report.Category.ToString(),
                 CaptureSource: report.CaptureSource,
-                IsBlurry: report.IsBlurry),
+                IsBlurry: report.IsBlurry,
+                Latitude: hasValidReportCoords ? report.Latitude : null,
+                Longitude: hasValidReportCoords ? report.Longitude : null,
+                GpsAccuracyMeters: report.GpsAccuracyMeters,
+                PlusCode: reportPlusCode,
+                LocationLabel: report.LocationLabel,
+                CameraFovMode: null,
+                SubmittedIpAddress: report.SubmittedIpAddress),
             ct);
 
         bool isBlurryReport = report.IsBlurry || analysis.IsBlurryImage;
@@ -525,7 +555,12 @@ public class ReportService(
             ? ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview
             : decision.AiVerificationStatus;
 
+        bool isOfflineManualReview =
+            analysis.RoboflowOnline == false &&
+            analysis.ClaudeOnline == false &&
+            !analysis.IsNonIncidentRejection;
         bool analysisIsNonIncident =
+            !isOfflineManualReview &&
             (!isBlurryReport || analysis.IsNonIncidentRejection) &&
             (analysis.IsNonIncidentRejection ||
              !analysis.IsGenuineIncident ||

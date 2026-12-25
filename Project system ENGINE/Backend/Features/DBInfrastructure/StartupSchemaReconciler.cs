@@ -261,6 +261,47 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'Category') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [Category] NVARCHAR(64) NULL;",
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'EvidenceUrl') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [EvidenceUrl] NVARCHAR(500) NULL;",
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'AllocatedUnitId') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [AllocatedUnitId] UNIQUEIDENTIFIER NULL;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'DeclineReason') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [DeclineReason] NVARCHAR(500) NULL;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'DeclinedAtUtc') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [DeclinedAtUtc] DATETIME2 NULL;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'IsAutoDeclined') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [IsAutoDeclined] BIT NOT NULL CONSTRAINT [DF_DispatchRequests_IsAutoDeclined] DEFAULT 0;",
+            """
+            IF OBJECT_ID(N'dbo.ResponderMessages', N'U') IS NULL
+            BEGIN
+                CREATE TABLE [dbo].[ResponderMessages] (
+                    [Id] UNIQUEIDENTIFIER NOT NULL CONSTRAINT [PK_ResponderMessages] PRIMARY KEY,
+                    [ChannelType] INT NOT NULL,
+                    [ChannelKey] NVARCHAR(160) NOT NULL,
+                    [SenderId] UNIQUEIDENTIFIER NOT NULL,
+                    [SenderName] NVARCHAR(120) NOT NULL CONSTRAINT [DF_ResponderMessages_SenderName] DEFAULT N'',
+                    [SenderUnit] NVARCHAR(40) NOT NULL CONSTRAINT [DF_ResponderMessages_SenderUnit] DEFAULT N'',
+                    [RecipientUserId] UNIQUEIDENTIFIER NULL,
+                    [IncidentId] UNIQUEIDENTIFIER NULL,
+                    [Body] NVARCHAR(2000) NOT NULL,
+                    [ReplyToMessageId] UNIQUEIDENTIFIER NULL,
+                    [TaggedUserIdsJson] NVARCHAR(1000) NULL,
+                    [CreatedAtUtc] DATETIME2 NOT NULL,
+                    [ClientMessageId] NVARCHAR(80) NULL
+                );
+                CREATE INDEX [IX_ResponderMessages_ChannelKey] ON [dbo].[ResponderMessages]([ChannelKey]);
+                CREATE INDEX [IX_ResponderMessages_CreatedAtUtc] ON [dbo].[ResponderMessages]([CreatedAtUtc]);
+                CREATE INDEX [IX_ResponderMessages_SenderId] ON [dbo].[ResponderMessages]([SenderId]);
+                CREATE INDEX [IX_ResponderMessages_IncidentId] ON [dbo].[ResponderMessages]([IncidentId]);
+                CREATE INDEX [IX_ResponderMessages_ChannelKey_CreatedAtUtc] ON [dbo].[ResponderMessages]([ChannelKey], [CreatedAtUtc]);
+                CREATE UNIQUE INDEX [IX_ResponderMessages_SenderId_ClientMessageId] ON [dbo].[ResponderMessages]([SenderId], [ClientMessageId]) WHERE [ClientMessageId] IS NOT NULL;
+            END
+            """,
+            """
+            IF OBJECT_ID(N'dbo.ResponderMessageReadCursors', N'U') IS NULL
+            BEGIN
+                CREATE TABLE [dbo].[ResponderMessageReadCursors] (
+                    [UserId] UNIQUEIDENTIFIER NOT NULL,
+                    [ChannelKey] NVARCHAR(160) NOT NULL,
+                    [LastReadAtUtc] DATETIME2 NOT NULL,
+                    CONSTRAINT [PK_ResponderMessageReadCursors] PRIMARY KEY ([UserId], [ChannelKey])
+                );
+                CREATE INDEX [IX_ResponderMessageReadCursors_ChannelKey] ON [dbo].[ResponderMessageReadCursors]([ChannelKey]);
+            END
+            """,
             """
             IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL
                AND NOT EXISTS (
@@ -633,6 +674,41 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"Category\" character varying(64);",
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"EvidenceUrl\" character varying(500);",
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"AllocatedUnitId\" uuid;",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"DeclineReason\" character varying(500);",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"DeclinedAtUtc\" timestamp with time zone;",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"IsAutoDeclined\" boolean NOT NULL DEFAULT false;",
+            """
+            CREATE TABLE IF NOT EXISTS "ResponderMessages" (
+                "Id" uuid PRIMARY KEY,
+                "ChannelType" integer NOT NULL,
+                "ChannelKey" character varying(160) NOT NULL,
+                "SenderId" uuid NOT NULL,
+                "SenderName" character varying(120) NOT NULL DEFAULT '',
+                "SenderUnit" character varying(40) NOT NULL DEFAULT '',
+                "RecipientUserId" uuid NULL,
+                "IncidentId" uuid NULL,
+                "Body" character varying(2000) NOT NULL,
+                "ReplyToMessageId" uuid NULL,
+                "TaggedUserIdsJson" character varying(1000) NULL,
+                "CreatedAtUtc" timestamp with time zone NOT NULL,
+                "ClientMessageId" character varying(80) NULL
+            );
+            CREATE INDEX IF NOT EXISTS "IX_ResponderMessages_ChannelKey" ON "ResponderMessages"("ChannelKey");
+            CREATE INDEX IF NOT EXISTS "IX_ResponderMessages_CreatedAtUtc" ON "ResponderMessages"("CreatedAtUtc");
+            CREATE INDEX IF NOT EXISTS "IX_ResponderMessages_SenderId" ON "ResponderMessages"("SenderId");
+            CREATE INDEX IF NOT EXISTS "IX_ResponderMessages_IncidentId" ON "ResponderMessages"("IncidentId");
+            CREATE INDEX IF NOT EXISTS "IX_ResponderMessages_ChannelKey_CreatedAtUtc" ON "ResponderMessages"("ChannelKey", "CreatedAtUtc");
+            CREATE UNIQUE INDEX IF NOT EXISTS "IX_ResponderMessages_SenderId_ClientMessageId" ON "ResponderMessages"("SenderId", "ClientMessageId") WHERE "ClientMessageId" IS NOT NULL;
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS "ResponderMessageReadCursors" (
+                "UserId" uuid NOT NULL,
+                "ChannelKey" character varying(160) NOT NULL,
+                "LastReadAtUtc" timestamp with time zone NOT NULL,
+                PRIMARY KEY ("UserId", "ChannelKey")
+            );
+            CREATE INDEX IF NOT EXISTS "IX_ResponderMessageReadCursors_ChannelKey" ON "ResponderMessageReadCursors"("ChannelKey");
+            """,
             """
             DO $$
             BEGIN

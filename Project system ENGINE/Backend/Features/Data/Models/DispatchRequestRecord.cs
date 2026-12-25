@@ -63,6 +63,13 @@ public class DispatchRequestRecord
 
     public Guid? AllocatedUnitId { get; set; }
 
+    [MaxLength(500)]
+    public string? DeclineReason { get; set; }
+
+    public DateTime? DeclinedAtUtc { get; set; }
+
+    public bool IsAutoDeclined { get; set; }
+
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;

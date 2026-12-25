@@ -30,11 +30,13 @@ import {
   Check,
   User,
   Tag,
-  Info
+  Info,
+  Compass
 } from 'lucide-react';
 import { ApiError } from '@/Endpoints/apiClient';
 import {
   analyzeIncidentImage,
+  CameraFovMode,
   createReport,
   CreateReportPayload,
   IncidentImageAiAnalysisResponse,
@@ -63,7 +65,12 @@ import {
   resolveDisplayLocationLabel,
   resolveStreetAddressSync
 } from '@/Libs/Map/addressResolver';
-import { isValidGeoCoords, KATIPUNAN_BASE_COORDS } from '@/Libs/Map/mapAccuracy';
+import {
+  isValidGeoCoords,
+  isWithinKatipunanBounds,
+  KATIPUNAN_BASE_COORDS
+} from '@/Libs/Map/mapAccuracy';
+import { extractLeadingPlusCode, formatLocationPlusCode } from '@/Libs/Map/plusCode';
 import {
   computeLaplacianVariance,
   calculateDynamicClarityThreshold,
@@ -455,6 +462,37 @@ export const ReportAccidentPage: React.FC = () => {
     autoResolvedStreet
   ]);
 
+  const resolvedLocationContextLabel = useMemo(
+    () =>
+      ensurePlusCodePrefix(
+        hasEditedLocation ? locationLabel : effectiveStreetAddress,
+        effectiveCoords.latitude,
+        effectiveCoords.longitude
+      ),
+    [
+      hasEditedLocation,
+      locationLabel,
+      effectiveStreetAddress,
+      effectiveCoords.latitude,
+      effectiveCoords.longitude
+    ]
+  );
+
+  const resolvedPlusCode = useMemo(() => {
+    const leading = extractLeadingPlusCode(resolvedLocationContextLabel);
+    if (leading) return leading;
+    if (isValidGeoCoords(effectiveCoords.latitude, effectiveCoords.longitude)) {
+      return (
+        formatLocationPlusCode(
+          effectiveCoords.latitude,
+          effectiveCoords.longitude,
+          isWithinKatipunanBounds(effectiveCoords.latitude, effectiveCoords.longitude)
+        ) || undefined
+      );
+    }
+    return undefined;
+  }, [resolvedLocationContextLabel, effectiveCoords.latitude, effectiveCoords.longitude]);
+
   const uploadPreviewMarkers = useMemo<MapMarker[]>(
     () => [
       {
@@ -683,7 +721,8 @@ export const ReportAccidentPage: React.FC = () => {
     preserveExistingOnFailure = false,
     captureSourceOverride?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD',
     useCategoryHintOverride?: boolean,
-    isBlurryOverride?: boolean
+    isBlurryOverride?: boolean,
+    cameraFovModeOverride?: CameraFovMode
   ): Promise<void> => {
     setIsAnalyzingAi(true);
     setAiAnalysisUnavailable(null);
@@ -697,6 +736,10 @@ export const ReportAccidentPage: React.FC = () => {
       typeof isBlurryOverride === 'boolean'
         ? isBlurryOverride
         : Boolean(captureMetadata?.isBlurry);
+    const resolvedFovMode: CameraFovMode =
+      cameraFovModeOverride ||
+      captureMetadata?.cameraFovMode ||
+      (captureSource === 'LIVE_CAMERA' ? 'WIDE_ANGLE' : 'STANDARD');
     try {
       const res = (await analyzeIncidentImage({
         imageDataUrl: nextImageDataUrl,
@@ -704,7 +747,15 @@ export const ReportAccidentPage: React.FC = () => {
         titleHint: title.trim() || undefined,
         noteHint: note.trim() || undefined,
         categoryHint: shouldSendHint ? category : undefined,
-        isBlurry: isBlurryFlag
+        isBlurry: isBlurryFlag,
+        latitude: Number.isFinite(effectiveCoords.latitude) ? effectiveCoords.latitude : null,
+        longitude: Number.isFinite(effectiveCoords.longitude) ? effectiveCoords.longitude : null,
+        gpsAccuracyMeters: Number.isFinite(effectiveCoords.accuracy)
+          ? effectiveCoords.accuracy
+          : null,
+        plusCode: resolvedPlusCode ?? null,
+        locationLabel: resolvedLocationContextLabel || null,
+        cameraFovMode: resolvedFovMode
       })) as ExtendedAiAnalysisResponse;
       applyAiAnalysisResult(res, captureSource === 'LIVE_CAMERA');
     } catch {
@@ -773,7 +824,8 @@ export const ReportAccidentPage: React.FC = () => {
       false,
       resolvedSource,
       undefined,
-      meta.isBlurry
+      meta.isBlurry,
+      meta.cameraFovMode
     );
   };
 
@@ -841,9 +893,17 @@ export const ReportAccidentPage: React.FC = () => {
           accuracyMeters: coords.accuracy,
           isHardwareGeolocated,
           captureSource: 'MANUAL_UPLOAD',
+          cameraFovMode: 'STANDARD',
           analysisImageDataUrl: compressedDataUrl
         });
-        void triggerDualAiVisionAnalysis(compressedDataUrl, false, 'MANUAL_UPLOAD', false, isBlurry);
+        void triggerDualAiVisionAnalysis(
+          compressedDataUrl,
+          false,
+          'MANUAL_UPLOAD',
+          false,
+          isBlurry,
+          'STANDARD'
+        );
       };
       img.onerror = () => {
         setError('Unable to decode uploaded image file.');
@@ -1921,6 +1981,57 @@ export const ReportAccidentPage: React.FC = () => {
                   </p>
                 </div>
               </div>
+
+              {(aiAnalysis.visibleLandmarks?.trim() ||
+                aiAnalysis.roadContext?.trim() ||
+                aiAnalysis.locationContextUsed?.trim()) && (
+                <div
+                  id="incident-ai-location-context-card"
+                  className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 flex flex-col gap-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-bold uppercase text-[#670626] flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
+                      <span>AI Location &amp; Surroundings Context</span>
+                    </span>
+                    {captureMetadata?.cameraFovMode && (
+                      <span className="px-2 py-0.5 rounded bg-[#F7F1EA] border border-[#670626]/20 text-[11px] font-mono font-bold text-[#670626] uppercase">
+                        {captureMetadata.cameraFovMode === 'WIDE_ANGLE' ? 'Wide 4:3' : 'Standard'}
+                      </span>
+                    )}
+                  </div>
+                  {(aiAnalysis.visibleLandmarks?.trim() || aiAnalysis.roadContext?.trim()) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {aiAnalysis.visibleLandmarks?.trim() && (
+                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
+                          <span className="font-mono font-bold uppercase text-[11px] text-[#A83B4D] block mb-0.5">
+                            Visible Landmarks
+                          </span>
+                          <p className="text-[#670626] font-medium leading-relaxed">
+                            {aiAnalysis.visibleLandmarks.trim()}
+                          </p>
+                        </div>
+                      )}
+                      {aiAnalysis.roadContext?.trim() && (
+                        <div className="p-2.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/15">
+                          <span className="font-mono font-bold uppercase text-[11px] text-[#A83B4D] block mb-0.5">
+                            Road &amp; Area Context
+                          </span>
+                          <p className="text-[#670626] font-medium leading-relaxed">
+                            {aiAnalysis.roadContext.trim()}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {aiAnalysis.locationContextUsed?.trim() && (
+                    <div className="text-[11px] font-mono text-[#A83B4D] flex items-center gap-1.5">
+                      <Compass className="w-3.5 h-3.5 text-[#670626] flex-shrink-0" />
+                      <span>Location Context: {aiAnalysis.locationContextUsed.trim()}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -2147,6 +2258,27 @@ export const ReportAccidentPage: React.FC = () => {
                   </p>
                 </div>
               </div>
+
+              {(aiAnalysis?.visibleLandmarks?.trim() || aiAnalysis?.roadContext?.trim()) && (
+                <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-1.5 text-xs font-sans">
+                  <span className="font-mono font-bold uppercase text-[#A83B4D] flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-[#670626] flex-shrink-0" />
+                    <span>AI Surroundings &amp; Road Context</span>
+                  </span>
+                  {aiAnalysis.visibleLandmarks?.trim() && (
+                    <p className="text-[#670626] font-medium leading-relaxed">
+                      <span className="font-mono font-bold text-[#A83B4D]">Landmarks: </span>
+                      {aiAnalysis.visibleLandmarks.trim()}
+                    </p>
+                  )}
+                  {aiAnalysis.roadContext?.trim() && (
+                    <p className="text-[#670626] font-medium leading-relaxed">
+                      <span className="font-mono font-bold text-[#A83B4D]">Road / Area: </span>
+                      {aiAnalysis.roadContext.trim()}
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2635,6 +2767,9 @@ export const ReportAccidentPage: React.FC = () => {
         titleHint={title}
         noteHint={note}
         externalCoords={coords}
+        locationLabel={resolvedLocationContextLabel}
+        plusCode={resolvedPlusCode}
+        gpsAccuracyMeters={effectiveCoords.accuracy}
       />
     </div>
   );

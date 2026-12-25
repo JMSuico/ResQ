@@ -37,6 +37,8 @@ export interface TaggedColleagueItem {
   rankOrTitle: string;
 }
 
+export type CameraFovMode = 'WIDE_ANGLE' | 'STANDARD';
+
 export interface IncidentImageAiAnalysisRequest {
   imageDataUrl: string;
   captureSource?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD';
@@ -44,7 +46,15 @@ export interface IncidentImageAiAnalysisRequest {
   noteHint?: string;
   categoryHint?: string;
   isBlurry?: boolean;
+  latitude?: number | null;
+  longitude?: number | null;
+  gpsAccuracyMeters?: number | null;
+  plusCode?: string | null;
+  locationLabel?: string | null;
+  cameraFovMode?: CameraFovMode;
 }
+
+export type AnalyzeIncidentImagePayload = IncidentImageAiAnalysisRequest;
 
 export interface IncidentImageAiAnalysisResponse {
   roboflowModelId: string;
@@ -69,6 +79,13 @@ export interface IncidentImageAiAnalysisResponse {
   isBlurryImage?: boolean;
   isNonIncidentRejection?: boolean;
   nonIncidentReason?: string | null;
+  visibleLandmarks?: string | null;
+  roadContext?: string | null;
+  locationContextUsed?: string | null;
+  roboflowOnline?: boolean | null;
+  claudeOnline?: boolean | null;
+  diagnosticReason?: string | null;
+  requiresManualVerification?: boolean | null;
 }
 
 export type IncidentImageAiAnalysisResult = IncidentImageAiAnalysisResponse;
@@ -300,11 +317,38 @@ export interface EmergencyBroadcastPayload {
 
 export const analyzeIncidentImage = (
   payload: IncidentImageAiAnalysisRequest
-): Promise<IncidentImageAiAnalysisResponse> =>
-  requestJson<IncidentImageAiAnalysisResponse>('/api/reports/analyze-image', {
+): Promise<IncidentImageAiAnalysisResponse> => {
+  const requestBody: IncidentImageAiAnalysisRequest = {
+    imageDataUrl: payload.imageDataUrl,
+    captureSource: payload.captureSource,
+    titleHint: payload.titleHint,
+    noteHint: payload.noteHint,
+    categoryHint: payload.categoryHint,
+    isBlurry: payload.isBlurry,
+    ...(typeof payload.latitude === 'number' && Number.isFinite(payload.latitude)
+      ? { latitude: payload.latitude }
+      : payload.latitude === null
+      ? { latitude: null }
+      : {}),
+    ...(typeof payload.longitude === 'number' && Number.isFinite(payload.longitude)
+      ? { longitude: payload.longitude }
+      : payload.longitude === null
+      ? { longitude: null }
+      : {}),
+    ...(typeof payload.gpsAccuracyMeters === 'number' && Number.isFinite(payload.gpsAccuracyMeters)
+      ? { gpsAccuracyMeters: payload.gpsAccuracyMeters }
+      : payload.gpsAccuracyMeters === null
+      ? { gpsAccuracyMeters: null }
+      : {}),
+    ...(payload.plusCode !== undefined ? { plusCode: payload.plusCode } : {}),
+    ...(payload.locationLabel !== undefined ? { locationLabel: payload.locationLabel } : {}),
+    ...(payload.cameraFovMode !== undefined ? { cameraFovMode: payload.cameraFovMode } : {})
+  };
+  return requestJson<IncidentImageAiAnalysisResponse>('/api/reports/analyze-image', {
     method: 'POST',
-    body: JSON.stringify(payload)
+    body: JSON.stringify(requestBody)
   });
+};
 
 export const createReport = (
   payload: CreateReportPayload

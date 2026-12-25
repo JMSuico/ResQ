@@ -15,7 +15,8 @@ import {
   ShieldCheck,
   HeartPulse,
   Flame,
-  FileText,
+  FileClock,
+  NotebookText,
   Home,
   Camera,
   User,
@@ -101,7 +102,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
-      { to: '/responder/my-reports', label: 'Incident Logs', icon: FileText },
+      { to: '/responder/my-reports', label: 'Incident Logs', icon: NotebookText },
       { to: '/responder/profile', label: 'Profile', icon: User }
     ];
   } else if (isResponder && normUnit === 'FIRE') {
@@ -115,7 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
-      { to: '/responder/my-reports', label: 'Reports', icon: FileText },
+      { to: '/responder/my-reports', label: 'Reports', icon: NotebookText },
       { to: '/responder/profile', label: 'Profile', icon: User }
     ];
   } else if (isResponder && (normUnit === 'PNP' || normUnit === 'SECURITY')) {
@@ -129,7 +130,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
-      { to: '/responder/my-reports', label: 'Reports', icon: FileText },
+      { to: '/responder/my-reports', label: 'Reports', icon: NotebookText },
       { to: '/responder/profile', label: 'Profile', icon: User }
     ];
   } else if (isResponder) {
@@ -143,7 +144,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       { to: '/responder/incidents', label: 'Dispatches', icon: AlertTriangle },
       { to: '/responder/request-deploy', label: 'Request & Deploy', icon: Send },
       { to: '/responder/duty-roster', label: 'Responders', icon: Users },
-      { to: '/responder/my-reports', label: 'Reports', icon: FileText },
+      { to: '/responder/my-reports', label: 'Reports', icon: NotebookText },
       { to: '/responder/profile', label: 'Profile', icon: User }
     ];
   } else {
@@ -156,7 +157,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       { to: '/civilian/dashboard', label: 'Dashboard', icon: Home },
       { to: '/civilian/live-map', label: 'Live Map', icon: Map },
       { to: '/civilian/report', label: 'Reports Incident', icon: Camera },
-      { to: '/civilian/my-reports', label: 'My Reports', icon: AlertTriangle },
+      { to: '/civilian/my-reports', label: 'My Reports', icon: FileClock },
       { to: '/civilian/profile', label: 'Profile', icon: User }
     ];
   }

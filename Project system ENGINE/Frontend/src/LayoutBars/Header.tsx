@@ -23,11 +23,15 @@ import {
   Clock,
   Volume2,
   VolumeX,
-  ArrowUpRight
+  ArrowUpRight,
+  MessageSquare
 } from 'lucide-react';
 import { UserSessionChip, UserSessionChipProps } from './UserSessionChip';
 import { useDrawerSidebar } from '@/Shared/ToggleDrawerSidebarMenu';
 import { logoutUser } from '@/Endpoints/authApi';
+import { getAuthToken } from '@/Endpoints/apiClient';
+import { fetchMessageChannels } from '@/Endpoints/messagesApi';
+import { ResponderMessagesDrawer } from '@/UserRoles/Features/Pages/RespondersPanel/Shared/ResponderMessagesDrawer';
 import {
   getAlerts,
   getAllReports,
@@ -122,6 +126,7 @@ interface RawNotificationPayload {
 const COLLAPSED_SIDEBAR_WIDTH = '72px';
 const EXPANDED_SIDEBAR_VAR = 'var(--brand-w, 260px)';
 const ALERT_POLL_INTERVAL_MS = 10000;
+const MESSAGE_UNREAD_POLL_INTERVAL_MS = 15000;
 const MAX_DISPLAY_UNREAD_COUNT = 99;
 const LOCAL_STORAGE_READ_KEY = 'resqtrack.alerts.read';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -906,6 +911,8 @@ const formatTimeAgo = (iso?: string): string => {
 
 export const Header: React.FC<HeaderProps> = ({ user }) => {
   const [isAlertsOpen, setIsAlertsOpen] = useState<boolean>(false);
+  const [isMessagesOpen, setIsMessagesOpen] = useState<boolean>(false);
+  const [messageUnreadCount, setMessageUnreadCount] = useState<number>(0);
   const [notifications, setNotifications] = useState<ResponderNotificationItem[]>([]);
   const [sirenMuted, setSirenMuted] = useState<boolean>(() => {
     try {
@@ -933,6 +940,8 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
   const sessionScope = useMemo(() => resolveActiveSessionScope(user), [user]);
   const scopeMeta = useMemo(() => getScopeDisplayMeta(sessionScope), [sessionScope]);
+  const canAccessResponderMessaging =
+    sessionScope.role === 'responder' || sessionScope.role === 'admin';
 
   const readStorageKey = useMemo(() => getScopedReadStorageKey(sessionScope), [sessionScope]);
 
@@ -1214,6 +1223,40 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   ]);
 
   useEffect(() => {
+    if (!canAccessResponderMessaging || !getAuthToken()) {
+      setMessageUnreadCount(0);
+      setIsMessagesOpen(false);
+      return;
+    }
+
+    let isCancelled = false;
+    const syncMessageUnreadCount = async (): Promise<void> => {
+      try {
+        const channels = await fetchMessageChannels();
+        if (!isCancelled && Array.isArray(channels)) {
+          const totalUnread = channels.reduce(
+            (sum, channel) => sum + Math.max(0, channel.unreadCount || 0),
+            0
+          );
+          setMessageUnreadCount(totalUnread);
+        }
+      } catch {
+        // Non-blocking background unread count poll
+      }
+    };
+
+    void syncMessageUnreadCount();
+    const intervalId = window.setInterval(() => {
+      void syncMessageUnreadCount();
+    }, MESSAGE_UNREAD_POLL_INTERVAL_MS);
+
+    return () => {
+      isCancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [canAccessResponderMessaging, sessionScope.userId, sessionScope.unit]);
+
+  useEffect(() => {
     if (!isAlertsOpen) return;
     const handleOutsideClick = (e: MouseEvent) => {
       const targetNode = e.target as Node | null;
@@ -1459,13 +1502,19 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   };
 
   const handleToggleAlerts = () => {
+    setIsMessagesOpen(false);
     setIsAlertsOpen((prev) => !prev);
+  };
+
+  const handleToggleMessages = () => {
+    setIsAlertsOpen(false);
+    setIsMessagesOpen((prev) => !prev);
   };
 
   return (
     <header
       className="topbar select-none relative bg-[#400014]/95 backdrop-blur-xl border-b border-[#FFD9DD]/18 shadow-[0_8px_28px_rgba(43,1,14,0.45)]"
-      style={{ zIndex: isAlertsOpen ? 999999 : 100000 }}
+      style={{ zIndex: isAlertsOpen || isMessagesOpen ? 999999 : 100000 }}
       role="banner"
     >
       <div
@@ -1510,6 +1559,31 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       </form>
 
       <div className="topbar__actions flex items-center gap-1.5 sm:gap-2">
+        {canAccessResponderMessaging && (
+          <button
+            className="iconbtn relative flex items-center justify-center p-2 rounded-xl text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border border-transparent hover:border-[#FFD9DD]/25 transition-all"
+            type="button"
+            id="btn-responder-messages"
+            title="Responder Messaging"
+            aria-label={`Responder Messaging (${messageUnreadCount} unread)`}
+            aria-haspopup="dialog"
+            aria-expanded={isMessagesOpen}
+            onClick={handleToggleMessages}
+          >
+            <MessageSquare className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
+            {messageUnreadCount > 0 && (
+              <span
+                className="iconbtn__dot absolute -top-1 -right-1 min-w-[20px] h-[20px] px-1 bg-[#F7F1EA] text-[#670626] text-xs font-extrabold font-mono rounded-full flex items-center justify-center border border-[#670626] shadow-md"
+                aria-label={`${messageUnreadCount} unread messages`}
+              >
+                {messageUnreadCount > MAX_DISPLAY_UNREAD_COUNT
+                  ? `${MAX_DISPLAY_UNREAD_COUNT}+`
+                  : messageUnreadCount}
+              </span>
+            )}
+          </button>
+        )}
+
         <div className={`alerts relative ${isAlertsOpen ? 'z-[999999]' : ''}`} id="alerts" ref={bellWrapperRef}>
           <button
             className="iconbtn relative flex items-center justify-center p-2 rounded-xl text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border border-transparent hover:border-[#FFD9DD]/25 transition-all"
@@ -1763,6 +1837,17 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           <LogOut className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
         </button>
       </div>
+
+      {canAccessResponderMessaging && (
+        <ResponderMessagesDrawer
+          isOpen={isMessagesOpen}
+          onClose={() => setIsMessagesOpen(false)}
+          currentUserId={sessionScope.userId}
+          currentUserRole={sessionScope.role === 'admin' ? 'admin' : 'responder'}
+          currentUserUnit={sessionScope.unit}
+          onUnreadCountChange={setMessageUnreadCount}
+        />
+      )}
     </header>
   );
 };

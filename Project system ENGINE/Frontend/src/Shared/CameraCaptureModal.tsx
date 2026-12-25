@@ -5,11 +5,29 @@
 // Universal lambda expressions (=>). ZERO 'any', ZERO emojis.
 
 import React, { FC, useState, useRef, useEffect, useCallback } from 'react';
-import { Camera, AlertTriangle, CheckCircle2, Check, RefreshCw, Sparkles, Users, Cpu, User } from 'lucide-react';
+import {
+  Camera,
+  AlertTriangle,
+  CheckCircle2,
+  Check,
+  RefreshCw,
+  Sparkles,
+  Users,
+  Cpu,
+  User,
+  Maximize2,
+  Minimize2,
+  MapPin,
+  Compass
+} from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
 import { useGpsLocation } from '../Hooks/useGpsLocation';
-import { analyzeIncidentImage, IncidentImageAiAnalysisResponse } from '@/Endpoints/reportsApi';
+import {
+  analyzeIncidentImage,
+  CameraFovMode,
+  IncidentImageAiAnalysisResponse
+} from '@/Endpoints/reportsApi';
 import { getDutyRoster, DutyUnit } from '@/Endpoints/responderOpsApi';
 import {
   AGENCY_BRAND_COLORS,
@@ -23,6 +41,8 @@ import {
   CANVAS_WIDTH,
   CANVAS_HEIGHT
 } from '@/Libs/Vision/cameraClarityHelper';
+import { extractLeadingPlusCode, formatLocationPlusCode } from '@/Libs/Map/plusCode';
+import { isWithinKatipunanBounds } from '@/Libs/Map/mapAccuracy';
 
 export type CanonicalResponderAgency = 'RHU' | 'FIRE' | 'PNP';
 
@@ -76,6 +96,7 @@ export interface CameraCaptureMetadata {
   accuracyMeters: number;
   isHardwareGeolocated: boolean;
   captureSource?: 'LIVE_CAMERA' | 'MANUAL_UPLOAD';
+  cameraFovMode?: CameraFovMode;
   analysisImageDataUrl?: string;
   aiPreview?: CameraCaptureAiPreview;
   responderSelectionMode?: 'AI_AUTO' | 'MANUAL';
@@ -98,6 +119,9 @@ export interface CameraCaptureModalProps {
     accuracy: number;
     isFallback: boolean;
   };
+  locationLabel?: string;
+  plusCode?: string;
+  gpsAccuracyMeters?: number | null;
 }
 
 export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
@@ -109,13 +133,18 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   categoryHint,
   titleHint,
   noteHint,
-  externalCoords
+  externalCoords,
+  locationLabel,
+  plusCode,
+  gpsAccuracyMeters
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
   const isMountedOpenRef = useRef<boolean>(false);
   const hasAttemptedRosterRef = useRef<boolean>(false);
+  const selectedDeviceIdRef = useRef<string>('');
+  const cameraFovModeRef = useRef<CameraFovMode>('WIDE_ANGLE');
 
   const { coords, isHardwareGeolocated, signalQuality } = useGpsLocation();
 
@@ -158,6 +187,9 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   const [selectedResponderAgencies, setSelectedResponderAgencies] = useState<CanonicalResponderAgency[]>([]);
   const [selectedResponderUnitIds, setSelectedResponderUnitIds] = useState<string[]>([]);
   const [availableDutyUnits, setAvailableDutyUnits] = useState<DutyUnit[]>([]);
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [cameraFovMode, setCameraFovMode] = useState<CameraFovMode>('WIDE_ANGLE');
 
   const stopActiveStream = useCallback((): void => {
     if (activeStreamRef.current) {
@@ -167,50 +199,119 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
     setStream(null);
   }, []);
 
-  const startCamera = useCallback(async (): Promise<void> => {
-    stopActiveStream();
-    setCameraError(null);
-    setIsUsingFallback(false);
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Camera unavailable — use Upload Photo.');
-      }
-
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: CANVAS_WIDTH },
-          height: { ideal: CANVAS_HEIGHT },
-          facingMode: 'environment'
-        },
-        audio: false
-      });
-
-      if (!isMountedOpenRef.current) {
-        mediaStream.getTracks().forEach((track) => track.stop());
-        return;
-      }
-
-      activeStreamRef.current = mediaStream;
-      setStream(mediaStream);
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream;
-        videoRef.current.play().catch(() => {});
-      }
-      setIsUsingFallback(false);
-      setCameraError(null);
-    } catch (err: unknown) {
-      if (!isMountedOpenRef.current) {
-        return;
-      }
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Camera unavailable — use Upload Photo.';
-      setCameraError(msg);
-      setIsUsingFallback(true);
-      setStream(null);
+  const refreshVideoDevices = useCallback(async (activeTrackDeviceId?: string): Promise<void> => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      return;
     }
-  }, [stopActiveStream]);
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (!isMountedOpenRef.current) return;
+      const cameras = devices.filter(
+        (device) => device.kind === 'videoinput' && Boolean(device.deviceId)
+      );
+      setVideoDevices(cameras);
+      if (!selectedDeviceIdRef.current && activeTrackDeviceId) {
+        selectedDeviceIdRef.current = activeTrackDeviceId;
+        setSelectedDeviceId(activeTrackDeviceId);
+      } else if (!selectedDeviceIdRef.current && cameras.length > 0) {
+        selectedDeviceIdRef.current = cameras[0].deviceId;
+        setSelectedDeviceId(cameras[0].deviceId);
+      }
+    } catch {
+      // Ignore device enumeration permission failures cleanly
+    }
+  }, []);
+
+  const startCamera = useCallback(
+    async (deviceIdOverride?: string, fovModeOverride?: CameraFovMode): Promise<void> => {
+      stopActiveStream();
+      setCameraError(null);
+      setIsUsingFallback(false);
+      const effectiveDeviceId =
+        deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceIdRef.current;
+      const effectiveFovMode = fovModeOverride ?? cameraFovModeRef.current;
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error('Camera unavailable — use Upload Photo.');
+        }
+
+        const videoConstraints: MediaTrackConstraints =
+          effectiveFovMode === 'WIDE_ANGLE'
+            ? {
+                width: { ideal: CANVAS_WIDTH },
+                height: { ideal: Math.round((CANVAS_WIDTH * 3) / 4) },
+                aspectRatio: { ideal: 4 / 3 },
+                ...(effectiveDeviceId
+                  ? { deviceId: { exact: effectiveDeviceId } }
+                  : { facingMode: 'environment' })
+              }
+            : {
+                width: { ideal: CANVAS_WIDTH },
+                height: { ideal: CANVAS_HEIGHT },
+                ...(effectiveDeviceId
+                  ? { deviceId: { exact: effectiveDeviceId } }
+                  : { facingMode: 'environment' })
+              };
+
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false
+        });
+
+        if (!isMountedOpenRef.current) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        activeStreamRef.current = mediaStream;
+        setStream(mediaStream);
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream;
+          videoRef.current.play().catch(() => {});
+        }
+        setIsUsingFallback(false);
+        setCameraError(null);
+
+        const activeTrackDeviceId = mediaStream.getVideoTracks()[0]?.getSettings?.().deviceId;
+        void refreshVideoDevices(activeTrackDeviceId);
+      } catch (err: unknown) {
+        if (!isMountedOpenRef.current) {
+          return;
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Camera unavailable — use Upload Photo.';
+        setCameraError(msg);
+        setIsUsingFallback(true);
+        setStream(null);
+      }
+    },
+    [stopActiveStream, refreshVideoDevices]
+  );
+
+  const handleSelectCameraDevice = useCallback(
+    (nextDeviceId: string): void => {
+      selectedDeviceIdRef.current = nextDeviceId;
+      setSelectedDeviceId(nextDeviceId);
+      if (!capturedUrl && isMountedOpenRef.current) {
+        void startCamera(nextDeviceId, cameraFovModeRef.current);
+      }
+    },
+    [capturedUrl, startCamera]
+  );
+
+  const handleSelectFovMode = useCallback(
+    (nextMode: CameraFovMode): void => {
+      if (nextMode === cameraFovModeRef.current) return;
+      cameraFovModeRef.current = nextMode;
+      setCameraFovMode(nextMode);
+      if (!capturedUrl && isMountedOpenRef.current) {
+        void startCamera(selectedDeviceIdRef.current, nextMode);
+      }
+    },
+    [capturedUrl, startCamera]
+  );
 
   useEffect(() => {
     isMountedOpenRef.current = isOpen;
@@ -229,6 +330,11 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       setSelectedResponderAgencies([]);
       setSelectedResponderUnitIds([]);
       setAvailableDutyUnits([]);
+      setVideoDevices([]);
+      selectedDeviceIdRef.current = '';
+      setSelectedDeviceId('');
+      cameraFovModeRef.current = 'WIDE_ANGLE';
+      setCameraFovMode('WIDE_ANGLE');
       hasAttemptedRosterRef.current = false;
       return;
     }
@@ -271,6 +377,29 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   const runLiveAiPreCheck = useCallback(async (cleanDataUrl: string, blurred: boolean) => {
     setIsAnalyzingAi(true);
     setAiPreview(null);
+    const trimmedLocationLabel = locationLabel?.trim() || undefined;
+    const effectiveLatitude = Number.isFinite(effectiveCoords.latitude)
+      ? effectiveCoords.latitude
+      : null;
+    const effectiveLongitude = Number.isFinite(effectiveCoords.longitude)
+      ? effectiveCoords.longitude
+      : null;
+    const effectiveGpsAccuracy =
+      typeof gpsAccuracyMeters === 'number' && Number.isFinite(gpsAccuracyMeters)
+        ? gpsAccuracyMeters
+        : Number.isFinite(effectiveCoords.accuracy)
+        ? effectiveCoords.accuracy
+        : null;
+    const derivedPlusCode =
+      plusCode?.trim() ||
+      extractLeadingPlusCode(trimmedLocationLabel) ||
+      (effectiveLatitude !== null && effectiveLongitude !== null
+        ? formatLocationPlusCode(
+            effectiveLatitude,
+            effectiveLongitude,
+            isWithinKatipunanBounds(effectiveLatitude, effectiveLongitude)
+          ) || undefined
+        : undefined);
     try {
       const res = (await analyzeIncidentImage({
         imageDataUrl: cleanDataUrl,
@@ -278,7 +407,13 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
         categoryHint: categoryHint?.trim() || undefined,
         titleHint: titleHint?.trim() || undefined,
         noteHint: noteHint?.trim() || undefined,
-        isBlurry: blurred
+        isBlurry: blurred,
+        latitude: effectiveLatitude,
+        longitude: effectiveLongitude,
+        gpsAccuracyMeters: effectiveGpsAccuracy,
+        plusCode: derivedPlusCode ?? null,
+        locationLabel: trimmedLocationLabel ?? null,
+        cameraFovMode: cameraFovModeRef.current
       })) as CameraCaptureAiPreview;
       if (isMountedOpenRef.current) {
         setAiPreview(res);
@@ -296,7 +431,17 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
         setIsAnalyzingAi(false);
       }
     }
-  }, [categoryHint, titleHint, noteHint]);
+  }, [
+    categoryHint,
+    titleHint,
+    noteHint,
+    effectiveCoords.latitude,
+    effectiveCoords.longitude,
+    effectiveCoords.accuracy,
+    gpsAccuracyMeters,
+    plusCode,
+    locationLabel
+  ]);
 
   const handleCaptureFrame = useCallback(() => {
     if (isUsingFallback || !stream || !videoRef.current) {
@@ -312,10 +457,14 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
 
     const rawWidth = videoEl.videoWidth;
     const rawHeight = videoEl.videoHeight;
+    const maxCanvasHeight =
+      cameraFovModeRef.current === 'WIDE_ANGLE'
+        ? Math.round((CANVAS_WIDTH * 3) / 4)
+        : CANVAS_HEIGHT;
     const scale = Math.min(
       1,
       CANVAS_WIDTH / Math.max(1, rawWidth),
-      CANVAS_HEIGHT / Math.max(1, rawHeight)
+      maxCanvasHeight / Math.max(1, rawHeight)
     );
     const targetWidth = Math.max(1, Math.round(rawWidth * scale));
     const targetHeight = Math.max(1, Math.round(rawHeight * scale));
@@ -455,6 +604,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       accuracyMeters: effectiveCoords.accuracy,
       isHardwareGeolocated: effectiveIsHardwareGeolocated,
       captureSource: 'LIVE_CAMERA',
+      cameraFovMode: cameraFovModeRef.current,
       analysisImageDataUrl: cleanAnalysisUrl,
       aiPreview: aiPreview ?? undefined,
       responderSelectionMode: hasManualSelections ? 'MANUAL' : responderSelectionMode,
@@ -484,12 +634,90 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
       <div className="flex flex-col gap-4">
         <p className="text-sm text-[#5C313E] leading-snug">{instructionText}</p>
 
+        {/* Framing Mode Toggle (Standard vs Wide 4:3) & Lens/Device Selector */}
+        {!capturedUrl && (
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className="inline-flex items-center rounded-xl bg-[#E9D9D0] p-1 border border-[#670626]/20"
+                role="group"
+                aria-label="Camera framing mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSelectFovMode('WIDE_ANGLE')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    cameraFovMode === 'WIDE_ANGLE'
+                      ? 'bg-[#670626] text-[#F7F1EA] shadow-sm'
+                      : 'text-[#670626] hover:bg-[#F7F1EA]/70'
+                  }`}
+                >
+                  <Maximize2 className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span>Wide (4:3)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectFovMode('STANDARD')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    cameraFovMode === 'STANDARD'
+                      ? 'bg-[#670626] text-[#F7F1EA] shadow-sm'
+                      : 'text-[#670626] hover:bg-[#F7F1EA]/70'
+                  }`}
+                >
+                  <Minimize2 className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span>Standard</span>
+                </button>
+              </div>
+
+              {videoDevices.length > 1 && (
+                <div className="flex items-center gap-2 min-w-0">
+                  <label
+                    htmlFor="camera-lens-device-select"
+                    className="text-[11px] font-mono font-bold uppercase text-[#A83B4D] flex-shrink-0"
+                  >
+                    Lens
+                  </label>
+                  <select
+                    id="camera-lens-device-select"
+                    value={selectedDeviceId}
+                    onChange={(e) => handleSelectCameraDevice(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/25 text-xs font-mono font-bold text-[#670626] focus:outline-none focus:border-[#670626] max-w-[220px] truncate cursor-pointer"
+                  >
+                    {videoDevices.map((device, index) => (
+                      <option key={device.deviceId} value={device.deviceId}>
+                        {device.label?.trim() || `Camera ${index + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {cameraFovMode === 'WIDE_ANGLE' && (
+              <div className="px-3 py-2 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 text-xs text-[#670626] flex items-start gap-2">
+                <Compass className="w-4 h-4 text-[#A83B4D] flex-shrink-0 mt-0.5" />
+                <span className="leading-snug">
+                  Wide-angle mode: step back to include surrounding landmarks, road signs, and nearby structures for AI location analysis.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Live Viewfinder / Single Snapshot Freeze */}
         <div className="relative aspect-video bg-[#2B010E] rounded-2xl overflow-hidden border-2 border-[#E9D9D0] shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)] flex items-center justify-center">
           {capturedUrl ? (
             <img src={capturedUrl} alt="Captured evidence" className="w-full h-full object-contain" />
           ) : !isUsingFallback ? (
-            <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className={`w-full h-full ${
+                cameraFovMode === 'WIDE_ANGLE' ? 'object-contain' : 'object-cover'
+              }`}
+            />
           ) : (
             <div className="flex flex-col items-center justify-center p-6 text-center text-[#E9D9D0] gap-2.5">
               <div className="w-12 h-12 rounded-full bg-[#670626]/60 border border-[#A83B4D]/50 flex items-center justify-center text-[#F7F1EA]">
@@ -506,6 +734,10 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
           <div className="absolute top-2.5 left-2.5 px-2.5 py-1 bg-[#F7F1EA]/95 backdrop-blur-md rounded-lg text-xs font-mono font-bold text-[#670626] flex items-center gap-2 border border-[#E9D9D0] shadow">
             <span className="w-2 h-2 rounded-full bg-emerald-600 animate-ping" />
             <span>GPS: {effectiveCoords.latitude.toFixed(4)}, {effectiveCoords.longitude.toFixed(4)}</span>
+          </div>
+
+          <div className="absolute top-2.5 right-2.5 px-2 py-1 bg-[#F7F1EA]/95 backdrop-blur-md rounded-lg text-[11px] font-mono font-bold text-[#670626] border border-[#E9D9D0] shadow uppercase">
+            {cameraFovMode === 'WIDE_ANGLE' ? 'Wide 4:3' : 'Standard'}
           </div>
 
           {/* Live AI Processing Scan Overlay on Captured Preview */}
@@ -630,6 +862,33 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
                     </span>
                   </div>
                 </div>
+                {(aiPreview.visibleLandmarks?.trim() ||
+                  aiPreview.roadContext?.trim() ||
+                  aiPreview.locationContextUsed?.trim()) && (
+                  <div className="pt-2 mt-1 border-t border-current/15 flex flex-col gap-1 text-[11px] font-sans">
+                    <div className="flex items-center gap-1.5 font-mono font-bold uppercase text-[10px] opacity-85">
+                      <MapPin className="w-3.5 h-3.5 flex-shrink-0" />
+                      <span>AI Surroundings &amp; Location</span>
+                    </div>
+                    {aiPreview.visibleLandmarks?.trim() && (
+                      <p className="leading-snug">
+                        <span className="font-mono font-bold">Landmarks: </span>
+                        <span>{aiPreview.visibleLandmarks.trim()}</span>
+                      </p>
+                    )}
+                    {aiPreview.roadContext?.trim() && (
+                      <p className="leading-snug">
+                        <span className="font-mono font-bold">Road / Area: </span>
+                        <span>{aiPreview.roadContext.trim()}</span>
+                      </p>
+                    )}
+                    {aiPreview.locationContextUsed?.trim() && (
+                      <p className="leading-snug opacity-85 font-mono text-[10px]">
+                        <span>Location Context: {aiPreview.locationContextUsed.trim()}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
