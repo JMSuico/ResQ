@@ -66,6 +66,7 @@ import {
   sanitizeVisibleOcrFields,
   mergeVisibleOcrFields,
   computeAgeFromIsoDob,
+  normalizeFlexibleDobToIso,
   normalizeVisibleSex
 } from '@/Libs/Vision/idScanner/ai/ocrFieldUtils';
 import { downscaleIdImageDataUrl } from '@/Libs/Vision/idScanner/ai/ClaudeSonnetOcrProvider';
@@ -280,9 +281,11 @@ export const RegisterPage: React.FC = () => {
     visibleGovernmentIdOptions.find((opt) => opt.value === idType)?.label ||
     (idType.trim() ? idType.toUpperCase() : '');
 
-  // Normalize YYYY/MM/DD or YYYY.MM.DD into ISO YYYY-MM-DD so <input type="date"> and ASP.NET Core DateTime? always parse cleanly
+  // Normalize flexible or YYYY/MM/DD dates into strict ISO YYYY-MM-DD so <input type="date"> and ASP.NET Core DateTime? always parse cleanly
   const normalizeIsoDobForInput = (dob?: string): string | undefined => {
     if (!dob) return undefined;
+    const flexibleIso = normalizeFlexibleDobToIso(dob);
+    if (flexibleIso) return flexibleIso;
     const match = dob.trim().match(/^(\d{4})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])$/);
     if (!match) return undefined;
     const yyyy = parseInt(match[1], 10);
@@ -366,7 +369,7 @@ export const RegisterPage: React.FC = () => {
         lastName: sanitized.lastName,
         suffix: sanitized.suffix,
         sex: sanitized.sex ? normalizeVisibleSex(sanitized.sex) : undefined,
-        dateOfBirth: normalizeIsoDobForInput(sanitized.dob) || sanitized.dob,
+        dateOfBirth: normalizeIsoDobForInput(sanitized.dob),
         age: incomingAge || undefined,
         licenseNumber: sanitized.licenseNumber,
         barangay: sanitized.barangay,
@@ -391,7 +394,7 @@ export const RegisterPage: React.FC = () => {
     setLastName(merged.lastName);
     setSuffix(merged.suffix);
     setSex(merged.sex);
-    setDateOfBirth(normalizeIsoDobForInput(merged.dateOfBirth) ?? merged.dateOfBirth);
+    setDateOfBirth(normalizeIsoDobForInput(merged.dateOfBirth) ?? '');
     setAge(finalAge);
     setLicenseNumber(merged.licenseNumber);
     setBarangay(merged.barangay);
@@ -807,9 +810,16 @@ export const RegisterPage: React.FC = () => {
     return true;
   })();
 
-  const isAiAutoApproveReady = Boolean(
-    idVerification.idVerificationToken && facialVerificationToken
-  );
+  const cleanIdVerificationToken =
+    typeof idVerification.idVerificationToken === 'string' &&
+    idVerification.idVerificationToken.trim().length > 0
+      ? idVerification.idVerificationToken.trim()
+      : null;
+  const cleanFacialVerificationToken =
+    typeof facialVerificationToken === 'string' && facialVerificationToken.trim().length > 0
+      ? facialVerificationToken.trim()
+      : null;
+  const isAiAutoApproveReady = Boolean(cleanIdVerificationToken && cleanFacialVerificationToken);
 
   // ============ Per-Phase Validation Routines ============
   const validatePhase1Role = (): boolean => {
@@ -1035,7 +1045,7 @@ export const RegisterPage: React.FC = () => {
         fullName: fullname.trim(),
         displayName: displayName.trim(),
         sex: sex.trim(),
-        dateOfBirth: dateOfBirth.trim(),
+        dateOfBirth: normalizeIsoDobForInput(dateOfBirth),
         age: parseInt(age, 10) || undefined,
         phoneNumber: phoneNumber.trim(),
         province: province.trim(),
@@ -1057,10 +1067,14 @@ export const RegisterPage: React.FC = () => {
         idCaptureDataUrl: idFrontShot || undefined,
         idBackCaptureDataUrl: idBackShot || undefined,
         faceCaptureDataUrl: faceShot || undefined,
-        idVerificationToken: idVerification.idVerificationToken || undefined,
-        facialVerificationToken: isAiAutoApproveReady
-          ? facialVerificationToken || undefined
-          : undefined,
+        idVerificationToken:
+          isAiAutoApproveReady && cleanIdVerificationToken && cleanFacialVerificationToken
+            ? cleanIdVerificationToken
+            : undefined,
+        facialVerificationToken:
+          isAiAutoApproveReady && cleanIdVerificationToken && cleanFacialVerificationToken
+            ? cleanFacialVerificationToken
+            : undefined,
         biometricDescriptorVector: finalDescriptorVector,
         geometricSignatureJson:
           facialGeometricSignatureJson || faceMeta?.metadata?.geometricSignatureJson || undefined,
@@ -2070,7 +2084,7 @@ export const RegisterPage: React.FC = () => {
                               const val = e.target.value;
                               setDateOfBirth(val);
                               const autoAge = computeAgeFromDob(val);
-                              if (autoAge) setAge(autoAge);
+                              setAge(autoAge ?? '');
                             }}
                           />
                         </div>

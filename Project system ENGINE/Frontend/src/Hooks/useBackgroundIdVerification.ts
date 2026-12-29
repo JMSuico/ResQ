@@ -178,6 +178,7 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<IdVerificationErrorCode>(
   'FAKE_OR_AI_GENERATED_ID',
   'NON_ID_DOCUMENT',
   'UNREADABLE_OR_BLANK_IMAGE',
+  'IMAGE_TOO_LARGE',
   'PROVIDER_UNAVAILABLE',
   'MODEL_NOT_FOUND',
   'RATE_LIMITED',
@@ -272,6 +273,8 @@ const buildUserFriendlyRejectionMessage = (params: {
       return `Invalid or Synthetic Government ID: This upload was flagged as a specimen, altered template, or AI-generated image${reasonSuffix}. Please upload clear photos of your genuine physical Government ID.`;
     case 'NON_ID_DOCUMENT':
       return 'Non-ID Document Detected: The uploaded image does not appear to be an official Government ID card (such as a selfie, screenshot, or unrelated document). Please upload clear Front and Back photos of your Government ID.';
+    case 'IMAGE_TOO_LARGE':
+      return 'Government ID Image Too Large: The uploaded image exceeds the maximum supported dimensions or payload size. Please upload a smaller, well-lit Front and Back photograph.';
     case 'UNREADABLE_OR_BLANK_IMAGE':
     case 'INSUFFICIENT_VISIBLE_TEXT':
       return 'Unreadable or Blank ID Image: The uploaded ID image is blank, overly blurry, or lacks legible text. Please upload sharp, well-lit Front and Back photographs.';
@@ -452,7 +455,7 @@ const buildVisibleAutoFillPayload = (
     : { streetPurok: '', barangay: '', cityOrMunicipality: '', province: '' };
 
   const rawDob = sanitized.dob ?? '';
-  const cleanDob = normalizeFlexibleDobToIso(rawDob) || rawDob;
+  const cleanDob = normalizeFlexibleDobToIso(rawDob) || '';
   const cleanAge =
     sanitized.age && sanitized.age.trim().length > 0
       ? sanitized.age.trim()

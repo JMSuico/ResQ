@@ -144,10 +144,19 @@ public sealed partial class SupabaseCaptureStorageStrategy : ICaptureStorageStra
             request.Content = content;
 
             using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode ? candidateUri : null;
+            if (response.IsSuccessStatusCode)
+            {
+                return candidateUri;
+            }
+
+            Console.Error.WriteLine(
+                $"[SupabaseCaptureStorageStrategy] Upload failed: status={(int)response.StatusCode} ({response.ReasonPhrase ?? response.StatusCode.ToString()}), bucket={validatedBucket}, key={validatedKey}");
+            return null;
         }
-        catch (Exception) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            Console.Error.WriteLine(
+                $"[SupabaseCaptureStorageStrategy] Upload exception: type={ex.GetType().Name}, bucket={validatedBucket}, key={validatedKey}, reason={SanitizeLogReason(ex.Message)}");
             return null;
         }
     }
@@ -370,6 +379,18 @@ public sealed partial class SupabaseCaptureStorageStrategy : ICaptureStorageStra
         request.Headers.Add("apikey", _serviceRoleKey);
         return request;
     }
+
+    private string SanitizeLogReason(string? rawReason) =>
+        string.IsNullOrWhiteSpace(rawReason)
+            ? "UnknownError"
+            : (string.IsNullOrEmpty(_serviceRoleKey)
+                ? rawReason
+                : rawReason.Replace(_serviceRoleKey, "[REDACTED]", StringComparison.Ordinal))
+                .Replace('\r', ' ')
+                .Replace('\n', ' ')
+                .Trim() is var cleaned && cleaned.Length > 160
+                ? cleaned[..160]
+                : cleaned;
 
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")]
     private static partial Regex ValidBucketRegex();

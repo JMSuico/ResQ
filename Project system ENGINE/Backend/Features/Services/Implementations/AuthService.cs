@@ -70,6 +70,16 @@ public class AuthService(
             return (false, "Invalid user role selected.", 400, "VALIDATION_ERROR", null, null);
         }
 
+        if (!Enum.IsDefined(typeof(ResponderUnitType), request.Unit))
+        {
+            return (false, "Invalid responder unit selected.", 400, "VALIDATION_ERROR", null, null);
+        }
+
+        if (request.Age.HasValue && (request.Age.Value < 0 || request.Age.Value > 150))
+        {
+            return (false, "Age must be between 0 and 150.", 400, "VALIDATION_ERROR", null, null);
+        }
+
         // Phase 5: Account Credentials Validation (Email as sole login identifier, Password, ConfirmPassword)
         if (string.IsNullOrWhiteSpace(request.Email) || !request.Email.Contains('@'))
         {
@@ -77,6 +87,11 @@ public class AuthService(
         }
 
         string normalizedEmail = InputSanitizer.Sanitize(request.Email.Trim()).ToLowerInvariant();
+        if (normalizedEmail.Length > 180)
+        {
+            return (false, "Field 'Email' exceeds maximum length of 180 characters.", 400, "VALIDATION_ERROR", null, null);
+        }
+
         if (await userRepo.ExistsEmailAsync(normalizedEmail, ct))
         {
             return (false, "An account with this email address already exists.", 409, "EMAIL_CONFLICT", null, null);
@@ -112,12 +127,6 @@ public class AuthService(
             return (false, "Personal information (First Name and Surname / Full Name) is required.", 400, "VALIDATION_ERROR", null, null);
         }
 
-        string displayName = !string.IsNullOrWhiteSpace(request.DisplayName)
-            ? InputSanitizer.Sanitize(request.DisplayName.Trim())
-            : InputSanitizer.Sanitize(fullName);
-
-        // Phase 3: Government ID Upload via IIdentityVerificationProvider Strategy
-        int minDim = request.MinImageDimension.HasValue && request.MinImageDimension.Value > 0 ? request.MinImageDimension.Value : 1;
         string? govIdType = !string.IsNullOrWhiteSpace(request.GovernmentIdType) ? request.GovernmentIdType : request.ValidIdType;
         string? trimmedGovIdNumber = string.IsNullOrWhiteSpace(request.GovernmentIdNumber) ? null : request.GovernmentIdNumber.Trim();
         string? trimmedFallbackEmployeeId = string.IsNullOrWhiteSpace(request.EmployeeOrResidentId)
@@ -125,6 +134,21 @@ public class AuthService(
             ? null
             : request.EmployeeOrResidentId.Trim();
         string? govIdNumber = trimmedGovIdNumber ?? trimmedFallbackEmployeeId;
+
+        if (ValidateRegistrationFieldLengths(request, normalizedEmail, fullName, govIdType, govIdNumber) is string lengthError)
+        {
+            return (false, lengthError, 400, "VALIDATION_ERROR", null, null);
+        }
+
+        firstName = ClampLength(InputSanitizer.Sanitize(firstName), 80);
+        surname = ClampLength(InputSanitizer.Sanitize(surname), 80);
+        string sanitizedFullName = InputSanitizer.Sanitize(fullName);
+        string displayName = !string.IsNullOrWhiteSpace(request.DisplayName)
+            ? InputSanitizer.Sanitize(request.DisplayName.Trim())
+            : ClampLength(sanitizedFullName, 100);
+
+        // Phase 3: Government ID Upload via IIdentityVerificationProvider Strategy
+        int minDim = request.MinImageDimension.HasValue && request.MinImageDimension.Value > 0 ? request.MinImageDimension.Value : 1;
 
         bool consentAccepted = request.ConsentAccepted == true;
         if (!consentAccepted)
@@ -216,15 +240,15 @@ public class AuthService(
 
         if (string.Equals(decision.ErrorCode, "ROLE_FORBIDDEN", StringComparison.Ordinal))
         {
-            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, ct);
-            if (regTransaction != null) await regTransaction.RollbackAsync(ct);
+            if (regTransaction != null) await regTransaction.RollbackAsync(CancellationToken.None);
+            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, CancellationToken.None);
             return (false, decision.Reason, 403, "ROLE_FORBIDDEN", null, null);
         }
 
         if (decision.HasSubmittedTokens && !decision.IsValidTokenSubmission)
         {
-            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, ct);
-            if (regTransaction != null) await regTransaction.RollbackAsync(ct);
+            if (regTransaction != null) await regTransaction.RollbackAsync(CancellationToken.None);
+            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, CancellationToken.None);
             return (
                 false,
                 decision.Reason,
@@ -290,23 +314,31 @@ public class AuthService(
             ? InputSanitizer.Sanitize(request.CityOrMunicipality)
             : "Katipunan";
 
+        string departmentOrBarangay = !string.IsNullOrWhiteSpace(request.DepartmentOrBarangay)
+            ? InputSanitizer.Sanitize(request.DepartmentOrBarangay)
+            : string.Empty;
+
         string barangay = !string.IsNullOrWhiteSpace(request.Barangay)
             ? InputSanitizer.Sanitize(request.Barangay)
-            : (!string.IsNullOrWhiteSpace(request.DepartmentOrBarangay) ? InputSanitizer.Sanitize(request.DepartmentOrBarangay) : string.Empty);
+            : ClampLength(departmentOrBarangay, 100);
 
         string streetOrPurok = !string.IsNullOrWhiteSpace(request.StreetOrPurok)
             ? InputSanitizer.Sanitize(request.StreetOrPurok)
             : string.Empty;
+
+        string? sanitizedValidIdType = !string.IsNullOrWhiteSpace(request.ValidIdType)
+            ? InputSanitizer.Sanitize(request.ValidIdType)
+            : (!string.IsNullOrWhiteSpace(govIdType) ? ClampLength(InputSanitizer.Sanitize(govIdType), 50) : null);
 
         var user = new User
         {
             Id = userId,
             Email = normalizedEmail,
             DisplayName = displayName,
-            FullName = InputSanitizer.Sanitize(fullName),
-            FirstName = InputSanitizer.Sanitize(firstName),
+            FullName = sanitizedFullName,
+            FirstName = firstName,
             MiddleName = !string.IsNullOrWhiteSpace(request.MiddleName) ? InputSanitizer.Sanitize(request.MiddleName) : null,
-            Surname = InputSanitizer.Sanitize(surname),
+            Surname = surname,
             Suffix = !string.IsNullOrWhiteSpace(request.Suffix) ? InputSanitizer.Sanitize(request.Suffix) : null,
             Sex = !string.IsNullOrWhiteSpace(request.Sex) ? InputSanitizer.Sanitize(request.Sex) : null,
             DateOfBirth = dob,
@@ -320,12 +352,14 @@ public class AuthService(
             GovernmentIdNumber = !string.IsNullOrWhiteSpace(govIdNumber) ? InputSanitizer.Sanitize(govIdNumber) : null,
             PhoneNumber = InputSanitizer.Sanitize(request.PhoneNumber ?? string.Empty),
             EmployeeOrResidentId = InputSanitizer.Sanitize(request.EmployeeOrResidentId ?? string.Empty),
-            ValidIdType = !string.IsNullOrWhiteSpace(request.ValidIdType) ? InputSanitizer.Sanitize(request.ValidIdType) : (!string.IsNullOrWhiteSpace(govIdType) ? InputSanitizer.Sanitize(govIdType) : null),
+            ValidIdType = sanitizedValidIdType,
             PasswordHash = hash,
             PasswordSalt = salt,
             Role = request.Role,
             Unit = request.Unit,
-            DepartmentOrBarangay = string.IsNullOrWhiteSpace(barangay) ? null : barangay,
+            DepartmentOrBarangay = !string.IsNullOrWhiteSpace(departmentOrBarangay)
+                ? departmentOrBarangay
+                : (string.IsNullOrWhiteSpace(barangay) ? null : barangay),
             RankOrTitle = InputSanitizer.Sanitize(request.RankOrTitle ?? string.Empty),
             Status = initialStatus,
             FaceVerified = faceVerified,
@@ -348,11 +382,11 @@ public class AuthService(
         {
             await userRepo.AddAsync(user, ct);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException dbEx)
         {
-            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, ct);
-            if (regTransaction != null) await regTransaction.RollbackAsync(ct);
-            return (false, "An account with this email address already exists.", 409, "EMAIL_CONFLICT", null, null);
+            if (regTransaction != null) await regTransaction.RollbackAsync(CancellationToken.None);
+            await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, CancellationToken.None);
+            return ClassifyRegistrationDbError(dbEx);
         }
 
         DateTime now = DateTime.UtcNow;
@@ -460,7 +494,22 @@ public class AuthService(
                 db.LoginAttempts.RemoveRange(staleFailedAttempts);
             }
 
-            await db.SaveChangesAsync(ct);
+            try
+            {
+                await db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException dbEx)
+            {
+                if (regTransaction != null) await regTransaction.RollbackAsync(CancellationToken.None);
+                await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, CancellationToken.None);
+                return ClassifyRegistrationDbError(dbEx);
+            }
+            catch
+            {
+                if (regTransaction != null) await regTransaction.RollbackAsync(CancellationToken.None);
+                await _tokenCacheStrategy.ReleaseConsumedPairAsync(decision.IdVerificationTokenId, decision.FacialVerificationTokenId, CancellationToken.None);
+                throw;
+            }
         }
 
         if (regTransaction != null)
@@ -473,24 +522,31 @@ public class AuthService(
             await biometricTrainingQueue.QueueAsync(queuedEnrollmentId.Value, ct);
         }
 
-        // Append SHA-256 hash-chained audit log
-        string prevHash = await auditRepo.GetLatestHashAsync(ct);
-        string action = decision.ShouldAutoApprove ? "ACCOUNT_AUTO_APPROVED_AI" : "USER_REGISTERED";
-        string payload = decision.ShouldAutoApprove
-            ? $"User: {user.Email}, DisplayName: {user.DisplayName}, Role: {user.Role}, Unit: {user.Unit}, Status: {user.Status}, IdTokenId: {user.IdVerificationTokenId}, FacialTokenId: {user.FacialVerificationTokenId}, MatchScore: {decision.FaceToIdMatchScore?.ToString("F4") ?? "N/A"}"
-            : $"User: {user.Email}, DisplayName: {user.DisplayName}, Role: {user.Role}, Status: {user.Status}, IdStatus: {user.IdentityVerificationStatus}, FacialStatus: {user.FacialVerificationStatus}";
-        string newHash = AuditHelper.ComputeChainedHash(prevHash, now, user.Id, action, payload);
-
-        await auditRepo.AddAsync(new AuditLog
+        // Append SHA-256 hash-chained audit log (non-fatal post-commit)
+        try
         {
-            ActorUserId = user.Id,
-            Action = action,
-            TargetEntity = nameof(User),
-            Payload = payload,
-            PreviousHash = prevHash,
-            CurrentHash = newHash,
-            Timestamp = now
-        }, ct);
+            string prevHash = await auditRepo.GetLatestHashAsync(ct);
+            string action = decision.ShouldAutoApprove ? "ACCOUNT_AUTO_APPROVED_AI" : "USER_REGISTERED";
+            string payload = decision.ShouldAutoApprove
+                ? $"User: {user.Email}, DisplayName: {user.DisplayName}, Role: {user.Role}, Unit: {user.Unit}, Status: {user.Status}, IdTokenId: {user.IdVerificationTokenId}, FacialTokenId: {user.FacialVerificationTokenId}, MatchScore: {decision.FaceToIdMatchScore?.ToString("F4") ?? "N/A"}"
+                : $"User: {user.Email}, DisplayName: {user.DisplayName}, Role: {user.Role}, Status: {user.Status}, IdStatus: {user.IdentityVerificationStatus}, FacialStatus: {user.FacialVerificationStatus}";
+            string newHash = AuditHelper.ComputeChainedHash(prevHash, now, user.Id, action, payload);
+
+            await auditRepo.AddAsync(new AuditLog
+            {
+                ActorUserId = user.Id,
+                Action = action,
+                TargetEntity = nameof(User),
+                Payload = payload,
+                PreviousHash = prevHash,
+                CurrentHash = newHash,
+                Timestamp = now
+            }, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Console.Error.WriteLine($"[AuthService] Non-fatal post-commit audit log failure for user {user.Id}: {ex.GetType().Name}");
+        }
 
         string registrationMessage = decision.ShouldAutoApprove
             ? "Registration successful and automatically verified by AI forensics and biometric match. Your account is active for immediate sign-in."
@@ -526,6 +582,122 @@ public class AuthService(
 
         return (true, null, 201, null, user, registrationResponse);
     }
+
+    private static string? ValidateRegistrationFieldLengths(
+        RegisterRequest request,
+        string normalizedEmail,
+        string fullName,
+        string? govIdType,
+        string? govIdNumber)
+    {
+        (string FieldName, string? Value, int MaxLength)[] checks =
+        [
+            ("Email", normalizedEmail, 180),
+            ("FirstName", request.FirstName is null ? null : InputSanitizer.Sanitize(request.FirstName), 80),
+            ("MiddleName", request.MiddleName is null ? null : InputSanitizer.Sanitize(request.MiddleName), 80),
+            ("Surname", request.Surname is null ? null : InputSanitizer.Sanitize(request.Surname), 80),
+            ("GovernmentIdNumber", govIdNumber is null ? null : InputSanitizer.Sanitize(govIdNumber), 80),
+            ("EmployeeOrResidentId", request.EmployeeOrResidentId is null ? null : InputSanitizer.Sanitize(request.EmployeeOrResidentId), 80),
+            ("DisplayName", request.DisplayName is null ? null : InputSanitizer.Sanitize(request.DisplayName), 100),
+            ("Province", request.Province is null ? null : InputSanitizer.Sanitize(request.Province), 100),
+            ("CityOrMunicipality", request.CityOrMunicipality is null ? null : InputSanitizer.Sanitize(request.CityOrMunicipality), 100),
+            ("Barangay", request.Barangay is null ? null : InputSanitizer.Sanitize(request.Barangay), 100),
+            ("RankOrTitle", request.RankOrTitle is null ? null : InputSanitizer.Sanitize(request.RankOrTitle), 100),
+            ("FullName", InputSanitizer.Sanitize(fullName), 150),
+            ("DepartmentOrBarangay", request.DepartmentOrBarangay is null ? null : InputSanitizer.Sanitize(request.DepartmentOrBarangay), 150),
+            ("StreetOrPurok", request.StreetOrPurok is null ? null : InputSanitizer.Sanitize(request.StreetOrPurok), 150),
+            ("PhoneNumber", request.PhoneNumber is null ? null : InputSanitizer.Sanitize(request.PhoneNumber), 30),
+            ("Sex", request.Sex is null ? null : InputSanitizer.Sanitize(request.Sex), 20),
+            ("Suffix", request.Suffix is null ? null : InputSanitizer.Sanitize(request.Suffix), 20),
+            ("Weight", request.Weight is null ? null : InputSanitizer.Sanitize(request.Weight), 20),
+            ("Height", request.Height is null ? null : InputSanitizer.Sanitize(request.Height), 20),
+            ("ValidIdType", request.ValidIdType is null ? null : InputSanitizer.Sanitize(request.ValidIdType), 50),
+            ("GovernmentIdType", govIdType is null ? null : InputSanitizer.Sanitize(govIdType), 60),
+            ("ConsentNoticeVersion", request.ConsentNoticeVersion is null ? null : InputSanitizer.Sanitize(request.ConsentNoticeVersion), 30),
+            ("DocumentVersion", request.DocumentVersion is null ? null : InputSanitizer.Sanitize(request.DocumentVersion), 30),
+            ("IssuingAgency", request.IssuingAgency is null ? null : InputSanitizer.Sanitize(request.IssuingAgency), 80)
+        ];
+
+        foreach (var (fieldName, value, maxLength) in checks)
+        {
+            if (!string.IsNullOrEmpty(value) && value.Length > maxLength)
+            {
+                return $"Field '{fieldName}' exceeds maximum length of {maxLength} characters.";
+            }
+        }
+
+        return null;
+    }
+
+    private static string ClampLength(string value, int maxLength) =>
+        value.Length > maxLength ? value[..maxLength] : value;
+
+    private static (bool Success, string? Error, int StatusCode, string? ErrorCode, User? User, RegistrationResponse? Response)
+        ClassifyRegistrationDbError(DbUpdateException dbEx)
+    {
+        if (IsUniqueConstraintViolation(dbEx))
+        {
+            return (false, "An account with this email address already exists.", 409, "EMAIL_CONFLICT", null, null);
+        }
+
+        if (IsStringTruncationViolation(dbEx))
+        {
+            return (false, "One or more registration fields exceed the maximum allowed length.", 400, "VALIDATION_ERROR", null, null);
+        }
+
+        return (false, "Registration could not be saved due to a database error. Please try again.", 500, "REGISTRATION_DB_ERROR", null, null);
+    }
+
+    private static bool IsUniqueConstraintViolation(Exception exception)
+    {
+        for (Exception? current = exception; current != null; current = current.InnerException)
+        {
+            if (TryGetSqlState(current) is "23505" || TryGetSqlServerNumber(current) is 2601 or 2627)
+            {
+                return true;
+            }
+
+            string msg = current.Message;
+            if (!string.IsNullOrWhiteSpace(msg) &&
+                (msg.Contains("23505", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("IX_Users_Email", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("duplicate key", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsStringTruncationViolation(Exception exception)
+    {
+        for (Exception? current = exception; current != null; current = current.InnerException)
+        {
+            if (TryGetSqlState(current) is "22001" || TryGetSqlServerNumber(current) is 2628 or 8152)
+            {
+                return true;
+            }
+
+            string msg = current.Message;
+            if (!string.IsNullOrWhiteSpace(msg) &&
+                (msg.Contains("22001", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("value too long", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("would be truncated", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? TryGetSqlState(Exception exception) =>
+        exception.GetType().GetProperty("SqlState")?.GetValue(exception) as string;
+
+    private static int? TryGetSqlServerNumber(Exception exception) =>
+        exception.GetType().GetProperty("Number")?.GetValue(exception) is int number ? number : null;
 
     private const int MaxFailedLoginAttempts = 5;
     private static readonly TimeSpan LockoutWindow = TimeSpan.FromMinutes(15);

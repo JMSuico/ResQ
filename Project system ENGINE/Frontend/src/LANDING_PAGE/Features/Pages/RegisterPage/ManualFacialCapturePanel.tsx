@@ -1444,21 +1444,36 @@ export const ManualFacialCapturePanel: React.FC<ManualFacialCapturePanelProps> =
           statusMessage: staticFallbackNotice
         });
 
+        const maxLongestSide = 720;
+        const longestSide = Math.max(img.naturalWidth, img.naturalHeight);
+        const downscaleRatio = longestSide > maxLongestSide ? maxLongestSide / longestSide : 1;
+        const targetW = Math.max(1, Math.round(img.naturalWidth * downscaleRatio));
+        const targetH = Math.max(1, Math.round(img.naturalHeight * downscaleRatio));
+
         const offscreen = document.createElement('canvas');
-        const targetW = Math.min(640, Math.max(64, img.naturalWidth));
-        const targetH = Math.min(480, Math.max(64, img.naturalHeight));
         offscreen.width = targetW;
         offscreen.height = targetH;
         const offCtx = offscreen.getContext('2d');
         let measuredVar = 0;
+        let normalizedFaceDataUrl = resultUrl;
         if (offCtx) {
+          offCtx.fillStyle = '#ffffff';
+          offCtx.fillRect(0, 0, targetW, targetH);
           offCtx.drawImage(img, 0, 0, targetW, targetH);
           measuredVar = computeLaplacianVariance(offCtx, targetW, targetH).variance;
+          try {
+            const compressedJpeg = offscreen.toDataURL('image/jpeg', 0.8);
+            if (compressedJpeg && compressedJpeg.startsWith('data:image/')) {
+              normalizedFaceDataUrl = compressedJpeg;
+            }
+          } catch {
+            // Retain original data URL only if canvas serialization fails
+          }
         }
 
         biometricFrameCache.clear();
         for (const pose of ORDERED_POSES) {
-          biometricFrameCache.addFrame(pose, resultUrl, measuredVar, 0, 0, false);
+          biometricFrameCache.addFrame(pose, normalizedFaceDataUrl, measuredVar, 0, 0, false);
         }
 
         const counts = biometricFrameCache.getPoseCounts();

@@ -21,6 +21,7 @@ public class AuthController(
 
     [HttpPost("register")]
     [HttpPost("auth/register")]
+    [RequestSizeLimit(52_428_800)]
     public async Task<IActionResult> RegisterAsync([FromBody] RegisterRequest request, CancellationToken ct) =>
         await authService.RegisterWithDetailsAsync(request, CapturesDirectory, ct) is var result && result.Success && result.Response != null
             ? StatusCode(StatusCodes.Status201Created, BuildRegistrationCreatedPayload(result.Response))

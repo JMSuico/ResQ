@@ -3,7 +3,9 @@
 // DO NOT expose internal entity state directly through request parameters.
 
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Backend.Features.Data.Enums;
+using Backend.Features.Helpers.Infrastructure;
 
 namespace Backend.Features.Api.DTOs;
 
@@ -29,7 +31,7 @@ public record RegisterRequest(
     string? MiddleName = null,
     string? Surname = null,
     string? Suffix = null,
-    DateTime? DateOfBirth = null,
+    [property: JsonConverter(typeof(FlexibleNullableDateTimeJsonConverter))] DateTime? DateOfBirth = null,
     string? Province = null,
     string? CityOrMunicipality = null,
     string? Barangay = null,

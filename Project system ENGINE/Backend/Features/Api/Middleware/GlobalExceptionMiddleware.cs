@@ -18,11 +18,45 @@ public class GlobalExceptionMiddleware(
         {
             await next(context);
         }
+        catch (BadHttpRequestException badReq)
+        {
+            logger.LogWarning(badReq, "Client HTTP request rejected with status {StatusCode}. Incident ID: {IncidentId}", badReq.StatusCode, context.TraceIdentifier);
+            await HandleBadHttpRequestAsync(context, badReq);
+        }
         catch (Exception ex)
         {
             logger.LogError(ex, "Unhandled exception occurred during request processing. Incident ID: {IncidentId}", context.TraceIdentifier);
             await HandleExceptionAsync(context, ex);
         }
+    }
+
+    private Task HandleBadHttpRequestAsync(HttpContext context, BadHttpRequestException exception)
+    {
+        if (context.Response.HasStarted)
+            return Task.CompletedTask;
+
+        int statusCode = exception.StatusCode is >= 400 and <= 499
+            ? exception.StatusCode
+            : StatusCodes.Status400BadRequest;
+
+        context.Response.ContentType = "application/json";
+        context.Response.StatusCode = statusCode;
+
+        string incidentId = context.TraceIdentifier;
+        string message = statusCode == StatusCodes.Status413PayloadTooLarge
+            ? "Request payload exceeds the maximum allowed size."
+            : "The HTTP request was malformed or rejected.";
+
+        var response = new
+        {
+            statusCode,
+            code = statusCode == StatusCodes.Status413PayloadTooLarge ? "PAYLOAD_TOO_LARGE" : "BAD_HTTP_REQUEST",
+            message,
+            error = _env.IsDevelopment() ? exception.Message : message,
+            incidentId
+        };
+
+        return context.Response.WriteAsync(JsonSerializer.Serialize(response));
     }
 
     private Task HandleExceptionAsync(HttpContext context, Exception exception)
