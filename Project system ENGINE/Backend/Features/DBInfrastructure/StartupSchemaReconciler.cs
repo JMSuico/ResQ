@@ -13,6 +13,77 @@ namespace Backend.Features.DBInfrastructure;
 public static class StartupSchemaReconciler
 {
     /// <summary>
+    /// Prepares a database safely before EF Core MigrateAsync runs:
+    /// (1) Stamps __EFMigrationsHistory when legacy baseline tables already exist.
+    /// (2) Clears orphan post-baseline tables only when neither Users nor __EFMigrationsHistory exist
+    ///     (self-healing a fresh PostgreSQL/SQL Server database whose baseline migration was blocked).
+    /// </summary>
+    public static async Task PreparePreMigrationAsync(AppDbContext db, ILogger logger)
+    {
+        if (db.Database.IsSqlServer())
+        {
+            string sqlServerPrep = """
+                IF OBJECT_ID(N'dbo.AuditLogs', N'U') IS NOT NULL
+                BEGIN
+                    IF OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') IS NULL
+                    BEGIN
+                        CREATE TABLE [dbo].[__EFMigrationsHistory] (
+                            [MigrationId] NVARCHAR(150) NOT NULL,
+                            [ProductVersion] NVARCHAR(32) NOT NULL,
+                            CONSTRAINT [PK___EFMigrationsHistory] PRIMARY KEY ([MigrationId])
+                        );
+                    END;
+
+                    IF NOT EXISTS (SELECT 1 FROM [dbo].[__EFMigrationsHistory] WHERE [MigrationId] = N'20261120000001_InitialBaselineSchema')
+                    BEGIN
+                        INSERT INTO [dbo].[__EFMigrationsHistory] ([MigrationId], [ProductVersion])
+                        VALUES (N'20261120000001_InitialBaselineSchema', N'10.0.12');
+                    END;
+                END
+                ELSE IF OBJECT_ID(N'dbo.Users', N'U') IS NULL AND OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') IS NULL
+                BEGIN
+                    IF OBJECT_ID(N'dbo.ReportFeedbacks', N'U') IS NOT NULL DROP TABLE [dbo].[ReportFeedbacks];
+                    IF OBJECT_ID(N'dbo.ReportEvidences', N'U') IS NOT NULL DROP TABLE [dbo].[ReportEvidences];
+                    IF OBJECT_ID(N'dbo.ResponderMessageReadCursors', N'U') IS NOT NULL DROP TABLE [dbo].[ResponderMessageReadCursors];
+                    IF OBJECT_ID(N'dbo.ResponderMessages', N'U') IS NOT NULL DROP TABLE [dbo].[ResponderMessages];
+                    IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL DROP TABLE [dbo].[DispatchRequests];
+                    IF OBJECT_ID(N'dbo.VerificationTokenRecords', N'U') IS NOT NULL DROP TABLE [dbo].[VerificationTokenRecords];
+                    IF OBJECT_ID(N'dbo.LoginAttempts', N'U') IS NOT NULL DROP TABLE [dbo].[LoginAttempts];
+                END;
+                """;
+            await ExecuteStepSafeAsync(db, sqlServerPrep, logger);
+            return;
+        }
+
+        if (db.Database.IsNpgsql())
+        {
+            string pgPrep = """
+                DO $$
+                BEGIN
+                    IF to_regclass('public."AuditLogs"') IS NOT NULL THEN
+                        CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (
+                            "MigrationId" character varying(150) NOT NULL PRIMARY KEY,
+                            "ProductVersion" character varying(32) NOT NULL
+                        );
+                        INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+                        VALUES ('20261120000001_InitialBaselineSchema', '10.0.12')
+                        ON CONFLICT ("MigrationId") DO NOTHING;
+                    ELSIF to_regclass('public."Users"') IS NULL AND to_regclass('public."__EFMigrationsHistory"') IS NULL THEN
+                        DROP TABLE IF EXISTS "ReportFeedbacks";
+                        DROP TABLE IF EXISTS "ReportEvidences";
+                        DROP TABLE IF EXISTS "ResponderMessageReadCursors";
+                        DROP TABLE IF EXISTS "ResponderMessages";
+                        DROP TABLE IF EXISTS "DispatchRequests";
+                        DROP TABLE IF EXISTS "VerificationTokenRecords";
+                        DROP TABLE IF EXISTS "LoginAttempts";
+                    END IF;
+                END $$;
+                """;
+            await ExecuteStepSafeAsync(db, pgPrep, logger);
+        }
+    }
+
+    /// <summary>
     /// Reconciles schema columns and auxiliary tables one independent SQL batch at a time so an index or
     /// pre-existing constraint mismatch on one statement never skips downstream table upgrades.
     /// </summary>
