@@ -30,12 +30,15 @@ public class ReportService(
     ISettingsRepository? settingsRepo = null,
     IConfiguration? configuration = null,
     IInvestigationStatusTransitionStrategy? investigationStatusStrategy = null,
-    ITacticalRealtimePublisher? realtimePublisher = null) : IReportService
+    ITacticalRealtimePublisher? realtimePublisher = null,
+    IReportEditPolicyStrategy? reportEditPolicy = null) : IReportService
 {
     private readonly IIncidentSceneAiAnalysisStrategy _incidentVisionStrategy =
         incidentVisionStrategy ?? new DualStageIncidentSceneAiStrategy();
     private readonly IInvestigationStatusTransitionStrategy _investigationStatusStrategy =
         investigationStatusStrategy ?? new InvestigationStatusTransitionStrategy();
+    private readonly IReportEditPolicyStrategy _reportEditPolicy =
+        reportEditPolicy ?? new DefaultReportEditPolicyStrategy();
 
     public Task<IncidentImageAiAnalysisResponseDto> AnalyzeIncidentImageAsync(
         AnalyzeIncidentImageRequest request,
@@ -80,6 +83,7 @@ public class ReportService(
             rawLocationLabel);
 
         var reporter = await userRepo.GetByIdAsync(reporterId, ct);
+        bool isResponderReporter = reporter?.Role == UserRole.Responder;
 
         List<TaggedColleagueDto> taggedColleagues = [];
         if (request.TaggedColleagueIds is { Count: > 0 })
@@ -145,7 +149,7 @@ public class ReportService(
                 ct);
         }
 
-        if (aiAnalysis is not null && aiAnalysis.IsGenuineIncident)
+        if (!isResponderReporter && aiAnalysis is not null && aiAnalysis.IsGenuineIncident)
         {
             if (Enum.TryParse<IncidentCategory>(aiAnalysis.DetectedCategory, ignoreCase: true, out var aiCategory) &&
                 Enum.IsDefined(aiCategory))
@@ -253,7 +257,9 @@ public class ReportService(
                     sanitizedTitle,
                     sanitizedNote));
 
-        bool isResponderReporter = reporter?.Role == UserRole.Responder;
+        bool isHardwareGeolocated = request.IsHardwareGeolocated ?? false;
+        bool requiresManualReviewOverride = !isHardwareGeolocated;
+
         IncidentAutoApprovalDecision? autoDecision = !isResponderReporter &&
                                                      incidentAutoApprovalStrategy is not null &&
                                                      !string.IsNullOrWhiteSpace(imagePath)
@@ -272,12 +278,14 @@ public class ReportService(
                 ClaudeUncertaintyNotes: claudeUncertaintyNotes))
             : null;
 
-        bool aiAutoApproved = !isResponderReporter && !isBlurryReport && (autoDecision?.AutoApproved ?? false);
+        bool aiAutoApproved = !isResponderReporter && !isBlurryReport && !requiresManualReviewOverride && (autoDecision?.AutoApproved ?? false);
         string aiVerificationStatus = isResponderReporter
             ? "AWAITING_ADMIN_MANUAL_APPROVAL"
-            : (isBlurryReport
-                ? ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview
-                : (autoDecision?.AiVerificationStatus ?? "AWAITING_MANUAL_REVIEW"));
+            : (isNonIncidentAi
+                ? (autoDecision?.AiVerificationStatus ?? ClaudeIncidentAutoApprovalStrategy.StatusNonIncidentFlagged)
+                : (isBlurryReport || requiresManualReviewOverride
+                    ? ClaudeIncidentAutoApprovalStrategy.StatusPendingManualReview
+                    : (autoDecision?.AiVerificationStatus ?? "AWAITING_MANUAL_REVIEW")));
 
         string? aiAnalysisJson = (aiAnalysis is not null || hasAnyPreAnalyzedField || autoDecision is not null || isResponderReporter)
             ? SerializeAiAnalysisJson(
@@ -350,9 +358,9 @@ public class ReportService(
             Latitude = resolvedLatitude,
             Longitude = resolvedLongitude,
             GpsAccuracyMeters = request.GpsAccuracyMeters,
-            IsHardwareGeolocated = request.IsHardwareGeolocated ?? false,
+            IsHardwareGeolocated = isHardwareGeolocated,
             IsBlurry = isBlurryReport,
-            RequiresManualVerification = isResponderReporter || isBlurryReport || !aiAutoApproved,
+            RequiresManualVerification = isResponderReporter || isBlurryReport || requiresManualReviewOverride || !aiAutoApproved,
             RecommendedAgencyUnit = recommendedAgency,
             LocationLabel = sanitizedLocationLabel,
             ImageCapturePath = imagePath,
@@ -411,7 +419,7 @@ public class ReportService(
             {
                 await tx.RollbackAsync(CancellationToken.None);
             }
-            TryDeleteFileQuietly(imagePath);
+            await TryDeleteFileQuietlyAsync(imagePath);
             throw;
         }
         finally
@@ -480,7 +488,7 @@ public class ReportService(
 
         if (string.IsNullOrWhiteSpace(report.ImageCapturePath) ||
             !CaptureStorageHelper.IsPathWithinAllowedRoots(report.ImageCapturePath) ||
-            !File.Exists(report.ImageCapturePath))
+            !await CaptureStorageHelper.CaptureExistsAsync(report.ImageCapturePath, ct))
         {
             return new AiAutoApproveReportResult(
                 AutoApproved: false,
@@ -765,6 +773,9 @@ public class ReportService(
         if (report is null)
             return (false, true, "Report not found.", null);
 
+        if (report.Status is ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected)
+            throw new InvalidOperationException($"Cannot add evidence to a report in terminal {report.Status} status.");
+
         string? rawDataUrl = !string.IsNullOrWhiteSpace(request.ImageDataUrl) ? request.ImageDataUrl : request.DataUrl;
         string? savedPath = await CaptureStorageHelper.SaveCaptureDataUrlAsync(rawDataUrl, reportsRootPath, $"EVIDENCE_{reportId:N}", ct);
         if (string.IsNullOrWhiteSpace(savedPath))
@@ -831,6 +842,9 @@ public class ReportService(
         if (report is null)
             return (false, true, "Report not found.", null);
 
+        if (report.Status is ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected)
+            throw new InvalidOperationException($"Cannot add evidence to a report in terminal {report.Status} status.");
+
         string cleanComment = SanitizeOptionalField(request.Comment, 1000) ?? string.Empty;
         DateTime now = DateTime.UtcNow;
 
@@ -887,6 +901,14 @@ public class ReportService(
 
         if (actorRole != UserRole.Responder && actorRole != UserRole.LDRRMO_Admin)
             return (false, false, true, "Only Responders and LDRRMO Administrators may submit closure evidence.", null);
+
+        if (report.Status is ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected)
+            throw new InvalidOperationException($"Cannot submit closure evidence for a report in terminal {report.Status} status.");
+
+        if (actorRole != UserRole.LDRRMO_Admin &&
+            report.Status == ReportStatus.Reported &&
+            report.ReporterRole != UserRole.Responder)
+            throw new InvalidOperationException("Responders cannot submit closure evidence for unverified (Reported) Civilian incidents.");
 
         var (colleaguesOk, colleaguesError, taggedColleagues) = await ValidateAndResolveTaggedColleaguesAsync(
             request.TaggedColleagueIds,
@@ -1056,6 +1078,9 @@ public class ReportService(
         if (actorRole != UserRole.LDRRMO_Admin)
             return (false, false, true, "Only LDRRMO Administrators may approve incident closure.", null);
 
+        if (report.Status == ReportStatus.Rejected)
+            throw new InvalidOperationException("Rejected reports cannot be approved for closure.");
+
         ReportEvidenceRecord? latestEvidence = await db.ReportEvidences
             .Where(e => e.ReportId == reportId)
             .OrderByDescending(e => e.CreatedAtUtc)
@@ -1067,33 +1092,72 @@ public class ReportService(
             ? request.TargetStatus
             : ReportStatus.Resolved;
 
+        IncidentClosureAiEvaluation? aiEval = null;
+        if (request.UseAi &&
+            closureAiStrategy is not null &&
+            latestEvidence is not null &&
+            !string.IsNullOrWhiteSpace(latestEvidence.FilePath) &&
+            CaptureStorageHelper.IsPathWithinAllowedRoots(latestEvidence.FilePath) &&
+            await CaptureStorageHelper.CaptureExistsAsync(latestEvidence.FilePath, ct))
+        {
+            var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(latestEvidence.FilePath, ct);
+            if (bytes.Length > 0)
+            {
+                string dataUrl = $"data:{contentType};base64,{Convert.ToBase64String(bytes)}";
+                aiEval = await closureAiStrategy.EvaluateClosureEvidenceAsync(
+                    new IncidentClosureAiInput(
+                        ImageDataUrl: dataUrl,
+                        Notes: request.AdminNote ?? latestEvidence.Caption,
+                        RequestedOutcome: targetStatus.ToString(),
+                        IncidentTitle: report.Title,
+                        IncidentCategory: report.Category.ToString(),
+                        ResponderUnit: report.AllocatedUnitCode ?? report.RecommendedAgencyUnit ?? "LDRRMO"),
+                    ct);
+            }
+        }
+
+        bool aiUsed = aiEval is not null;
         report.Status = targetStatus;
         report.RequiresManualVerification = false;
         if (targetStatus == ReportStatus.InProgress)
         {
             report.ResolvedAt = null;
             report.ClosedAt = null;
-            report.ClosureApprovalMode = "ADMIN_MANUAL_WORKING_PROGRESS";
+            report.ClosureApprovalMode = aiUsed ? "ADMIN_AI_WORKING_PROGRESS" : "ADMIN_MANUAL_WORKING_PROGRESS";
         }
         else
         {
             report.ResolvedAt ??= now;
             if (targetStatus == ReportStatus.Closed)
                 report.ClosedAt ??= now;
-            report.ClosureApprovalMode = "ADMIN_MANUAL_APPROVED_CLOSURE";
+            report.ClosureApprovalMode = aiUsed && aiEval!.AutoApproved
+                ? "ADMIN_AI_APPROVED_CLOSURE"
+                : "ADMIN_MANUAL_APPROVED_CLOSURE";
             await ReleaseAllocatedUnitAsync(report, ct);
         }
 
         if (!string.IsNullOrWhiteSpace(request.AdminNote))
             report.ClosureSummary = SanitizeOptionalField(request.AdminNote, 1000) ?? report.ClosureSummary;
+        else if (aiUsed && !string.IsNullOrWhiteSpace(aiEval!.Reasoning) && string.IsNullOrWhiteSpace(report.ClosureSummary))
+            report.ClosureSummary = SanitizeOptionalField(aiEval.Reasoning, 1000);
 
         if (latestEvidence is not null)
         {
             latestEvidence.ApprovedByUserId = actorUserId != Guid.Empty ? actorUserId : null;
             latestEvidence.ApprovedAtUtc = now;
             latestEvidence.ClosureOutcome = targetStatus.ToString();
-            if (!string.IsNullOrWhiteSpace(request.AdminNote) && string.IsNullOrWhiteSpace(latestEvidence.AiReasoning))
+            if (aiUsed)
+            {
+                latestEvidence.AiVerdict = (aiEval!.Verdict ?? "ManualReviewRequired").Length > 40
+                    ? aiEval.Verdict![..40]
+                    : (aiEval.Verdict ?? "ManualReviewRequired");
+                if (!string.IsNullOrWhiteSpace(aiEval.Reasoning))
+                    latestEvidence.AiReasoning = SanitizeOptionalField(aiEval.Reasoning, 1000) ?? latestEvidence.AiReasoning;
+            }
+            else if (!string.IsNullOrWhiteSpace(request.AdminNote) && string.IsNullOrWhiteSpace(latestEvidence.AiReasoning))
+            {
                 latestEvidence.AiReasoning = SanitizeOptionalField(request.AdminNote, 1000) ?? string.Empty;
+            }
         }
 
         await reportRepo.UpdateAsync(report, ct);
@@ -1104,9 +1168,16 @@ public class ReportService(
 
         await AppendAuditLogAsync(
             actorUserId,
-            "REPORT_CLOSURE_MANUAL_APPROVED",
-            $"Report: {report.ReferenceCode}, TargetStatus: {targetStatus}, AdminId: {actorUserId}, Note: {SanitizeOptionalField(request.AdminNote, 200)}",
+            aiUsed ? "REPORT_CLOSURE_AI_APPROVED" : "REPORT_CLOSURE_MANUAL_APPROVED",
+            $"Report: {report.ReferenceCode}, TargetStatus: {targetStatus}, UseAi: {request.UseAi}, Verdict: {aiEval?.Verdict ?? "ManualApproved"}, AdminId: {actorUserId}, Note: {SanitizeOptionalField(request.AdminNote, 200)}",
             ct);
+
+        string responseVerdict = aiUsed ? (aiEval!.Verdict ?? "ManualReviewRequired") : "ManualApproved";
+        bool responseAutoApproved = aiUsed && aiEval!.AutoApproved;
+        string responseModel = aiUsed ? (aiEval!.ModelUsed ?? "unknown") : "manual-admin-approval";
+        string responseReasoning = aiUsed && !string.IsNullOrWhiteSpace(aiEval!.Reasoning)
+            ? aiEval.Reasoning
+            : (report.ClosureSummary ?? "Manually approved by LDRRMO Administrator.");
 
         ReportEvidenceResponse evidenceResponse = latestEvidence is not null
             ? MapToEvidenceResponse(latestEvidence)
@@ -1119,8 +1190,8 @@ public class ReportService(
                 !string.IsNullOrWhiteSpace(actorName) ? InputSanitizer.Sanitize(actorName) : "LDRRMO Administrator",
                 now,
                 targetStatus.ToString(),
-                "ManualApproval",
-                report.ClosureSummary ?? "Manually approved by LDRRMO Administrator.",
+                responseVerdict,
+                responseReasoning,
                 DeserializeTaggedColleagues(report.TaggedColleaguesJson),
                 actorUserId != Guid.Empty ? actorUserId : null,
                 now);
@@ -1133,13 +1204,15 @@ public class ReportService(
 
         return (true, false, false, null, new ClosureEvidenceSubmissionResponse(
             Success: true,
-            Message: $"Incident manually approved as {targetStatus}.",
-            Verdict: "ManualApproved",
-            AutoApproved: false,
+            Message: aiUsed && responseAutoApproved
+                ? $"Incident AI-verified and approved as {targetStatus}."
+                : $"Incident manually approved as {targetStatus}.",
+            Verdict: responseVerdict,
+            AutoApproved: responseAutoApproved,
             ApprovalMode: report.ClosureApprovalMode,
             ReportStatus: report.Status,
-            AiReasoning: report.ClosureSummary ?? "Manually approved by LDRRMO Administrator.",
-            ModelUsed: "manual-admin-approval",
+            AiReasoning: responseReasoning,
+            ModelUsed: responseModel,
             Report: approvedReportDto,
             Evidence: evidenceResponse));
     }
@@ -1153,6 +1226,9 @@ public class ReportService(
 
         var report = await reportRepo.GetByIdAsync(reportId, ct);
         if (report == null) return false;
+
+        if (report.Status is ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected)
+            throw new InvalidOperationException($"Cannot record distress beacon for a report in terminal {report.Status} status.");
 
         report.CurrentLatitude = beacon.Latitude;
         report.CurrentLongitude = beacon.Longitude;
@@ -1239,13 +1315,134 @@ public class ReportService(
         return (true, false, null, updatedReportDto);
     }
 
-    public async Task<Guid> ResolveReporterIdAsync(Guid? currentUserId, CancellationToken ct = default) =>
+    public async Task<(bool Success, bool NotFound, bool Forbidden, bool Conflict, string? Error, ReportResponse? Report)> UpdateReportAsync(
+        Guid reportId,
+        UpdateReportRequest request,
+        Guid actorUserId,
+        UserRole actorRole,
+        CancellationToken ct = default)
+    {
+        if (request is null)
+        {
+            return (false, false, false, false, "Request body is required.", null);
+        }
+
+        Report? report = await reportRepo.GetByIdAsync(reportId, ct);
+        if (report is null)
+        {
+            return (false, true, false, false, "Report not found.", null);
+        }
+
+        ReportEditPolicyDecision decision = _reportEditPolicy.Evaluate(report, actorUserId, actorRole);
+        if (!decision.Allowed)
+        {
+            return (false, false, decision.Forbidden, decision.Conflict, decision.Reason, null);
+        }
+
+        string sanitizedTitle = InputSanitizer.Sanitize(request.Title);
+        if (string.IsNullOrWhiteSpace(sanitizedTitle) || sanitizedTitle.Length < 3 || sanitizedTitle.Length > 200)
+        {
+            return (false, false, false, false, "Title must be between 3 and 200 characters.", null);
+        }
+
+        if (request.Category.HasValue && !Enum.IsDefined(request.Category.Value))
+        {
+            return (false, false, false, false, "Invalid incident category value.", null);
+        }
+
+        if (request.Severity.HasValue && !Enum.IsDefined(request.Severity.Value))
+        {
+            return (false, false, false, false, "Invalid incident severity value.", null);
+        }
+
+        string? sanitizedNote = request.Note is not null
+            ? Truncate(InputSanitizer.Sanitize(request.Note), 2000)
+            : null;
+        string? sanitizedLocationLabel = request.LocationLabel is not null
+            ? Truncate(InputSanitizer.Sanitize(request.LocationLabel), 255)
+            : null;
+        string? sanitizedContact = request.ReporterContactNumber is not null
+            ? SanitizeOptionalField(request.ReporterContactNumber, 40)
+            : null;
+        string? sanitizedEditReason = SanitizeOptionalField(request.EditReason, 400);
+
+        List<string> changedFields = [];
+        if (!string.Equals(report.Title, sanitizedTitle, StringComparison.Ordinal))
+        {
+            changedFields.Add("Title");
+        }
+        if (sanitizedNote is not null && !string.Equals(report.Note, sanitizedNote, StringComparison.Ordinal))
+        {
+            changedFields.Add("Note");
+        }
+        if (request.Category.HasValue && report.Category != request.Category.Value)
+        {
+            changedFields.Add("Category");
+        }
+        if (request.Severity.HasValue && report.Severity != request.Severity.Value)
+        {
+            changedFields.Add("Severity");
+        }
+        if (sanitizedLocationLabel is not null && !string.Equals(report.LocationLabel, sanitizedLocationLabel, StringComparison.Ordinal))
+        {
+            changedFields.Add("LocationLabel");
+        }
+        if (request.ReporterContactNumber is not null && !string.Equals(report.ReporterContactNumber, sanitizedContact, StringComparison.Ordinal))
+        {
+            changedFields.Add("ReporterContactNumber");
+        }
+
+        report.Title = sanitizedTitle;
+        if (sanitizedNote is not null)
+        {
+            report.Note = sanitizedNote;
+        }
+        if (request.Category.HasValue)
+        {
+            report.Category = request.Category.Value;
+        }
+        if (request.Severity.HasValue)
+        {
+            report.Severity = request.Severity.Value;
+        }
+        if (sanitizedLocationLabel is not null)
+        {
+            report.LocationLabel = sanitizedLocationLabel;
+        }
+        if (request.ReporterContactNumber is not null)
+        {
+            report.ReporterContactNumber = sanitizedContact;
+        }
+
+        report.EditCount += 1;
+        report.LastEditedAtUtc = DateTime.UtcNow;
+
+        await reportRepo.UpdateAsync(report, ct);
+
+        string changedSummary = changedFields.Count > 0 ? string.Join(", ", changedFields) : "None";
+        string auditPayload = sanitizedEditReason is not null
+            ? $"Report: {report.ReferenceCode}, EditCount: {report.EditCount}, ActorRole: {actorRole}, ChangedFields: [{changedSummary}], EditReason: {sanitizedEditReason}"
+            : $"Report: {report.ReferenceCode}, EditCount: {report.EditCount}, ActorRole: {actorRole}, ChangedFields: [{changedSummary}]";
+
+        await AppendAuditLogAsync(
+            actorUserId,
+            "REPORT_EDITED",
+            auditPayload,
+            ct);
+
+        ReportResponse mapped = await MapSingleReportAsync(report, ct);
+        if (realtimePublisher is not null)
+        {
+            await realtimePublisher.PublishReportUpdatedAsync(mapped, ct);
+        }
+
+        return (true, false, false, false, null, mapped);
+    }
+
+    public Task<Guid> ResolveReporterIdAsync(Guid? currentUserId, CancellationToken ct = default) =>
         currentUserId.HasValue && currentUserId.Value != Guid.Empty
-            ? currentUserId.Value
-            : (await userRepo.GetByEmailAsync("resident.juan@resqtrack.gov.ph", ct))?.Id
-              ?? (await userRepo.SearchUsersAsync(null, UserRole.Civilian, null, null, 1, 1, ct)).FirstOrDefault()?.Id
-              ?? (await userRepo.GetAllAsync(ct)).FirstOrDefault()?.Id
-              ?? Guid.NewGuid();
+            ? Task.FromResult(currentUserId.Value)
+            : throw new UnauthorizedAccessException("Authentication session required.");
 
     public async Task<ResponderUnitType> ResolveUserUnitAsync(Guid userId, CancellationToken ct = default) =>
         userId == Guid.Empty
@@ -1274,12 +1471,12 @@ public class ReportService(
     private static string Truncate(string value, int maxLength) =>
         value.Length > maxLength ? value[..maxLength] : value;
 
-    private static void TryDeleteFileQuietly(string? filePath)
+    private static async Task TryDeleteFileQuietlyAsync(string? filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath)) return;
         try
         {
-            if (File.Exists(filePath)) File.Delete(filePath);
+            await CaptureStorageHelper.DeleteCaptureAsync(filePath, CancellationToken.None);
         }
         catch
         {
@@ -1562,13 +1759,18 @@ public class ReportService(
         }
     }
 
-    private Task<List<DispatchedUnitSummaryDto>> GetDispatchedUnitsForReportAsync(Report report, CancellationToken ct) =>
-        db is not null
-            ? DispatchAllocationHelper.LoadActiveDispatchedUnitsForReportAsync(db, report, ct)
-            : Task.FromResult(DispatchAllocationHelper.BuildActiveDispatchedUnitList(
+    private async Task<List<DispatchedUnitSummaryDto>> GetDispatchedUnitsForReportAsync(Report report, CancellationToken ct)
+    {
+        if (db is null)
+        {
+            return DispatchAllocationHelper.BuildActiveDispatchedUnitList(
                 report,
                 [],
-                new Dictionary<Guid, DutyUnit>()));
+                new Dictionary<Guid, DutyUnit>());
+        }
+
+        return await DispatchAllocationHelper.LoadActiveDispatchedUnitsForReportAsync(db, report, ct);
+    }
 
     private async Task<ReportResponse> MapSingleReportAsync(Report report, CancellationToken ct) =>
         MapToResponse(report, dispatchedUnits: await GetDispatchedUnitsForReportAsync(report, ct));
@@ -1809,7 +2011,9 @@ public class ReportService(
             Enum.IsDefined(r.InvestigationStatus) ? r.InvestigationStatus : InvestigationStatus.Unspecified,
             r.InvestigationStatusUpdatedAt,
             resolvedDispatchedUnits,
-            policeBlotters
+            policeBlotters,
+            r.LastEditedAtUtc,
+            r.EditCount
         );
     }
 
@@ -2198,6 +2402,7 @@ public class ReportService(
             {
                 if (string.Equals(val, "false", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(val, "manual", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(val, "semi-automatic", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(val, "off", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(val, "disabled", StringComparison.OrdinalIgnoreCase))
                 {
@@ -2209,6 +2414,8 @@ public class ReportService(
                 {
                     return true;
                 }
+
+                return false;
             }
         }
 

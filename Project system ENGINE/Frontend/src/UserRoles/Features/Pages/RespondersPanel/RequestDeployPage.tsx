@@ -32,7 +32,10 @@ import {
   RefreshCw,
   Image as ImageIcon,
   Camera,
-  Upload
+  Upload,
+  Minus,
+  Plus,
+  Users
 } from 'lucide-react';
 import {
   AuthenticatedImage,
@@ -72,6 +75,7 @@ import {
   respondToAdminDeployOrder,
   updateDispatchRequestStatus
 } from '@/Endpoints/responderOpsApi';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { ResponderButton } from './Shared/ResponderButton';
 import { ResponderModalCard } from './Shared/ResponderModalCard';
 import {
@@ -330,10 +334,12 @@ export const RequestDeployPage: FC = () => {
 
   const [formTitle, setFormTitle] = useState<string>('');
   const [formIncidentCode, setFormIncidentCode] = useState<string>('');
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string>('');
   const [formSeverity, setFormSeverity] = useState<CanonicalSeverity>('Critical');
   const [formLocation, setFormLocation] = useState<string>('');
   const [formCoordinates, setFormCoordinates] = useState<string>('');
   const [formNotes, setFormNotes] = useState<string>('');
+  const [requestedResponderCount, setRequestedResponderCount] = useState<number>(1);
 
   const loadRequests = useCallback(async () => {
     setIsLoading(true);
@@ -414,7 +420,13 @@ export const RequestDeployPage: FC = () => {
           const resolvedCode = incidentIdParam.toUpperCase().startsWith(agencyMeta.codePrefix)
             ? incidentIdParam.toUpperCase()
             : `${agencyMeta.codePrefix}-${incidentIdParam.slice(0, 6).toUpperCase()}`;
+          const matchedAgencyReport = agencyReports.find(
+            (r) =>
+              r.id.trim().toLowerCase() === normalizedParam ||
+              (r.referenceCode && r.referenceCode.trim().toLowerCase() === normalizedParam)
+          );
 
+          setSelectedIncidentId(matchedAgencyReport?.id || incidentIdParam.trim());
           setFormIncidentCode(resolvedCode);
           setFormTitle(titleParam);
           setFormLocation(locationParam);
@@ -454,6 +466,7 @@ export const RequestDeployPage: FC = () => {
     activeAgency,
     agencyMeta,
     loadRequests,
+    agencyReports,
     addToast,
     setSearchParams
   ]);
@@ -477,7 +490,9 @@ export const RequestDeployPage: FC = () => {
         formIncidentCode.trim() ||
         `${agencyMeta.codePrefix}-${Date.now().toString().slice(-6)}`;
       const fallbackCoords = `${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`;
+      const safeResponderCount = Math.min(50, Math.max(1, Math.round(requestedResponderCount || 1)));
       const created = await createMedicDispatchRequest({
+        incidentId: selectedIncidentId || undefined,
         incidentCode: code,
         incidentTitle: formTitle.trim(),
         category: agencyMeta.defaultCategory,
@@ -485,10 +500,11 @@ export const RequestDeployPage: FC = () => {
         location: formLocation.trim(),
         coordinates: formCoordinates.trim() || fallbackCoords,
         originUnit: activeAgency,
-        targetUnit: activeAgency,
+        targetUnit: 'LDRRMO',
         responderId:
           session?.employeeOrResidentId || session?.userId || agencyMeta.defaultResponderId,
         responderName: session?.fullName || agencyMeta.defaultResponderName,
+        requestedResponderCount: safeResponderCount,
         notes:
           formNotes.trim() ||
           `${agencyMeta.label} request; pending Admin approval.`
@@ -497,11 +513,13 @@ export const RequestDeployPage: FC = () => {
       await loadRequests();
       setHighlightedId(created.id);
       setIsCreateModalOpen(false);
+      setSelectedIncidentId('');
       setFormTitle('');
       setFormIncidentCode('');
       setFormLocation('');
       setFormCoordinates('');
       setFormNotes('');
+      setRequestedResponderCount(1);
       addToast(
         `Submitted ${created.incidentCode} for Admin approval.`,
         'success'
@@ -817,7 +835,10 @@ export const RequestDeployPage: FC = () => {
       if (sortBy === 'STATUS') {
         return a.status.localeCompare(b.status);
       }
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+      return (
+        (parseUtcTimestamp(b.updatedAt)?.getTime() ?? new Date(b.updatedAt).getTime()) -
+        (parseUtcTimestamp(a.updatedAt)?.getTime() ?? new Date(a.updatedAt).getTime())
+      );
     });
   }, [requests, activeTab, debouncedSearch, sortBy]);
 
@@ -968,7 +989,7 @@ export const RequestDeployPage: FC = () => {
             variant="outline"
             size="sm"
             icon={<ExternalLink className="w-4 h-4" />}
-            onClick={() => navigate('/responder/incident-logs')}
+            onClick={() => navigate('/responder/my-reports')}
           >
             Incident Logs
           </ResponderButton>
@@ -976,7 +997,11 @@ export const RequestDeployPage: FC = () => {
             variant="primary"
             size="md"
             icon={<Send className="w-4 h-4" />}
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => {
+              setSelectedIncidentId('');
+              setRequestedResponderCount(1);
+              setIsCreateModalOpen(true);
+            }}
           >
             Request Deploy
           </ResponderButton>
@@ -1122,7 +1147,7 @@ export const RequestDeployPage: FC = () => {
                 {paginatedItems.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-12 text-center text-[#5B2A35]">
-                      No matching units.
+                      No dispatch requests or deploy orders.
                     </td>
                   </tr>
                 ) : (
@@ -1165,6 +1190,10 @@ export const RequestDeployPage: FC = () => {
                             {renderDirectionBadge(item.direction)}
                             <span className="text-xs text-[#5B2A35] font-medium">
                               {item.responderName}
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E9D9D0] border border-[#670626]/20 text-[11px] font-mono font-bold text-[#670626]">
+                              <Users className="w-3 h-3 text-[#A83B4D]" />
+                              <span>{item.requestedResponderCount ?? 1} Responder(s)</span>
                             </span>
                           </div>
                         </td>
@@ -1314,7 +1343,7 @@ export const RequestDeployPage: FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {paginatedItems.length === 0 ? (
             <div className="col-span-full clay-surface bg-[#F7F1EA] text-[#5B2A35] border border-[#670626]/15 rounded-2xl p-12 text-center text-sm">
-              No matching units.
+              No dispatch requests or deploy orders.
             </div>
           ) : (
             paginatedItems.map((item) => {
@@ -1380,6 +1409,12 @@ export const RequestDeployPage: FC = () => {
                         <div className="flex items-center gap-1.5 font-mono text-xs text-[#5B2A35]">
                           <Globe className="w-4 h-4 text-[#A83B4D] flex-shrink-0" />
                           <span>IP: {item.ipAddress || 'Unavailable'}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 font-mono text-xs text-[#670626] font-bold pt-0.5">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/20">
+                            <Users className="w-3.5 h-3.5 text-[#A83B4D] flex-shrink-0" />
+                            <span>{item.requestedResponderCount ?? 1} Responder(s)</span>
+                          </span>
                         </div>
                       </div>
                       {item.notes && (
@@ -1505,7 +1540,7 @@ export const RequestDeployPage: FC = () => {
                     ) : (
                       <div className="flex items-center justify-between w-full">
                         <span className="text-xs font-mono text-[#5B2A35]">
-                          {new Date(item.updatedAt).toLocaleTimeString()}
+                          {(parseUtcTimestamp(item.updatedAt) ?? new Date(item.updatedAt)).toLocaleTimeString()}
                         </span>
                         <ResponderButton
                           variant="outline"
@@ -1534,6 +1569,9 @@ export const RequestDeployPage: FC = () => {
             <strong className="text-[#670626]">{totalItems}</strong>
           </span>
           <select
+            id="request-deploy-page-size"
+            name="pageSize"
+            aria-label="Items per page"
             value={pageSize}
             onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
               setPageSize(Number(e.target.value))
@@ -1752,11 +1790,15 @@ export const RequestDeployPage: FC = () => {
 
               <div className="space-y-1">
                 <span className="text-xs font-mono uppercase text-[#A83B4D] font-bold flex items-center gap-1.5">
-                  <FileText className="w-3.5 h-3.5" /> Timestamps
+                  <FileText className="w-3.5 h-3.5" /> Timestamps &amp; Personnel
                 </span>
                 <p className="font-mono text-[#5B2A35]">
                   Requested: {new Date(selectedRecord.requestedAt).toLocaleString()}
                 </p>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 text-xs font-mono font-bold text-[#670626]">
+                  <Users className="w-3.5 h-3.5 text-[#A83B4D]" />
+                  <span>{selectedRecord.requestedResponderCount ?? 1} Responder(s)</span>
+                </span>
               </div>
             </div>
 
@@ -1834,7 +1876,11 @@ export const RequestDeployPage: FC = () => {
       {/* New Unit Dispatch Request Modal */}
       <ResponderModalCard
         isOpen={isCreateModalOpen}
-        onClose={() => setIsCreateModalOpen(false)}
+        onClose={() => {
+          setIsCreateModalOpen(false);
+          setSelectedIncidentId('');
+          setRequestedResponderCount(1);
+        }}
         title={`Request Deploy (${agencyMeta.label})`}
         subtitle="Routes to LDRRMO Admin for approval."
         size="xl"
@@ -1842,10 +1888,15 @@ export const RequestDeployPage: FC = () => {
         <form onSubmit={handleCreateUnitRequest} className="space-y-4 text-sm text-[#2B010E]">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+              <label
+                htmlFor="request-deploy-incident-title"
+                className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+              >
                 Incident Title *
               </label>
               <input
+                id="request-deploy-incident-title"
+                name="incidentTitle"
                 type="text"
                 required
                 value={formTitle}
@@ -1858,10 +1909,15 @@ export const RequestDeployPage: FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+              <label
+                htmlFor="request-deploy-reference-code"
+                className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+              >
                 Reference Code
               </label>
               <input
+                id="request-deploy-reference-code"
+                name="incidentCode"
                 type="text"
                 value={formIncidentCode}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
@@ -1875,10 +1931,15 @@ export const RequestDeployPage: FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+              <label
+                htmlFor="request-deploy-location"
+                className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+              >
                 Plus Code / Barangay Location *
               </label>
               <input
+                id="request-deploy-location"
+                name="location"
                 type="text"
                 required
                 value={formLocation}
@@ -1891,10 +1952,15 @@ export const RequestDeployPage: FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+              <label
+                htmlFor="request-deploy-severity"
+                className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+              >
                 Severity
               </label>
               <select
+                id="request-deploy-severity"
+                name="severity"
                 value={formSeverity}
                 onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
                   setFormSeverity(normalizeIncidentSeverity(e.target.value))
@@ -1909,26 +1975,84 @@ export const RequestDeployPage: FC = () => {
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
-              GPS Coordinates (Optional)
-            </label>
-            <input
-              type="text"
-              value={formCoordinates}
-              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setFormCoordinates(e.target.value)
-              }
-              placeholder={`${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`}
-              className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#670626] font-mono font-bold focus:outline-none focus:border-[#670626]"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label
+                htmlFor="request-deploy-coordinates"
+                className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+              >
+                GPS Coordinates (Optional)
+              </label>
+              <input
+                id="request-deploy-coordinates"
+                name="coordinates"
+                type="text"
+                value={formCoordinates}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  setFormCoordinates(e.target.value)
+                }
+                placeholder={`${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`}
+                className="w-full bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3.5 py-2.5 text-[#670626] font-mono font-bold focus:outline-none focus:border-[#670626]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="request-deploy-responder-count"
+                className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+              >
+                Responders Needed
+              </label>
+              <div className="flex items-center gap-2 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-2 py-1.5">
+                <button
+                  type="button"
+                  aria-label="Decrease responders needed"
+                  disabled={requestedResponderCount <= 1}
+                  onClick={() => setRequestedResponderCount((prev) => Math.max(1, prev - 1))}
+                  className="w-8 h-8 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] hover:bg-[#670626] hover:text-[#F7F1EA] disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <Minus className="w-4 h-4" />
+                </button>
+                <input
+                  id="request-deploy-responder-count"
+                  name="requestedResponderCount"
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={requestedResponderCount}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                    const parsed = Number.parseInt(e.target.value, 10);
+                    if (Number.isNaN(parsed)) {
+                      setRequestedResponderCount(1);
+                      return;
+                    }
+                    setRequestedResponderCount(Math.min(50, Math.max(1, parsed)));
+                  }}
+                  className="w-full text-center bg-transparent text-[#2B010E] font-mono font-bold focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                />
+                <button
+                  type="button"
+                  aria-label="Increase responders needed"
+                  disabled={requestedResponderCount >= 50}
+                  onClick={() => setRequestedResponderCount((prev) => Math.min(50, prev + 1))}
+                  className="w-8 h-8 rounded-lg bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] hover:bg-[#670626] hover:text-[#F7F1EA] disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
           </div>
 
           <div>
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+            <label
+              htmlFor="request-deploy-notes"
+              className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+            >
               Field Notes
             </label>
             <textarea
+              id="request-deploy-notes"
+              name="notes"
               rows={3}
               value={formNotes}
               onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
@@ -1944,7 +2068,11 @@ export const RequestDeployPage: FC = () => {
               type="button"
               variant="secondary"
               size="sm"
-              onClick={() => setIsCreateModalOpen(false)}
+              onClick={() => {
+                setIsCreateModalOpen(false);
+                setSelectedIncidentId('');
+                setRequestedResponderCount(1);
+              }}
             >
               Cancel
             </ResponderButton>
@@ -1974,10 +2102,15 @@ export const RequestDeployPage: FC = () => {
       >
         <form onSubmit={(e) => void handleSubmitEvidenceUpload(e)} className="space-y-4 text-sm text-[#2B010E]">
           <div className="space-y-2">
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626]">
+            <label
+              htmlFor="request-deploy-evidence-photo"
+              className="block text-xs font-mono font-bold uppercase text-[#670626]"
+            >
               Field Photo *
             </label>
             <input
+              id="request-deploy-evidence-photo"
+              name="evidencePhoto"
               ref={evidenceFileInputRef}
               type="file"
               accept="image/*"
@@ -1999,10 +2132,15 @@ export const RequestDeployPage: FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+            <label
+              htmlFor="request-deploy-evidence-caption"
+              className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+            >
               Evidence Caption (Optional)
             </label>
             <input
+              id="request-deploy-evidence-caption"
+              name="evidenceCaption"
               type="text"
               value={evidenceCaption}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEvidenceCaption(e.target.value)}

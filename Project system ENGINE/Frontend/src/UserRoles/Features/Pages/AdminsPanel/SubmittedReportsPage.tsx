@@ -28,7 +28,8 @@ import {
   User,
   ClipboardList,
   ChevronDown,
-  AlertTriangle
+  AlertTriangle,
+  Pencil
 } from 'lucide-react';
 import {
   getAllReports,
@@ -45,6 +46,7 @@ import {
 } from '@/Endpoints/reportsApi';
 import { PoliceBlotterEntry } from '@/Endpoints/responderOpsApi';
 import { AuthenticatedImage } from '@/Shared';
+import { EditReportModal } from '@/Shared/EditReportModal';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import {
   SearchBar,
@@ -130,7 +132,141 @@ export interface SubmittedReportRecord {
   investigationStatusUpdatedAt?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
   policeBlotters?: PoliceBlotterEntry[];
+  lastEditedAtUtc?: string | null;
+  editCount?: number;
+  rawReport?: ReportItem;
 }
+
+const mapReportItemToSubmittedRecord = (rep: ReportItem): SubmittedReportRecord => {
+  const s = (rep.status || 'Reported').toLowerCase();
+  const isRejected = s === 'rejected' || s === 'declined';
+  const isClosed =
+    !isRejected &&
+    (s === 'resolved' ||
+      s === 'completed' ||
+      s === 'closed' ||
+      s === 'done' ||
+      Boolean(rep.closedAt) ||
+      Boolean(rep.resolvedAt));
+  const isVerified =
+    !isRejected &&
+    !isClosed &&
+    (Boolean(rep.verifiedAt) || s === 'verified' || Boolean(rep.isVerified));
+  const safePhoto = rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : null;
+  const refCode = rep.referenceCode || `RESQ-${rep.id.slice(0, 8).toUpperCase()}`;
+  const rawLat = Number(rep.currentLatitude ?? rep.latitude);
+  const rawLng = Number(rep.currentLongitude ?? rep.longitude);
+  const safeLat = Number.isFinite(rawLat) ? rawLat : KATIPUNAN_BASE_COORDS.latitude;
+  const safeLng = Number.isFinite(rawLng) ? rawLng : KATIPUNAN_BASE_COORDS.longitude;
+  const resolvedLocation = resolveDisplayLocationLabel(rep.locationLabel, safeLat, safeLng);
+
+  return {
+    id: rep.id,
+    referenceCode: refCode,
+    title: rep.title || 'Field Incident Report',
+    category: rep.category || 'VehicularAccident',
+    severity: rep.severity || 'Medium',
+    status: rep.status || 'Reported',
+    locationLabel: resolvedLocation,
+    latitude: safeLat,
+    longitude: safeLng,
+    ipAddress: rep.submittedIpAddress || 'Unavailable',
+    reporterContactNumber: rep.reporterContactNumber?.trim() || null,
+    reporterRole: rep.reporterRole || undefined,
+    responderName: rep.reporterName || 'Unknown Reporter',
+    responderUnit: rep.allocatedUnitCode || rep.recommendedAgencyUnit || 'UNASSIGNED',
+    recommendedAgencyUnit: rep.recommendedAgencyUnit ?? null,
+    visibilityScope: rep.visibilityScope,
+    involvedAgencies: Array.isArray(rep.involvedAgencies) ? rep.involvedAgencies : undefined,
+    submittedAt: rep.createdAt || new Date().toISOString(),
+    isVerified,
+    verifiedAt: rep.verifiedAt || null,
+    verifiedBy: isVerified ? 'LDRRMO Admin Command' : undefined,
+    isClosed,
+    closedAt: rep.closedAt || rep.resolvedAt || null,
+    isRejected,
+    allocatedUnitCode: rep.allocatedUnitCode,
+    evidencePhotos: safePhoto ? [{ url: safePhoto, timestamp: rep.createdAt, caption: 'Attached Evidence' }] : [],
+    notes: rep.note || '',
+    roboflowModelId: rep.roboflowModelId,
+    roboflowPrediction: rep.roboflowPrediction,
+    policeBlotters: Array.isArray(rep.policeBlotters) ? rep.policeBlotters : [],
+    roboflowConfidence: rep.roboflowConfidence,
+    roboflowNeedsReview: rep.roboflowNeedsReview,
+    claudeModelUsed: rep.claudeModelUsed,
+    claudeSituationSummary: rep.claudeSituationSummary,
+    claudeVisibleHazards: rep.claudeVisibleHazards,
+    pointerIconType: rep.pointerIconType,
+    aiAutoApproved: Boolean(rep.aiAutoApproved),
+    aiVerificationStatus: rep.aiVerificationStatus ?? null,
+    closureSummary: rep.closureSummary ?? null,
+    closureApprovalMode: rep.closureApprovalMode ?? null,
+    investigationStatus: rep.investigationStatus ?? 'Unspecified',
+    investigationStatusUpdatedAt: rep.investigationStatusUpdatedAt ?? null,
+    taggedColleagues: Array.isArray(rep.taggedColleagues) ? rep.taggedColleagues : [],
+    lastEditedAtUtc: rep.lastEditedAtUtc ?? null,
+    editCount: rep.editCount ?? 0,
+    rawReport: rep
+  };
+};
+
+const toEditableReportItem = (r: SubmittedReportRecord): ReportItem => {
+  if (r.rawReport) {
+    return {
+      ...r.rawReport,
+      title: r.title,
+      note: r.notes ?? r.rawReport.note ?? '',
+      category: r.category,
+      severity: r.severity,
+      status: r.status,
+      locationLabel: r.locationLabel,
+      reporterContactNumber: r.reporterContactNumber ?? r.rawReport.reporterContactNumber ?? null,
+      investigationStatus: r.investigationStatus ?? r.rawReport.investigationStatus,
+      investigationStatusUpdatedAt:
+        r.investigationStatusUpdatedAt ?? r.rawReport.investigationStatusUpdatedAt,
+      lastEditedAtUtc: r.lastEditedAtUtc ?? r.rawReport.lastEditedAtUtc ?? null,
+      editCount: r.editCount ?? r.rawReport.editCount ?? 0
+    };
+  }
+  return {
+    id: r.id,
+    referenceCode: r.referenceCode,
+    reporterId: '',
+    reporterName: r.responderName,
+    reporterRole: r.reporterRole ?? 'Citizen',
+    title: r.title,
+    note: r.notes ?? '',
+    category: r.category,
+    severity: r.severity,
+    status: r.status,
+    latitude: r.latitude,
+    longitude: r.longitude,
+    locationLabel: r.locationLabel,
+    hasImage: r.evidencePhotos.length > 0,
+    imageUrl: r.evidencePhotos[0]?.url ?? null,
+    allocatedUnitCode: r.allocatedUnitCode ?? null,
+    createdAt: r.submittedAt,
+    verifiedAt: r.verifiedAt,
+    isHardwareGeolocated: true,
+    isBlurry: false,
+    requiresManualVerification: false,
+    recommendedAgencyUnit: r.recommendedAgencyUnit ?? null,
+    visibilityScope: r.visibilityScope,
+    involvedAgencies: r.involvedAgencies,
+    isVerified: r.isVerified,
+    submittedIpAddress: r.ipAddress,
+    reporterContactNumber: r.reporterContactNumber ?? null,
+    closedAt: r.closedAt,
+    closureSummary: r.closureSummary ?? null,
+    closureApprovalMode: r.closureApprovalMode ?? null,
+    investigationStatus: r.investigationStatus,
+    investigationStatusUpdatedAt: r.investigationStatusUpdatedAt ?? null,
+    taggedColleagues: r.taggedColleagues,
+    policeBlotters: r.policeBlotters,
+    lastEditedAtUtc: r.lastEditedAtUtc ?? null,
+    editCount: r.editCount ?? 0
+  };
+};
 
 const isResponderSubmitted = (r: { reporterRole?: string | null }): boolean =>
   (r.reporterRole || '').trim().toLowerCase() === 'responder';
@@ -143,6 +279,11 @@ const isNonIncidentReport = (r: {
   r.pointerIconType === 'non-incident' ||
   (r.category || '').replace(/[\s_-]+/g, '').toLowerCase() === 'nonincident' ||
   (r.aiVerificationStatus || '').toUpperCase() === 'AI_NON_INCIDENT_FLAGGED';
+
+const isAwaitingManualClosureApproval = (mode?: string | null): boolean => {
+  const upper = (mode || '').trim().toUpperCase();
+  return upper === 'AWAITING_MANUAL_APPROVE' || upper === 'AWAITING_ADMIN_MANUAL_APPROVAL';
+};
 
 const AGENCY_PILL_CLASSES: Record<string, string> = {
   PNP: 'bg-blue-100 text-blue-900 border border-blue-700/30',
@@ -194,6 +335,7 @@ export const SubmittedReportsPage: FC = () => {
   const [closureProcessingId, setClosureProcessingId] = useState<string | null>(null);
   const [investigationUpdatingId, setInvestigationUpdatingId] = useState<string | null>(null);
   const [sendingWarningId, setSendingWarningId] = useState<string | null>(null);
+  const [editingReport, setEditingReport] = useState<ReportItem | null>(null);
 
   const loadSubmittedReports = useCallback(async (): Promise<void> => {
     try {
@@ -203,80 +345,55 @@ export const SubmittedReportsPage: FC = () => {
         ? backendReports.filter((rep): rep is ReportItem => Boolean(rep && rep.id))
         : [];
 
-      const mapped: SubmittedReportRecord[] = safeReports.map((rep) => {
-        const s = (rep.status || 'Reported').toLowerCase();
-        const isRejected = s === 'rejected' || s === 'declined';
-        const isClosed =
-          s === 'resolved' ||
-          s === 'completed' ||
-          s === 'closed' ||
-          s === 'done' ||
-          Boolean(rep.closedAt) ||
-          Boolean(rep.resolvedAt);
-        const isVerified =
-          !isRejected &&
-          !isClosed &&
-          (Boolean(rep.verifiedAt) || s === 'verified' || Boolean(rep.isVerified));
-        const safePhoto = rep.hasImage ? (rep.imageUrl || `/api/reports/${rep.id}/image`) : null;
-        const refCode = rep.referenceCode || `RESQ-${rep.id.slice(0, 8).toUpperCase()}`;
-        const rawLat = Number(rep.currentLatitude ?? rep.latitude);
-        const rawLng = Number(rep.currentLongitude ?? rep.longitude);
-        const safeLat = Number.isFinite(rawLat) ? rawLat : KATIPUNAN_BASE_COORDS.latitude;
-        const safeLng = Number.isFinite(rawLng) ? rawLng : KATIPUNAN_BASE_COORDS.longitude;
-        const resolvedLocation = resolveDisplayLocationLabel(rep.locationLabel, safeLat, safeLng);
-
-        return {
-          id: rep.id,
-          referenceCode: refCode,
-          title: rep.title || 'Field Incident Report',
-          category: rep.category || 'VehicularAccident',
-          severity: rep.severity || 'Medium',
-          status: rep.status || 'Reported',
-          locationLabel: resolvedLocation,
-          latitude: safeLat,
-          longitude: safeLng,
-          ipAddress: rep.submittedIpAddress || 'Unavailable',
-          reporterContactNumber: rep.reporterContactNumber?.trim() || null,
-          reporterRole: rep.reporterRole || undefined,
-          responderName: rep.reporterName || 'Unknown Reporter',
-          responderUnit: rep.allocatedUnitCode || rep.recommendedAgencyUnit || 'UNASSIGNED',
-          recommendedAgencyUnit: rep.recommendedAgencyUnit ?? null,
-          visibilityScope: rep.visibilityScope,
-          involvedAgencies: Array.isArray(rep.involvedAgencies) ? rep.involvedAgencies : undefined,
-          submittedAt: rep.createdAt || new Date().toISOString(),
-          isVerified,
-          verifiedAt: rep.verifiedAt || null,
-          verifiedBy: isVerified ? 'LDRRMO Admin Command' : undefined,
-          isClosed,
-          closedAt: rep.closedAt || rep.resolvedAt || null,
-          isRejected,
-          allocatedUnitCode: rep.allocatedUnitCode,
-          evidencePhotos: safePhoto ? [{ url: safePhoto, timestamp: rep.createdAt, caption: 'Attached Evidence' }] : [],
-          notes: rep.note || '',
-          roboflowModelId: rep.roboflowModelId,
-          roboflowPrediction: rep.roboflowPrediction,
-          policeBlotters: Array.isArray(rep.policeBlotters) ? rep.policeBlotters : [],
-          roboflowConfidence: rep.roboflowConfidence,
-          roboflowNeedsReview: rep.roboflowNeedsReview,
-          claudeModelUsed: rep.claudeModelUsed,
-          claudeSituationSummary: rep.claudeSituationSummary,
-          claudeVisibleHazards: rep.claudeVisibleHazards,
-          pointerIconType: rep.pointerIconType,
-          aiAutoApproved: Boolean(rep.aiAutoApproved),
-          aiVerificationStatus: rep.aiVerificationStatus ?? null,
-          closureSummary: rep.closureSummary ?? null,
-          closureApprovalMode: rep.closureApprovalMode ?? null,
-          investigationStatus: rep.investigationStatus ?? 'Unspecified',
-          investigationStatusUpdatedAt: rep.investigationStatusUpdatedAt ?? null,
-          taggedColleagues: Array.isArray(rep.taggedColleagues) ? rep.taggedColleagues : []
-        };
-      });
+      const mapped: SubmittedReportRecord[] = safeReports.map(mapReportItemToSubmittedRecord);
 
       setReports(mapped);
     } catch (err) {
       console.error('[SubmittedReportsPage] Error loading reports:', err);
     }
   }, []);
+
+  const handleReportEdited = useCallback(
+    (updated: ReportItem): void => {
+      setReports((prev) =>
+        prev.map((r) => {
+          if (r.id !== updated.id) return r;
+          const mapped = mapReportItemToSubmittedRecord(updated);
+          return {
+            ...r,
+            ...mapped,
+            evidencePhotos:
+              mapped.evidencePhotos.length > 0 ? mapped.evidencePhotos : r.evidencePhotos,
+            taggedColleagues:
+              mapped.taggedColleagues && mapped.taggedColleagues.length > 0
+                ? mapped.taggedColleagues
+                : r.taggedColleagues,
+            policeBlotters:
+              mapped.policeBlotters && mapped.policeBlotters.length > 0
+                ? mapped.policeBlotters
+                : r.policeBlotters
+          };
+        })
+      );
+      setEditingReport(null);
+      setToastMessage(`Report ${updated.referenceCode || updated.title} updated.`);
+      setTimeout(() => setToastMessage(null), 4000);
+      window.dispatchEvent(
+        new CustomEvent('resqtrack:report', {
+          detail: {
+            id: updated.id,
+            reportId: updated.id,
+            referenceCode: updated.referenceCode,
+            title: updated.title,
+            category: updated.category,
+            status: updated.status
+          }
+        })
+      );
+      void loadSubmittedReports();
+    },
+    [loadSubmittedReports]
+  );
 
   const openReportDossier = useCallback(async (reportId: string): Promise<void> => {
     setSelectedReportId(reportId);
@@ -352,7 +469,7 @@ export const SubmittedReportsPage: FC = () => {
     (r) =>
       !r.isClosed &&
       !r.isRejected &&
-      ((r.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
+      (isAwaitingManualClosureApproval(r.closureApprovalMode) ||
         (r.status || '').toLowerCase() === 'inprogress')
   ).length;
   const manualReviewCount = reports.filter((r) => {
@@ -360,15 +477,17 @@ export const SubmittedReportsPage: FC = () => {
     const aiUpper = (r.aiVerificationStatus || '').toUpperCase();
     const s = (r.status || '').toLowerCase();
     return (
-      (r.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
+      isAwaitingManualClosureApproval(r.closureApprovalMode) ||
       s === 'inprogress' ||
       s === 'reported' ||
       aiUpper === 'PENDING_MANUAL_REVIEW' ||
       aiUpper === 'AWAITING_MANUAL_REVIEW' ||
+      aiUpper === 'AWAITING_ADMIN_MANUAL_APPROVAL' ||
+      aiUpper === 'AWAITING_MANUAL_APPROVE' ||
       aiUpper === 'AI_NON_INCIDENT_FLAGGED'
     );
   }).length;
-  const closedCount = reports.filter((r) => r.isClosed).length;
+  const closedCount = reports.filter((r) => r.isClosed && !r.isRejected).length;
 
   const handleVerifyOrRejectReport = useCallback(
     async (reportId: string, nextStatus: 'Verified' | 'Rejected') => {
@@ -870,10 +989,14 @@ export const SubmittedReportsPage: FC = () => {
         </span>
       );
     }
-    if (aiStatus === 'AWAITING_MANUAL_REVIEW') {
+    if (
+      aiStatus === 'AWAITING_MANUAL_REVIEW' ||
+      aiStatus === 'AWAITING_ADMIN_MANUAL_APPROVAL' ||
+      aiStatus === 'AWAITING_MANUAL_APPROVE'
+    ) {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-[#E9D9D0] text-[#670626] border border-[#670626]/25">
-          Pending Review
+          {aiStatus === 'AWAITING_ADMIN_MANUAL_APPROVAL' ? 'Awaiting Admin Approval' : 'Pending Review'}
         </span>
       );
     }
@@ -1178,7 +1301,7 @@ export const SubmittedReportsPage: FC = () => {
                   const hasClosureEvidencePending =
                     !r.isClosed &&
                     !r.isRejected &&
-                    ((r.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
+                    (isAwaitingManualClosureApproval(r.closureApprovalMode) ||
                       statusBadge.label === 'Working Progress' ||
                       (r.status || '').toLowerCase() === 'inprogress');
                   const colleagues = r.taggedColleagues || [];
@@ -1218,6 +1341,19 @@ export const SubmittedReportsPage: FC = () => {
                               {tok}
                             </span>
                           ))}
+                          {(r.editCount ?? 0) > 0 && (
+                            <span
+                              title={
+                                r.lastEditedAtUtc
+                                  ? `Last edited ${formatDateTimeWithSecondsAmPm(r.lastEditedAtUtc)}`
+                                  : 'Report edited'
+                              }
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/25 text-[#670626] text-[10px] font-mono font-bold"
+                            >
+                              <Pencil className="w-2.5 h-2.5 text-[#A83B4D]" />
+                              Edited ({r.editCount})
+                            </span>
+                          )}
                         </div>
                         <p className="text-[#670626] text-sm font-bold font-sans mt-1">{r.title}</p>
                         <p className="text-xs text-[#A83B4D] flex items-center gap-1 mt-0.5 truncate max-w-xs">
@@ -1292,9 +1428,9 @@ export const SubmittedReportsPage: FC = () => {
                           </span>
                           <div>{renderInvestigationDropdown(r, { portal: true, align: 'left' })}</div>
                           <div>{renderAiStatusPill(r)}</div>
-                          {r.closureApprovalMode && !r.isClosed && (
+                          {r.closureApprovalMode && !r.isClosed && !r.isRejected && (
                             <div className="text-[11px] text-[#A83B4D] font-bold">
-                              {r.closureApprovalMode === 'AWAITING_MANUAL_APPROVE'
+                              {isAwaitingManualClosureApproval(r.closureApprovalMode)
                                 ? 'Awaiting closure'
                                 : r.closureApprovalMode}
                             </div>
@@ -1388,6 +1524,16 @@ export const SubmittedReportsPage: FC = () => {
                               Close
                             </AdminButton>
                           )}
+                          {!r.isClosed && !r.isRejected && (
+                            <AdminButton
+                              variant="outline"
+                              size="xs"
+                              onClick={() => setEditingReport(toEditableReportItem(r))}
+                              icon={<Pencil className="w-3.5 h-3.5" />}
+                            >
+                              Edit Report
+                            </AdminButton>
+                          )}
                           <AdminButton
                             variant="ghost"
                             size="xs"
@@ -1417,7 +1563,7 @@ export const SubmittedReportsPage: FC = () => {
             const hasClosureEvidencePending =
               !r.isClosed &&
               !r.isRejected &&
-              ((r.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
+              (isAwaitingManualClosureApproval(r.closureApprovalMode) ||
                 statusBadge.label === 'Working Progress' ||
                 (r.status || '').toLowerCase() === 'inprogress');
             const colleagues = r.taggedColleagues || [];
@@ -1452,6 +1598,19 @@ export const SubmittedReportsPage: FC = () => {
                           {tok}
                         </span>
                       ))}
+                      {(r.editCount ?? 0) > 0 && (
+                        <span
+                          title={
+                            r.lastEditedAtUtc
+                              ? `Last edited ${formatDateTimeWithSecondsAmPm(r.lastEditedAtUtc)}`
+                              : 'Report edited'
+                          }
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/25 text-[#670626] text-[10px] font-mono font-bold"
+                        >
+                          <Pencil className="w-2.5 h-2.5 text-[#A83B4D]" />
+                          Edited ({r.editCount})
+                        </span>
+                      )}
                       <span
                         className={`px-2 py-0.5 rounded text-xs uppercase font-bold font-mono ${resolveSeverityBadgeClasses(
                           r.severity
@@ -1619,6 +1778,16 @@ export const SubmittedReportsPage: FC = () => {
                           Close
                         </AdminButton>
                       )}
+                      {!r.isClosed && !r.isRejected && (
+                        <AdminButton
+                          variant="outline"
+                          size="xs"
+                          onClick={() => setEditingReport(toEditableReportItem(r))}
+                          icon={<Pencil className="w-3 h-3" />}
+                        >
+                          Edit
+                        </AdminButton>
+                      )}
                   </div>
                 </div>
               </div>
@@ -1678,6 +1847,12 @@ export const SubmittedReportsPage: FC = () => {
                 <p className="text-base font-black text-[#670626] mt-1 break-words">
                   {formatIncidentStatusBadge(selectedReport.status, selectedReport.allocatedUnitCode, selectedReport.verifiedAt, selectedReport.closedAt).label}
                 </p>
+                {(selectedReport.editCount ?? 0) > 0 && (
+                  <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/25 text-[#670626] text-[10px] font-mono font-bold">
+                    <Pencil className="w-2.5 h-2.5 text-[#A83B4D]" />
+                    Edited ({selectedReport.editCount})
+                  </span>
+                )}
               </div>
               <div className={`${CLAY_WELL} p-3.5 min-w-0`}>
                 <span className="text-xs font-mono text-[#A83B4D] uppercase">Investigation</span>
@@ -1869,7 +2044,14 @@ export const SubmittedReportsPage: FC = () => {
             {selectedReport.closureSummary && (
               <div className={`${CLAY_WELL} p-3.5 space-y-1`}>
                 <span className="text-xs font-mono font-bold uppercase text-[#A83B4D]">
-                  Closure Summary {selectedReport.closureApprovalMode ? `(${selectedReport.closureApprovalMode})` : ''}
+                  Closure Summary{' '}
+                  {selectedReport.closureApprovalMode
+                    ? `(${
+                        isAwaitingManualClosureApproval(selectedReport.closureApprovalMode)
+                          ? 'Awaiting Admin Approval'
+                          : selectedReport.closureApprovalMode
+                      })`
+                    : ''}
                 </span>
                 <p className="text-xs text-[#670626]">{selectedReport.closureSummary}</p>
               </div>
@@ -1958,7 +2140,7 @@ export const SubmittedReportsPage: FC = () => {
               {!isNonIncidentReport(selectedReport) &&
                 !selectedReport.isClosed &&
                 !selectedReport.isRejected &&
-                ((selectedReport.closureApprovalMode || '').toUpperCase() === 'AWAITING_MANUAL_APPROVE' ||
+                (isAwaitingManualClosureApproval(selectedReport.closureApprovalMode) ||
                   (selectedReport.status || '').toLowerCase() === 'inprogress') && (
                   <AdminButton
                     variant="success"
@@ -1987,6 +2169,16 @@ export const SubmittedReportsPage: FC = () => {
                     Close
                   </AdminButton>
                 )}
+              {!selectedReport.isClosed && !selectedReport.isRejected && (
+                <AdminButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setEditingReport(toEditableReportItem(selectedReport))}
+                  icon={<Pencil className="w-3.5 h-3.5" />}
+                >
+                  Edit Report
+                </AdminButton>
+              )}
               <AdminButton variant="outline" size="sm" onClick={() => setIsDetailModalOpen(false)}>
                 Dismiss
               </AdminButton>
@@ -2006,6 +2198,13 @@ export const SubmittedReportsPage: FC = () => {
           title="Evidence Photos"
         />
       )}
+
+      <EditReportModal
+        isOpen={Boolean(editingReport)}
+        report={editingReport}
+        onClose={() => setEditingReport(null)}
+        onSaved={handleReportEdited}
+      />
     </div>
   );
 };

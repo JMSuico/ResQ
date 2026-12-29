@@ -388,4 +388,86 @@ public class ResponderMessagingTests
         Assert.Equal(1, commandAfterSecond.UnreadCount);
         Assert.Equal("Follow-up after cursor.", commandAfterSecond.LastMessagePreview);
     }
+
+    [Fact]
+    public async Task GetMessagesAsync_NormalizesUnspecifiedAndLocalBeforeCursorsToUtc()
+    {
+        await using var db = CreateInMemoryDb();
+        Guid fireId = Guid.NewGuid();
+        db.Users.Add(BuildUser(fireId, "fire.cursor@resqtrack.gov.ph", "FO1 Cursor", UserRole.Responder, ResponderUnitType.FIRE));
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+        var sent = await service.SendMessageAsync(fireId, new SendResponderMessageRequest("command:all", "Cursor check message"));
+
+        var unspecifiedCursor = DateTime.SpecifyKind(sent.CreatedAtUtc.AddMinutes(5), DateTimeKind.Unspecified);
+        var unspecifiedPage = await service.GetMessagesAsync(fireId, "command:all", unspecifiedCursor, 50);
+        Assert.Single(unspecifiedPage.Items);
+
+        var localCursor = sent.CreatedAtUtc.ToLocalTime().AddMinutes(5);
+        var localPage = await service.GetMessagesAsync(fireId, "command:all", localCursor, 50);
+        Assert.Single(localPage.Items);
+    }
+
+    [Fact]
+    public async Task SendMessageAsync_StripsCivilianUnverifiedAndUnknownTaggedUserIds()
+    {
+        await using var db = CreateInMemoryDb();
+        Guid senderId = Guid.NewGuid();
+        Guid validPeerId = Guid.NewGuid();
+        Guid civilianId = Guid.NewGuid();
+        Guid pendingResponderId = Guid.NewGuid();
+        Guid unknownId = Guid.NewGuid();
+
+        var pendingUser = BuildUser(pendingResponderId, "pending.fire@resqtrack.gov.ph", "Pending Fire", UserRole.Responder, ResponderUnitType.FIRE);
+        pendingUser.Status = AccountStatus.Pending;
+
+        db.Users.AddRange(
+            BuildUser(senderId, "fire.tag@resqtrack.gov.ph", "FO1 Tagger", UserRole.Responder, ResponderUnitType.FIRE),
+            BuildUser(validPeerId, "rhu.tag@resqtrack.gov.ph", "Medic Peer", UserRole.Responder, ResponderUnitType.RHU),
+            BuildUser(civilianId, "civ.tag@resqtrack.gov.ph", "Civilian Bystander", UserRole.Civilian, ResponderUnitType.None),
+            pendingUser);
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+        var sent = await service.SendMessageAsync(senderId, new SendResponderMessageRequest(
+            ChannelKey: "command:all",
+            Body: "Requesting medical stand-by.",
+            TaggedUserIds: [validPeerId, civilianId, pendingResponderId, unknownId]));
+
+        Assert.Single(sent.TaggedUserIds);
+        Assert.Equal(validPeerId, sent.TaggedUserIds[0]);
+    }
+
+    [Fact]
+    public async Task VerifiedOnlyEnforcement_ExcludesAndRejectsPendingAndSuspendedAccounts()
+    {
+        await using var db = CreateInMemoryDb();
+        Guid verifiedId = Guid.NewGuid();
+        Guid pendingId = Guid.NewGuid();
+        Guid suspendedId = Guid.NewGuid();
+
+        var pendingUser = BuildUser(pendingId, "pending.pnp@resqtrack.gov.ph", "Pending PNP", UserRole.Responder, ResponderUnitType.PNP);
+        pendingUser.Status = AccountStatus.Pending;
+        var suspendedUser = BuildUser(suspendedId, "suspended.fire@resqtrack.gov.ph", "Suspended Fire", UserRole.Responder, ResponderUnitType.FIRE);
+        suspendedUser.Status = AccountStatus.Suspended;
+
+        db.Users.AddRange(
+            BuildUser(verifiedId, "verified.rhu@resqtrack.gov.ph", "Verified RHU", UserRole.Responder, ResponderUnitType.RHU),
+            pendingUser,
+            suspendedUser);
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+
+        var verifiedChannels = await service.GetChannelsAsync(verifiedId);
+        Assert.DoesNotContain(verifiedChannels, c => c.ParticipantUserId == pendingId || c.ParticipantUserId == suspendedId);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.GetChannelsAsync(pendingId));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.GetChannelsAsync(suspendedId));
+
+        string dmToPending = MessageChannelKeyHelper.BuildDirectChannelKey(verifiedId, pendingId);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            service.SendMessageAsync(verifiedId, new SendResponderMessageRequest(dmToPending, "Should fail")));
+    }
 }

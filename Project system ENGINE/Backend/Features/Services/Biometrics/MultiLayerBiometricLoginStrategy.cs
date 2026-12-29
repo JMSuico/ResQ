@@ -1056,7 +1056,7 @@ public class MultiLayerBiometricLoginStrategy(
         User targetUser,
         CancellationToken ct)
     {
-        string? safePath = ResolveSafeFaceCapturePath(targetUser.FaceCapturePath);
+        string? safePath = await ResolveSafeFaceCapturePathAsync(targetUser.FaceCapturePath, ct);
         if (safePath == null)
         {
             return null;
@@ -1064,23 +1064,12 @@ public class MultiLayerBiometricLoginStrategy(
 
         try
         {
-            var fileInfo = new FileInfo(safePath);
-            if (!fileInfo.Exists ||
-                fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
-                fileInfo.Length <= 0 ||
-                fileInfo.Length > MaxEncryptedFallbackDiskBytes)
-            {
-                return null;
-            }
-
-            byte[] rawBytes = await File.ReadAllBytesAsync(safePath, ct);
             byte[] imageBytes;
 
-            if (IsEncryptedCapturePayload(rawBytes))
+            if (SupabaseCaptureStorageStrategy.IsSupabaseCaptureUri(safePath))
             {
                 var (decryptedBytes, _) = await CaptureStorageHelper.ReadCaptureFileAsync(safePath, ct);
-                if (rawBytes.Length > 200 &&
-                    decryptedBytes.AsSpan().SequenceEqual(CaptureStorageHelper.GenerateSyntheticFallbackPng()))
+                if (decryptedBytes.AsSpan().SequenceEqual(CaptureStorageHelper.GenerateSyntheticFallbackPng()))
                 {
                     return null;
                 }
@@ -1089,7 +1078,31 @@ public class MultiLayerBiometricLoginStrategy(
             }
             else
             {
-                imageBytes = rawBytes;
+                var fileInfo = new FileInfo(safePath);
+                if (!fileInfo.Exists ||
+                    fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                    fileInfo.Length <= 0 ||
+                    fileInfo.Length > MaxEncryptedFallbackDiskBytes)
+                {
+                    return null;
+                }
+
+                byte[] rawBytes = await File.ReadAllBytesAsync(safePath, ct);
+                if (IsEncryptedCapturePayload(rawBytes))
+                {
+                    var (decryptedBytes, _) = await CaptureStorageHelper.ReadCaptureFileAsync(safePath, ct);
+                    if (rawBytes.Length > 200 &&
+                        decryptedBytes.AsSpan().SequenceEqual(CaptureStorageHelper.GenerateSyntheticFallbackPng()))
+                    {
+                        return null;
+                    }
+
+                    imageBytes = decryptedBytes;
+                }
+                else
+                {
+                    imageBytes = rawBytes;
+                }
             }
 
             if (imageBytes.Length == 0 || imageBytes.Length > MaxFallbackFaceCaptureBytes)
@@ -1127,7 +1140,7 @@ public class MultiLayerBiometricLoginStrategy(
         }
     }
 
-    private static string? ResolveSafeFaceCapturePath(string? rawFaceCapturePath)
+    private static async Task<string?> ResolveSafeFaceCapturePathAsync(string? rawFaceCapturePath, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(rawFaceCapturePath) || rawFaceCapturePath.IndexOf('\0') >= 0)
         {
@@ -1135,6 +1148,11 @@ public class MultiLayerBiometricLoginStrategy(
         }
 
         string trimmed = rawFaceCapturePath.Trim();
+        if (SupabaseCaptureStorageStrategy.IsSupabaseCaptureUri(trimmed))
+        {
+            return await CaptureStorageHelper.CaptureExistsAsync(trimmed, ct) ? trimmed : null;
+        }
+
         if (trimmed.Contains("://", StringComparison.Ordinal) ||
             trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
         {
@@ -1170,7 +1188,7 @@ public class MultiLayerBiometricLoginStrategy(
                 continue;
             }
 
-            if (CaptureStorageHelper.IsPathWithinAllowedRoots(fullPath) && File.Exists(fullPath))
+            if (await CaptureStorageHelper.CaptureExistsAsync(fullPath, ct))
             {
                 return fullPath;
             }

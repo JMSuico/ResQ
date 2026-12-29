@@ -13,8 +13,50 @@ export interface PoliceBlotterModalProps {
   onClose: () => void;
   reportId?: string;
   defaultLocation?: string;
+  defaultOfficerName?: string;
+  defaultBadgeNumber?: string;
   onSuccess?: (blotter: PoliceBlotterEntry) => void;
 }
+
+interface StoredOfficerSession {
+  fullName?: string;
+  displayName?: string;
+  rankOrTitle?: string;
+  employeeOrResidentId?: string;
+  employeeId?: string;
+}
+
+const resolveOfficerDefaults = (
+  propOfficerName?: string,
+  propBadgeNumber?: string
+): { officerName: string; badgeNumber: string } => {
+  if (propOfficerName || propBadgeNumber) {
+    return {
+      officerName: propOfficerName?.trim() || '',
+      badgeNumber: propBadgeNumber?.trim() || ''
+    };
+  }
+  if (typeof window === 'undefined') {
+    return { officerName: '', badgeNumber: '' };
+  }
+  try {
+    const port = window.location.port || '1997';
+    const rawSession =
+      window.sessionStorage.getItem('resqtrack_session') ||
+      window.sessionStorage.getItem('resqtrack_user') ||
+      window.localStorage.getItem('resqtrack_session_pnp') ||
+      window.localStorage.getItem('resqtrack_user_pnp') ||
+      window.localStorage.getItem(`resqtrack_session_${port}`) ||
+      window.localStorage.getItem(`resqtrack_user_${port}`);
+    if (!rawSession) return { officerName: '', badgeNumber: '' };
+    const parsed = JSON.parse(rawSession) as StoredOfficerSession;
+    const name = (parsed.fullName || parsed.displayName || '').trim();
+    const badge = (parsed.employeeOrResidentId || parsed.employeeId || '').trim();
+    return { officerName: name, badgeNumber: badge };
+  } catch {
+    return { officerName: '', badgeNumber: '' };
+  }
+};
 
 const CLASSIFICATIONS = [
   'Reckless Imprudence Resulting to Physical Injuries / Damage to Property',
@@ -31,8 +73,11 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
   onClose,
   reportId,
   defaultLocation = 'Katipunan, Zamboanga del Norte',
+  defaultOfficerName,
+  defaultBadgeNumber,
   onSuccess
 }) => {
+  const initialOfficer = resolveOfficerDefaults(defaultOfficerName, defaultBadgeNumber);
   const [classification, setClassification] = useState(CLASSIFICATIONS[0]);
   const [complainantName, setComplainantName] = useState('');
   const [complainantContact, setComplainantContact] = useState('');
@@ -43,19 +88,30 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
   const [witnesses, setWitnesses] = useState('');
   const [narrativeStatement, setNarrativeStatement] = useState('');
   const [location, setLocation] = useState(defaultLocation);
-  const [officerName, setOfficerName] = useState('P/Cpl. R. Dela Cruz');
-  const [badgeNumber, setBadgeNumber] = useState('PNP-8841');
+  const [officerName, setOfficerName] = useState(initialOfficer.officerName);
+  const [badgeNumber, setBadgeNumber] = useState(initialOfficer.badgeNumber);
   const [station, setStation] = useState('Katipunan Municipal Police Station');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
-      setLocation(defaultLocation);
+      const officerDefaults = resolveOfficerDefaults(defaultOfficerName, defaultBadgeNumber);
+      setClassification(CLASSIFICATIONS[0]);
+      setComplainantName('');
+      setComplainantContact('');
+      setComplainantAddress('');
+      setSuspectName('Unidentified / At Large');
+      setSuspectDescription('');
+      setWitnesses('');
       setIsSuspectEscaping(false);
+      setNarrativeStatement('');
+      setLocation(defaultLocation);
+      setOfficerName(officerDefaults.officerName);
+      setBadgeNumber(officerDefaults.badgeNumber);
       setErrorMessage(null);
     }
-  }, [isOpen, defaultLocation, reportId]);
+  }, [isOpen, defaultLocation, reportId, defaultOfficerName, defaultBadgeNumber]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,11 +171,13 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
 
         {/* Classification */}
         <div>
-          <label className="block text-sm font-bold text-[#670626] mb-1 flex items-center gap-1.5">
+          <label htmlFor="blotter-classification" className="block text-sm font-bold text-[#670626] mb-1 flex items-center gap-1.5">
             <Shield className="w-4 h-4 text-[#A83B4D]" />
             <span>Classification</span>
           </label>
           <select
+            id="blotter-classification"
+            name="classification"
             value={classification}
             onChange={e => setClassification(e.target.value)}
             className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] text-sm focus:outline-none focus:border-[#670626]"
@@ -137,6 +195,9 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               Complainant
             </span>
             <input
+              id="blotter-complainant-name"
+              name="complainantName"
+              aria-label="Complainant Full Name"
               type="text"
               required
               value={complainantName}
@@ -145,6 +206,9 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] placeholder-[#9B727D] text-sm focus:outline-none focus:border-[#670626]"
             />
             <input
+              id="blotter-complainant-contact"
+              name="complainantContact"
+              aria-label="Complainant Digital Contact or Barangay Reference"
               type="text"
               value={complainantContact}
               onChange={e => setComplainantContact(e.target.value)}
@@ -152,6 +216,9 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] placeholder-[#9B727D] text-sm focus:outline-none focus:border-[#670626]"
             />
             <input
+              id="blotter-complainant-address"
+              name="complainantAddress"
+              aria-label="Complainant Address"
               type="text"
               value={complainantAddress}
               onChange={e => setComplainantAddress(e.target.value)}
@@ -165,6 +232,9 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               Suspect Info
             </span>
             <input
+              id="blotter-suspect-name"
+              name="suspectName"
+              aria-label="Suspect Name"
               type="text"
               value={suspectName}
               onChange={e => setSuspectName(e.target.value)}
@@ -172,6 +242,9 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] placeholder-[#9B727D] text-sm focus:outline-none focus:border-[#670626]"
             />
             <input
+              id="blotter-suspect-description"
+              name="suspectDescription"
+              aria-label="Suspect Description or Vehicle"
               type="text"
               value={suspectDescription}
               onChange={e => setSuspectDescription(e.target.value)}
@@ -179,14 +252,19 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
               className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] placeholder-[#9B727D] text-sm focus:outline-none focus:border-[#670626]"
             />
             <input
+              id="blotter-witnesses"
+              name="witnesses"
+              aria-label="Witnesses"
               type="text"
               value={witnesses}
               onChange={e => setWitnesses(e.target.value)}
               placeholder="Witnesses (Optional)"
               className="w-full px-3 py-2 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl text-[#3B1722] placeholder-[#9B727D] text-sm focus:outline-none focus:border-[#670626]"
             />
-            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+            <label htmlFor="blotter-suspect-escaping" className="flex items-start gap-2 pt-1 cursor-pointer select-none">
               <input
+                id="blotter-suspect-escaping"
+                name="isSuspectEscaping"
                 type="checkbox"
                 checked={isSuspectEscaping}
                 onChange={e => setIsSuspectEscaping(e.target.checked)}
@@ -202,8 +280,10 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
         {/* Location & Narrative */}
         <div className="space-y-2.5">
           <div>
-            <label className="block text-sm font-bold text-[#670626] mb-1">Location</label>
+            <label htmlFor="blotter-location" className="block text-sm font-bold text-[#670626] mb-1">Location</label>
             <input
+              id="blotter-location"
+              name="location"
               type="text"
               required
               value={location}
@@ -212,8 +292,10 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
             />
           </div>
           <div>
-            <label className="block text-sm font-bold text-[#670626] mb-1">Incident Narrative</label>
+            <label htmlFor="blotter-narrative" className="block text-sm font-bold text-[#670626] mb-1">Incident Narrative</label>
             <textarea
+              id="blotter-narrative"
+              name="narrativeStatement"
               rows={4}
               required
               value={narrativeStatement}
@@ -227,8 +309,10 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
         {/* Investigating Officers */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label className="block text-sm font-bold text-[#670626] mb-1">Investigating Officer</label>
+            <label htmlFor="blotter-officer-name" className="block text-sm font-bold text-[#670626] mb-1">Investigating Officer</label>
             <input
+              id="blotter-officer-name"
+              name="officerName"
               type="text"
               required
               value={officerName}
@@ -237,8 +321,10 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
             />
           </div>
           <div>
-            <label className="block text-sm font-bold text-[#670626] mb-1">Badge Number</label>
+            <label htmlFor="blotter-badge-number" className="block text-sm font-bold text-[#670626] mb-1">Badge Number</label>
             <input
+              id="blotter-badge-number"
+              name="badgeNumber"
               type="text"
               required
               value={badgeNumber}
@@ -247,8 +333,10 @@ export const PoliceBlotterModal: FC<PoliceBlotterModalProps> = ({
             />
           </div>
           <div>
-            <label className="block text-sm font-bold text-[#670626] mb-1">Station Jurisdiction</label>
+            <label htmlFor="blotter-station" className="block text-sm font-bold text-[#670626] mb-1">Station Jurisdiction</label>
             <input
+              id="blotter-station"
+              name="station"
               type="text"
               required
               value={station}

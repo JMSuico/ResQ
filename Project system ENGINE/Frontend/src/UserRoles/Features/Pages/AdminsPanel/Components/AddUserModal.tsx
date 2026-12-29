@@ -34,6 +34,7 @@ import {
 } from '../Shared/adminCommandHelpers';
 
 const MIN_PASSWORD_LENGTH = 12;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const STEP_ZERO = 0;
 const STEP_OFFSET = 1;
 
@@ -176,7 +177,14 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
       return;
     }
 
-    if (!formData.email.trim()) {
+    if (!formData.province.trim() || !formData.cityOrMunicipality.trim()) {
+      setActiveTab('address');
+      setErrorText('Province and Municipality are mandatory.');
+      return;
+    }
+
+    const trimmedEmail = formData.email.trim();
+    if (!trimmedEmail || !EMAIL_REGEX.test(trimmedEmail)) {
       setActiveTab('account');
       setErrorText('Valid email address is required for user account setup.');
       return;
@@ -318,8 +326,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
         {activeTab === 'personal' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className={labelClass}>First Name *</label>
+              <label htmlFor="add-user-firstName" className={labelClass}>First Name *</label>
               <input
+                id="add-user-firstName"
+                name="firstName"
                 type="text"
                 required
                 value={formData.firstName}
@@ -329,8 +339,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Middle Name</label>
+              <label htmlFor="add-user-middleName" className={labelClass}>Middle Name</label>
               <input
+                id="add-user-middleName"
+                name="middleName"
                 type="text"
                 value={formData.middleName}
                 onChange={(e) => handleChange('middleName', e.target.value)}
@@ -339,8 +351,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Surname *</label>
+              <label htmlFor="add-user-surname" className={labelClass}>Surname *</label>
               <input
+                id="add-user-surname"
+                name="surname"
                 type="text"
                 required
                 value={formData.surname}
@@ -350,8 +364,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Suffix</label>
+              <label htmlFor="add-user-suffix" className={labelClass}>Suffix</label>
               <input
+                id="add-user-suffix"
+                name="suffix"
                 type="text"
                 value={formData.suffix}
                 onChange={(e) => handleChange('suffix', e.target.value)}
@@ -360,8 +376,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Date of Birth</label>
+              <label htmlFor="add-user-dateOfBirth" className={labelClass}>Date of Birth</label>
               <input
+                id="add-user-dateOfBirth"
+                name="dateOfBirth"
                 type="date"
                 value={formData.dateOfBirth}
                 onChange={(e) => handleChange('dateOfBirth', e.target.value)}
@@ -370,16 +388,16 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className={labelClass}>Sex</label>
-                <select value={formData.sex} onChange={(e) => handleChange('sex', e.target.value)} className={CLAY_SELECT}>
+                <label htmlFor="add-user-sex" className={labelClass}>Sex</label>
+                <select id="add-user-sex" name="sex" value={formData.sex} onChange={(e) => handleChange('sex', e.target.value)} className={CLAY_SELECT}>
                   <option value="Male">Male</option>
                   <option value="Female">Female</option>
                   <option value="Other">Other</option>
                 </select>
               </div>
               <div>
-                <label className={labelClass}>Blood Type</label>
-                <select value={formData.bloodType} onChange={(e) => handleChange('bloodType', e.target.value)} className={CLAY_SELECT}>
+                <label htmlFor="add-user-bloodType" className={labelClass}>Blood Type</label>
+                <select id="add-user-bloodType" name="bloodType" value={formData.bloodType} onChange={(e) => handleChange('bloodType', e.target.value)} className={CLAY_SELECT}>
                   {['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'].map((b) => (
                     <option key={b} value={b}>{b}</option>
                   ))}
@@ -387,8 +405,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               </div>
             </div>
             <div>
-              <label className={labelClass}>Contact Phone Number</label>
+              <label htmlFor="add-user-phoneNumber" className={labelClass}>Contact Phone Number</label>
               <input
+                id="add-user-phoneNumber"
+                name="phoneNumber"
                 type="text"
                 value={formData.phoneNumber}
                 onChange={(e) => handleChange('phoneNumber', e.target.value)}
@@ -397,8 +417,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Resident / Employee ID</label>
+              <label htmlFor="add-user-employeeOrResidentId" className={labelClass}>Resident / Employee ID</label>
               <input
+                id="add-user-employeeOrResidentId"
+                name="employeeOrResidentId"
                 type="text"
                 value={formData.employeeOrResidentId}
                 onChange={(e) => handleChange('employeeOrResidentId', e.target.value)}
@@ -414,8 +436,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               </h4>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
-                  <label className={labelClass}>Contact Person</label>
+                  <label htmlFor="add-user-emergencyContactName" className={labelClass}>Contact Person</label>
                   <input
+                    id="add-user-emergencyContactName"
+                    name="emergencyContactName"
                     type="text"
                     value={formData.emergencyContactName}
                     onChange={(e) => handleChange('emergencyContactName', e.target.value)}
@@ -424,8 +448,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className={labelClass}>Contact Phone</label>
+                  <label htmlFor="add-user-emergencyContactPhone" className={labelClass}>Contact Phone</label>
                   <input
+                    id="add-user-emergencyContactPhone"
+                    name="emergencyContactPhone"
                     type="text"
                     value={formData.emergencyContactPhone}
                     onChange={(e) => handleChange('emergencyContactPhone', e.target.value)}
@@ -434,8 +460,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className={labelClass}>Relationship</label>
+                  <label htmlFor="add-user-emergencyContactRelationship" className={labelClass}>Relationship</label>
                   <select
+                    id="add-user-emergencyContactRelationship"
+                    name="emergencyContactRelationship"
                     value={formData.emergencyContactRelationship}
                     onChange={(e) => handleChange('emergencyContactRelationship', e.target.value)}
                     className={CLAY_SELECT}
@@ -454,8 +482,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
         {activeTab === 'address' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className={labelClass}>Province *</label>
+              <label htmlFor="add-user-province" className={labelClass}>Province *</label>
               <input
+                id="add-user-province"
+                name="province"
                 type="text"
                 required
                 value={formData.province}
@@ -464,8 +494,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Municipality *</label>
+              <label htmlFor="add-user-cityOrMunicipality" className={labelClass}>Municipality *</label>
               <input
+                id="add-user-cityOrMunicipality"
+                name="cityOrMunicipality"
                 type="text"
                 required
                 value={formData.cityOrMunicipality}
@@ -475,8 +507,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Barangay Sector (Katipunan 7109) *</label>
+              <label htmlFor="add-user-barangay" className={labelClass}>Barangay Sector (Katipunan 7109) *</label>
               <select
+                id="add-user-barangay"
+                name="barangay"
                 value={formData.barangay}
                 onChange={(e) => handleChange('barangay', e.target.value)}
                 className={CLAY_SELECT}
@@ -487,8 +521,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               </select>
             </div>
             <div>
-              <label className={labelClass}>Street / Purok / Sitio</label>
+              <label htmlFor="add-user-streetOrPurok" className={labelClass}>Street / Purok / Sitio</label>
               <input
+                id="add-user-streetOrPurok"
+                name="streetOrPurok"
                 type="text"
                 value={formData.streetOrPurok}
                 onChange={(e) => handleChange('streetOrPurok', e.target.value)}
@@ -510,8 +546,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
         {activeTab === 'role' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className={labelClass}>System Access Role *</label>
-              <select value={formData.role} onChange={(e) => handleChange('role', e.target.value)} className={CLAY_SELECT}>
+              <label htmlFor="add-user-role" className={labelClass}>System Access Role *</label>
+              <select id="add-user-role" name="role" value={formData.role} onChange={(e) => handleChange('role', e.target.value)} className={CLAY_SELECT}>
                 <option value="Civilian">Civilian (Resident / Community)</option>
                 <option value="Responder">Responder (First Responder / Tactical Unit)</option>
                 <option value="LDRRMO_Admin">LDRRMO Admin (Executive & Operations)</option>
@@ -520,8 +556,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
 
             {formData.role === 'Responder' ? (
               <div>
-                <label className={labelClass}>Tactical Unit Agency *</label>
-                <select value={formData.unit} onChange={(e) => handleChange('unit', e.target.value)} className={CLAY_SELECT}>
+                <label htmlFor="add-user-unit" className={labelClass}>Tactical Unit Agency *</label>
+                <select id="add-user-unit" name="unit" value={formData.unit} onChange={(e) => handleChange('unit', e.target.value)} className={CLAY_SELECT}>
                   <option value="RHU">RHU (Rural Health Unit & Medical Response)</option>
                   <option value="FIRE">FIRE (Bureau of Fire Protection - BFP)</option>
                   <option value="PNP">PNP (Philippine National Police)</option>
@@ -529,14 +565,16 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               </div>
             ) : (
               <div>
-                <label className={labelClass}>Unit Allocation</label>
-                <input type="text" disabled value="None (Standard Community / Command)" className={CLAY_INPUT} />
+                <label htmlFor="add-user-unitAllocation" className={labelClass}>Unit Allocation</label>
+                <input id="add-user-unitAllocation" name="unitAllocation" type="text" disabled value="None (Standard Community / Command)" className={CLAY_INPUT} />
               </div>
             )}
 
             <div>
-              <label className={labelClass}>Station / Department / Barangay</label>
+              <label htmlFor="add-user-departmentOrBarangay" className={labelClass}>Station / Department / Barangay</label>
               <input
+                id="add-user-departmentOrBarangay"
+                name="departmentOrBarangay"
                 type="text"
                 value={formData.departmentOrBarangay}
                 onChange={(e) => handleChange('departmentOrBarangay', e.target.value)}
@@ -545,8 +583,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Official Rank or Operational Title</label>
+              <label htmlFor="add-user-rankOrTitle" className={labelClass}>Official Rank or Operational Title</label>
               <input
+                id="add-user-rankOrTitle"
+                name="rankOrTitle"
                 type="text"
                 value={formData.rankOrTitle}
                 onChange={(e) => handleChange('rankOrTitle', e.target.value)}
@@ -568,8 +608,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   <div>
-                    <label className={labelClass}>Government ID Type</label>
-                    <select value={formData.governmentIdType} onChange={(e) => handleChange('governmentIdType', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-governmentIdType" className={labelClass}>Government ID Type</label>
+                    <select id="add-user-governmentIdType" name="governmentIdType" value={formData.governmentIdType} onChange={(e) => handleChange('governmentIdType', e.target.value)} className={CLAY_SELECT}>
                       <option value="PhilSys National ID">PhilSys National ID</option>
                       <option value="UMID">UMID</option>
                       <option value="Driver's License">Driver's License (LTO)</option>
@@ -581,8 +621,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>Government ID Number</label>
+                    <label htmlFor="add-user-governmentIdNumber" className={labelClass}>Government ID Number</label>
                     <input
+                      id="add-user-governmentIdNumber"
+                      name="governmentIdNumber"
                       type="text"
                       value={formData.governmentIdNumber}
                       onChange={(e) => handleChange('governmentIdNumber', e.target.value)}
@@ -591,8 +633,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className={labelClass}>Residency Category</label>
-                    <select value={formData.residencyCategory} onChange={(e) => handleChange('residencyCategory', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-residencyCategory" className={labelClass}>Residency Category</label>
+                    <select id="add-user-residencyCategory" name="residencyCategory" value={formData.residencyCategory} onChange={(e) => handleChange('residencyCategory', e.target.value)} className={CLAY_SELECT}>
                       <option value="Permanent">Permanent Resident</option>
                       <option value="Transient">Transient / Temporary</option>
                       <option value="Student">Student / Boarder</option>
@@ -600,8 +642,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>Vulnerability Flags</label>
-                    <select value={formData.vulnerabilityFlags} onChange={(e) => handleChange('vulnerabilityFlags', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-vulnerabilityFlags" className={labelClass}>Vulnerability Flags</label>
+                    <select id="add-user-vulnerabilityFlags" name="vulnerabilityFlags" value={formData.vulnerabilityFlags} onChange={(e) => handleChange('vulnerabilityFlags', e.target.value)} className={CLAY_SELECT}>
                       <option value="None">None</option>
                       <option value="Senior Citizen">Senior Citizen (60+)</option>
                       <option value="PWD">Persons with Disability (PWD)</option>
@@ -622,12 +664,12 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   <div>
-                    <label className={labelClass}>PRC Medical License Number</label>
-                    <input type="text" value={formData.medicalLicenseNumber} onChange={(e) => handleChange('medicalLicenseNumber', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-medicalLicenseNumber" className={labelClass}>PRC Medical License Number</label>
+                    <input id="add-user-medicalLicenseNumber" name="medicalLicenseNumber" type="text" value={formData.medicalLicenseNumber} onChange={(e) => handleChange('medicalLicenseNumber', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div>
-                    <label className={labelClass}>Medical Cadre</label>
-                    <select value={formData.medicalCadre} onChange={(e) => handleChange('medicalCadre', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-medicalCadre" className={labelClass}>Medical Cadre</label>
+                    <select id="add-user-medicalCadre" name="medicalCadre" value={formData.medicalCadre} onChange={(e) => handleChange('medicalCadre', e.target.value)} className={CLAY_SELECT}>
                       <option value="Physician">Physician</option>
                       <option value="Registered Nurse">Registered Nurse</option>
                       <option value="Paramedic">Paramedic</option>
@@ -635,8 +677,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>Health Station</label>
+                    <label htmlFor="add-user-stationHealthCenter" className={labelClass}>Health Station</label>
                     <input
+                      id="add-user-stationHealthCenter"
+                      name="stationHealthCenter"
                       type="text"
                       value={formData.stationHealthCenter}
                       onChange={(e) => handleChange('stationHealthCenter', e.target.value)}
@@ -645,12 +689,14 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className={labelClass}>Ambulance Call Sign</label>
-                    <input type="text" value={formData.ambulanceCallSign} onChange={(e) => handleChange('ambulanceCallSign', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-ambulanceCallSign" className={labelClass}>Ambulance Call Sign</label>
+                    <input id="add-user-ambulanceCallSign" name="ambulanceCallSign" type="text" value={formData.ambulanceCallSign} onChange={(e) => handleChange('ambulanceCallSign', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div className="md:col-span-2">
-                    <label className={labelClass}>Medical Certifications</label>
+                    <label htmlFor="add-user-medicalCertifications" className={labelClass}>Medical Certifications</label>
                     <input
+                      id="add-user-medicalCertifications"
+                      name="medicalCertifications"
                       type="text"
                       value={formData.medicalCertifications}
                       onChange={(e) => handleChange('medicalCertifications', e.target.value)}
@@ -670,8 +716,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   <div>
-                    <label className={labelClass}>BFP Rank</label>
-                    <select value={formData.firefighterRank} onChange={(e) => handleChange('firefighterRank', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-firefighterRank" className={labelClass}>BFP Rank</label>
+                    <select id="add-user-firefighterRank" name="firefighterRank" value={formData.firefighterRank} onChange={(e) => handleChange('firefighterRank', e.target.value)} className={CLAY_SELECT}>
                       <option value="Fire Officer 1 (FO1)">FO1</option>
                       <option value="Fire Officer 2 (FO2)">FO2</option>
                       <option value="Fire Officer 3 (FO3)">FO3</option>
@@ -680,12 +726,14 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>BFP Badge Number</label>
-                    <input type="text" value={formData.bfpBadgeNumber} onChange={(e) => handleChange('bfpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-bfpBadgeNumber" className={labelClass}>BFP Badge Number</label>
+                    <input id="add-user-bfpBadgeNumber" name="bfpBadgeNumber" type="text" value={formData.bfpBadgeNumber} onChange={(e) => handleChange('bfpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div>
-                    <label className={labelClass}>Assigned Fire Station</label>
+                    <label htmlFor="add-user-fireStation" className={labelClass}>Assigned Fire Station</label>
                     <input
+                      id="add-user-fireStation"
+                      name="fireStation"
                       type="text"
                       value={formData.fireStation}
                       onChange={(e) => handleChange('fireStation', e.target.value)}
@@ -694,12 +742,14 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className={labelClass}>Apparatus Call Sign</label>
-                    <input type="text" value={formData.apparatusCallSign} onChange={(e) => handleChange('apparatusCallSign', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-apparatusCallSign" className={labelClass}>Apparatus Call Sign</label>
+                    <input id="add-user-apparatusCallSign" name="apparatusCallSign" type="text" value={formData.apparatusCallSign} onChange={(e) => handleChange('apparatusCallSign', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div className="md:col-span-2">
-                    <label className={labelClass}>Fire Specialization</label>
+                    <label htmlFor="add-user-fireSpecialization" className={labelClass}>Fire Specialization</label>
                     <input
+                      id="add-user-fireSpecialization"
+                      name="fireSpecialization"
                       type="text"
                       value={formData.fireSpecialization}
                       onChange={(e) => handleChange('fireSpecialization', e.target.value)}
@@ -719,8 +769,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   <div>
-                    <label className={labelClass}>PNP Police Rank</label>
-                    <select value={formData.policeRank} onChange={(e) => handleChange('policeRank', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-policeRank" className={labelClass}>PNP Police Rank</label>
+                    <select id="add-user-policeRank" name="policeRank" value={formData.policeRank} onChange={(e) => handleChange('policeRank', e.target.value)} className={CLAY_SELECT}>
                       <option value="Patrolman">Patrolman / Patrolwoman</option>
                       <option value="Police Corporal (PCpl)">PCpl</option>
                       <option value="Police Staff Sergeant (PSSg)">PSSg</option>
@@ -729,12 +779,14 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>PNP Badge Number</label>
-                    <input type="text" value={formData.pnpBadgeNumber} onChange={(e) => handleChange('pnpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-pnpBadgeNumber" className={labelClass}>PNP Badge Number</label>
+                    <input id="add-user-pnpBadgeNumber" name="pnpBadgeNumber" type="text" value={formData.pnpBadgeNumber} onChange={(e) => handleChange('pnpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div>
-                    <label className={labelClass}>Police Station</label>
+                    <label htmlFor="add-user-precinctOrStation" className={labelClass}>Police Station</label>
                     <input
+                      id="add-user-precinctOrStation"
+                      name="precinctOrStation"
                       type="text"
                       value={formData.precinctOrStation}
                       onChange={(e) => handleChange('precinctOrStation', e.target.value)}
@@ -743,12 +795,14 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className={labelClass}>Assignment / Sector</label>
-                    <input type="text" value={formData.policeAssignment} onChange={(e) => handleChange('policeAssignment', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-policeAssignment" className={labelClass}>Assignment / Sector</label>
+                    <input id="add-user-policeAssignment" name="policeAssignment" type="text" value={formData.policeAssignment} onChange={(e) => handleChange('policeAssignment', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div className="md:col-span-2">
-                    <label className={labelClass}>Sidearm Serial</label>
+                    <label htmlFor="add-user-sidearmSerial" className={labelClass}>Sidearm Serial</label>
                     <input
+                      id="add-user-sidearmSerial"
+                      name="sidearmSerial"
                       type="text"
                       value={formData.sidearmSerial}
                       onChange={(e) => handleChange('sidearmSerial', e.target.value)}
@@ -768,16 +822,16 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   <div>
-                    <label className={labelClass}>LGU Plantilla Number</label>
-                    <input type="text" value={formData.plantillaNumber} onChange={(e) => handleChange('plantillaNumber', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-plantillaNumber" className={labelClass}>LGU Plantilla Number</label>
+                    <input id="add-user-plantillaNumber" name="plantillaNumber" type="text" value={formData.plantillaNumber} onChange={(e) => handleChange('plantillaNumber', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div>
-                    <label className={labelClass}>Executive Designation</label>
-                    <input type="text" value={formData.executiveDesignation} onChange={(e) => handleChange('executiveDesignation', e.target.value)} className={CLAY_INPUT} />
+                    <label htmlFor="add-user-executiveDesignation" className={labelClass}>Executive Designation</label>
+                    <input id="add-user-executiveDesignation" name="executiveDesignation" type="text" value={formData.executiveDesignation} onChange={(e) => handleChange('executiveDesignation', e.target.value)} className={CLAY_INPUT} />
                   </div>
                   <div className="md:col-span-2">
-                    <label className={labelClass}>Clearance Level</label>
-                    <select value={formData.clearanceLevel} onChange={(e) => handleChange('clearanceLevel', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="add-user-clearanceLevel" className={labelClass}>Clearance Level</label>
+                    <select id="add-user-clearanceLevel" name="clearanceLevel" value={formData.clearanceLevel} onChange={(e) => handleChange('clearanceLevel', e.target.value)} className={CLAY_SELECT}>
                       <option value="Level 1 - Tactical Support">Level 1 - Tactical Support</option>
                       <option value="Level 2 - Tactical Operations">Level 2 - Tactical Operations</option>
                       <option value="Level 3 - Executive Command">Level 3 - Executive Command</option>
@@ -793,8 +847,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
         {activeTab === 'account' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className={labelClass}>Official Email Address *</label>
+              <label htmlFor="add-user-email" className={labelClass}>Official Email Address *</label>
               <input
+                id="add-user-email"
+                name="email"
                 type="email"
                 required
                 value={formData.email}
@@ -804,8 +860,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
               />
             </div>
             <div>
-              <label className={labelClass}>Initial Password *</label>
+              <label htmlFor="add-user-password" className={labelClass}>Initial Password *</label>
               <input
+                id="add-user-password"
+                name="password"
                 type="password"
                 required
                 minLength={MIN_PASSWORD_LENGTH}

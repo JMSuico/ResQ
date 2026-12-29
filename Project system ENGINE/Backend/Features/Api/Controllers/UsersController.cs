@@ -117,7 +117,7 @@ public class UsersController(
         string? path = await governanceService.GetUserCapturePathAsync(id, kind, ct);
         if (string.IsNullOrWhiteSpace(path) ||
             !CaptureStorageHelper.IsPathWithinAllowedRoots(path) ||
-            !System.IO.File.Exists(path))
+            !await CaptureStorageHelper.CaptureExistsAsync(path, ct))
         {
             return NotFound(new { message = "Capture file not found." });
         }
@@ -130,7 +130,7 @@ public class UsersController(
         string? path = await governanceService.GetUserAvatarCapturePathAsync(id, ct);
         if (string.IsNullOrWhiteSpace(path) ||
             !CaptureStorageHelper.IsPathWithinAllowedRoots(path) ||
-            !System.IO.File.Exists(path))
+            !await CaptureStorageHelper.CaptureExistsAsync(path, ct))
         {
             return NotFound(new { message = "Avatar file not found." });
         }

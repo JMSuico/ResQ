@@ -18,12 +18,15 @@ public static class SessionCookieHelper
     public static string HashSessionToken(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 
+    public static bool IsCrossSiteCookieEnabled(bool isHttps) =>
+        isHttps && string.Equals(Environment.GetEnvironmentVariable("COOKIE_CROSS_SITE"), "true", StringComparison.OrdinalIgnoreCase);
+
     public static void AppendSessionCookie(HttpResponse response, string rawToken, DateTime expiresAt, bool isHttps = false) =>
         response.Cookies.Append(CookieName, rawToken, new CookieOptions
         {
             HttpOnly = true,
-            Secure = isHttps,
-            SameSite = SameSiteMode.Lax,
+            Secure = isHttps || IsCrossSiteCookieEnabled(isHttps),
+            SameSite = IsCrossSiteCookieEnabled(isHttps) ? SameSiteMode.None : SameSiteMode.Lax,
             Expires = expiresAt,
             Path = "/",
             IsEssential = true
@@ -34,8 +37,8 @@ public static class SessionCookieHelper
         {
             Path = "/",
             HttpOnly = true,
-            Secure = isHttps,
-            SameSite = SameSiteMode.Lax,
+            Secure = isHttps || IsCrossSiteCookieEnabled(isHttps),
+            SameSite = IsCrossSiteCookieEnabled(isHttps) ? SameSiteMode.None : SameSiteMode.Lax,
             IsEssential = true
         });
 

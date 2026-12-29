@@ -31,4 +31,6 @@ public interface IReportService
     Task<(bool Success, bool NotFound, bool Forbidden, string? Error, ClosureEvidenceSubmissionResponse? Result)> SubmitClosureEvidenceAsync(Guid reportId, SubmitClosureEvidenceRequest request, Guid actorUserId, UserRole actorRole, ResponderUnitType actorUnit, string? actorName, string reportsRootPath, CancellationToken ct = default);
     Task<(bool Success, bool NotFound, bool Forbidden, string? Error, ClosureEvidenceSubmissionResponse? Result)> ApproveClosureAsync(Guid reportId, ApproveClosureRequest request, Guid actorUserId, UserRole actorRole, string? actorName, CancellationToken ct = default);
     Task<(bool Success, bool NotFound, string? Error, ReportResponse? Report)> UpdateInvestigationStatusAsync(Guid reportId, Guid adminId, UpdateInvestigationStatusRequest request, CancellationToken ct = default);
+    Task<(bool Success, bool NotFound, bool Forbidden, bool Conflict, string? Error, ReportResponse? Report)> UpdateReportAsync(Guid reportId, UpdateReportRequest request, Guid actorUserId, UserRole actorRole, CancellationToken ct = default) =>
+        Task.FromResult<(bool Success, bool NotFound, bool Forbidden, bool Conflict, string? Error, ReportResponse? Report)>((false, false, false, false, "Not implemented.", null));
 }

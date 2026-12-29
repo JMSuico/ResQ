@@ -4,7 +4,7 @@
 // Universal lambda expressions (=>).
 // DO NOT put feature-specific or API business logic here.
 
-import React, { ReactNode, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
+import React, { ReactNode, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 
@@ -88,6 +88,7 @@ export const Dropdown = <T = string,>({
   const effectiveMenuWidth = fullWidth ? 'w-full' : menuWidth ?? (isPagination ? 'w-24' : 'w-56');
   const portalMenuWidthClass = fullWidth ? '' : menuWidth ?? (isPagination ? 'w-24' : 'w-56');
 
+  const searchInputId = useId();
   const [isOpen, setIsOpen] = useState(false);
   const [actualDirection, setActualDirection] = useState<'down' | 'up'>(effectiveDirection === 'up' ? 'up' : 'down');
   const [portalStyle, setPortalStyle] = useState<React.CSSProperties | null>(null);
@@ -327,6 +328,8 @@ export const Dropdown = <T = string,>({
                   <Search className="w-4 h-4 text-[#7A4E59] shrink-0" aria-hidden="true" />
                   <input
                     ref={searchInputRef}
+                    id={searchInputId}
+                    name="dropdownSearch"
                     type="text"
                     value={query}
                     onChange={(e) => {
@@ -335,7 +338,7 @@ export const Dropdown = <T = string,>({
                     }}
                     onKeyDown={handleSearchKeyDown}
                     placeholder={searchPlaceholder}
-                    aria-label={searchPlaceholder}
+                    aria-label="Filter options"
                     className="flex-1 min-w-0 bg-transparent outline-none border-none text-sm text-[#3B1722] placeholder:text-[#9B727D]"
                   />
                   {query && (

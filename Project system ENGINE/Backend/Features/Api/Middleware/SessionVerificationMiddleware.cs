@@ -51,30 +51,52 @@ public class SessionVerificationMiddleware(RequestDelegate next)
         "/api/identity/roboflow/detect-id"
     };
 
-    private static bool IsAdminPortRequest(HttpRequest request)
+    private static string? NormalizeOrigin(string? value)
     {
-        if (request.Headers.TryGetValue("Origin", out var originVal) && !string.IsNullOrWhiteSpace(originVal))
-        {
-            var str = originVal.ToString();
-            if (Uri.TryCreate(str, UriKind.Absolute, out var uri) && (uri.Port == 1996 || uri.Port == 5174)) return true;
-            if (str.Contains(":1996") || str.Contains(":5174")) return true;
-        }
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
 
-        if (request.Headers.TryGetValue("Referer", out var refererVal) && !string.IsNullOrWhiteSpace(refererVal))
-        {
-            var str = refererVal.ToString();
-            if (Uri.TryCreate(str, UriKind.Absolute, out var uri) && (uri.Port == 1996 || uri.Port == 5174)) return true;
-            if (str.Contains(":1996") || str.Contains(":5174")) return true;
-        }
+        string trimmed = value.Trim().TrimEnd('/');
+        return Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)
+            ? uri.GetLeftPart(UriPartial.Authority).TrimEnd('/')
+            : trimmed;
+    }
 
-        if (request.Headers.TryGetValue("X-Client-Port", out var portVal))
+    private static bool MatchesConfiguredAdminOrigin(string? headerValue)
+    {
+        string? configuredRaw = Environment.GetEnvironmentVariable("ADMIN_PORTAL_ORIGIN");
+        if (string.IsNullOrWhiteSpace(configuredRaw))
+            return false;
+
+        string? normalizedHeader = NormalizeOrigin(headerValue);
+        if (string.IsNullOrWhiteSpace(normalizedHeader))
+            return false;
+
+        foreach (string candidate in configuredRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            var p = portVal.ToString().Trim();
-            if (p == "1996" || p == "5174") return true;
+            string? normalizedConfigured = NormalizeOrigin(candidate);
+            if (!string.IsNullOrWhiteSpace(normalizedConfigured) &&
+                string.Equals(normalizedHeader, normalizedConfigured, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
         return false;
     }
+
+    private static bool HasAdminPort(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        Uri.TryCreate(value.Trim(), UriKind.Absolute, out Uri? uri) &&
+        uri.Port is 1996 or 5174;
+
+    private static bool IsAdminOriginOrPort(string? value) =>
+        HasAdminPort(value) || MatchesConfiguredAdminOrigin(value);
+
+    internal static bool IsAdminPortRequest(HttpRequest request) =>
+        (request.Headers.TryGetValue("Origin", out var originVal) && IsAdminOriginOrPort(originVal.ToString())) ||
+        (request.Headers.TryGetValue("Referer", out var refererVal) && IsAdminOriginOrPort(refererVal.ToString())) ||
+        (request.Headers.TryGetValue("X-Client-Port", out var portVal) && portVal.ToString().Trim() is "1996" or "5174");
 
     private static bool IsMobilePortalRequest(HttpRequest request) =>
         request.Headers.TryGetValue("X-Client-Portal", out var portalVal) &&

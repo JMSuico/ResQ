@@ -46,7 +46,7 @@ public class UserGovernanceService(
         var (hash, salt) = ScryptPasswordHelper.HashPassword(request.Password);
 
         var computedName = string.Join(" ", new[] { request.FirstName, request.MiddleName, request.Surname, request.Suffix }.Where(s => !string.IsNullOrWhiteSpace(s)));
-        var fullName = string.IsNullOrWhiteSpace(computedName) ? $"{request.FirstName} {request.Surname}".Trim() : computedName;
+        var fullName = InputSanitizer.Sanitize(string.IsNullOrWhiteSpace(computedName) ? $"{request.FirstName} {request.Surname}".Trim() : computedName);
 
         var province = string.IsNullOrWhiteSpace(request.Province) ? "Zamboanga del Norte" : InputSanitizer.Sanitize(request.Province);
         var city = string.IsNullOrWhiteSpace(request.CityOrMunicipality) ? "Katipunan" : InputSanitizer.Sanitize(request.CityOrMunicipality);
@@ -147,6 +147,14 @@ public class UserGovernanceService(
         if (IsCliCreatedSuperAdmin(user))
             return (false, "CLI-created Superadmin accounts cannot be edited from the Frontend/UI. Use Docker CLI (useredit).");
 
+        if (adminId != Guid.Empty && user.Id == adminId)
+        {
+            if (request.Status != AccountStatus.Verified)
+                return (false, "Administrators cannot suspend or restrict their own account.");
+            if (request.Role != UserRole.LDRRMO_Admin)
+                return (false, "Administrators cannot demote their own LDRRMO_Admin role.");
+        }
+
         user.FirstName = InputSanitizer.Sanitize(request.FirstName);
         user.MiddleName = InputSanitizer.Sanitize(request.MiddleName);
         user.Surname = InputSanitizer.Sanitize(request.Surname);
@@ -168,6 +176,11 @@ public class UserGovernanceService(
         if (request.EmergencyContactRelationship != null) user.EmergencyContactRelationship = InputSanitizer.Sanitize(request.EmergencyContactRelationship);
 
         user.Role = request.Role;
+        if (request.Role == UserRole.LDRRMO_Admin &&
+            !string.Equals(user.IdentityVerificationProvider, "CliSuperAdminProvisioned", StringComparison.OrdinalIgnoreCase))
+        {
+            user.IdentityVerificationProvider = "AdminProvisioned";
+        }
         user.Unit = request.Unit;
         var previousStatus = user.Status;
         user.Status = request.Status;
@@ -213,8 +226,8 @@ public class UserGovernanceService(
         user.UpdatedAt = DateTime.UtcNow;
         await userRepo.UpdateAsync(user, ct);
 
-        // Immediate session revocation if status changed to Suspended
-        if (user.Status == AccountStatus.Suspended && previousStatus != AccountStatus.Suspended)
+        // Immediate session revocation if status changed to Suspended or Pending (Restricted)
+        if (user.Status is AccountStatus.Suspended or AccountStatus.Pending && previousStatus != user.Status)
             await sessionRepo.RevokeAllForUserAsync(id, ct);
 
         // Audit Log
@@ -265,8 +278,8 @@ public class UserGovernanceService(
         if (request.EmergencyContactPhone != null) user.EmergencyContactPhone = InputSanitizer.Sanitize(request.EmergencyContactPhone);
         if (request.EmergencyContactRelationship != null) user.EmergencyContactRelationship = InputSanitizer.Sanitize(request.EmergencyContactRelationship);
 
-        if (request.Sex != null) user.Sex = request.Sex;
-        if (request.BloodType != null) user.BloodType = request.BloodType;
+        if (request.Sex != null) user.Sex = InputSanitizer.Sanitize(request.Sex);
+        if (request.BloodType != null) user.BloodType = InputSanitizer.Sanitize(request.BloodType);
         if (request.DateOfBirth.HasValue) user.DateOfBirth = NormalizeUtcDateTime(request.DateOfBirth);
         if (request.DepartmentOrBarangay != null) user.DepartmentOrBarangay = InputSanitizer.Sanitize(request.DepartmentOrBarangay);
         if (request.RankOrTitle != null) user.RankOrTitle = InputSanitizer.Sanitize(request.RankOrTitle);
@@ -382,6 +395,9 @@ public class UserGovernanceService(
         if (IsCliCreatedSuperAdmin(targetUser))
             return (false, "CLI-created Superadmin accounts cannot be suspended, restricted, or modified from the Frontend/UI. Use Docker CLI (useredit / userdelete).");
 
+        if (adminId != Guid.Empty && targetUser.Id == adminId && status != AccountStatus.Verified)
+            return (false, "Administrators cannot suspend or restrict their own account.");
+
         targetUser.Status = status;
         if (status == AccountStatus.Verified)
         {
@@ -398,8 +414,8 @@ public class UserGovernanceService(
         targetUser.UpdatedAt = DateTime.UtcNow;
         await userRepo.UpdateAsync(targetUser, ct);
 
-        // Immediate revocation: if suspended, terminate all sessions
-        if (status == AccountStatus.Suspended)
+        // Immediate revocation: if suspended or restricted (pending), terminate all sessions
+        if (status is AccountStatus.Suspended or AccountStatus.Pending)
             await sessionRepo.RevokeAllForUserAsync(targetUserId, ct);
 
         // Audit Log

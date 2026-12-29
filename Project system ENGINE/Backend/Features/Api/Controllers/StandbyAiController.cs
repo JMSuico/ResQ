@@ -129,8 +129,6 @@ public class StandbyAiController(
 
     private static string MaskClaudeKey(string key) =>
         string.IsNullOrWhiteSpace(key)
-            ? "[UNCONFIGURED]"
-            : key.Length >= 20
-                ? $"{key[..15]}...{key[^4..]}"
-                : $"{key[..Math.Min(4, key.Length)]}...{key[^Math.Min(4, key.Length)..]}";
+            ? "Not configured"
+            : "Configured (redacted)";
 }

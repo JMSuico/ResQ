@@ -24,7 +24,9 @@ import {
   Volume2,
   VolumeX,
   ArrowUpRight,
-  MessageSquare
+  MessageSquare,
+  MapPin,
+  Keyboard
 } from 'lucide-react';
 import { UserSessionChip, UserSessionChipProps } from './UserSessionChip';
 import { useDrawerSidebar } from '@/Shared/ToggleDrawerSidebarMenu';
@@ -202,7 +204,8 @@ const resolveActiveSessionScope = (
     try {
       const mergeCandidate = (candidate: StoredSessionScopeFields | null): void => {
         if (!candidate) return;
-        if (!userId && candidate.userId) userId = String(candidate.userId).trim();
+        const resolvedCandidateId = candidate.userId || candidate.id;
+        if (!userId && resolvedCandidateId) userId = String(resolvedCandidateId).trim();
         if (!role && candidate.role) role = candidate.role;
         if ((!unit || unit === 'None') && candidate.unit && candidate.unit !== 'None') {
           unit = candidate.unit;
@@ -575,10 +578,14 @@ const resolveTargetRoute = (
   category: ResponderNotificationCategory,
   explicitRoute?: string,
   activeRole?: string,
-  activeUnit?: string
+  _activeUnit?: string
 ): string => {
   if (explicitRoute && explicitRoute.startsWith('/')) {
-    if (explicitRoute === '/responder/reports' || explicitRoute === '/responder/my-reports') {
+    if (
+      explicitRoute === '/responder/reports' ||
+      explicitRoute === '/responder/incident-logs' ||
+      explicitRoute === '/responder/my-reports'
+    ) {
       return '/responder/my-reports';
     }
     return explicitRoute;
@@ -594,7 +601,7 @@ const resolveTargetRoute = (
     case 'ADMIN REQUEST YOU TO DEPLOY':
       return '/responder/request-deploy';
     case 'INCIDENT HAPPENS ON':
-      return activeUnit === 'PNP' ? '/responder/my-reports' : '/responder/incidents';
+      return '/responder/incidents';
     case 'SUBMITTED INCIDENT LOGS':
     case 'VERIFIED SUBMITTED INCIDENT LOGS':
     case 'CLOSE CASE':
@@ -912,6 +919,8 @@ const formatTimeAgo = (iso?: string): string => {
 export const Header: React.FC<HeaderProps> = ({ user }) => {
   const [isAlertsOpen, setIsAlertsOpen] = useState<boolean>(false);
   const [isMessagesOpen, setIsMessagesOpen] = useState<boolean>(false);
+  const [isHelpOpen, setIsHelpOpen] = useState<boolean>(false);
+  const [isMobileSearchOpen, setIsMobileSearchOpen] = useState<boolean>(false);
   const [messageUnreadCount, setMessageUnreadCount] = useState<number>(0);
   const [notifications, setNotifications] = useState<ResponderNotificationItem[]>([]);
   const [sirenMuted, setSirenMuted] = useState<boolean>(() => {
@@ -932,6 +941,13 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   const navigate = useNavigate();
   const bellWrapperRef = useRef<HTMLDivElement | null>(null);
   const alertsPanelRef = useRef<HTMLElement | null>(null);
+  const helpWrapperRef = useRef<HTMLDivElement | null>(null);
+  const helpPanelRef = useRef<HTMLElement | null>(null);
+  const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const isNotificationsSyncInFlightRef = useRef<boolean>(false);
+  const isMessageUnreadSyncInFlightRef = useRef<boolean>(false);
+  const isMessagesOpenRef = useRef<boolean>(false);
+  isMessagesOpenRef.current = isMessagesOpen;
   const liveEventsRef = useRef<ResponderNotificationItem[]>([]);
   const hasSyncedOnceRef = useRef<boolean>(false);
   const prevUnreadCountRef = useRef<number | null>(null);
@@ -991,97 +1007,105 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   }, [sirenMuted]);
 
   const synchronizeAllNotifications = useCallback(async () => {
-    const readIds = getLocallyReadIds();
-    const isCivilian = sessionScope.role === 'civilian';
-
-    const [alertsRes, reportsRes, dispatchesRes] = await Promise.allSettled([
-      getAlerts(),
-      isCivilian ? getMyReports() : getAllReports(),
-      !isCivilian ? getDispatchRequests() : Promise.resolve([] as DispatchRequestRecord[])
-    ]);
-
-    const itemMap = new Map<string, ResponderNotificationItem>();
-
-    // 1. Live in-session custom events
-    for (const evtItem of liveEventsRef.current) {
-      if (isNotificationExclusiveToSession(evtItem, sessionScope)) {
-        const milestoneKey = buildReadMilestoneKey(evtItem.id, evtItem.statusLabel);
-        itemMap.set(evtItem.id, {
-          ...evtItem,
-          isRead: evtItem.isRead || readIds.includes(milestoneKey)
-        });
-      }
+    if (isNotificationsSyncInFlightRef.current) {
+      return;
     }
+    isNotificationsSyncInFlightRef.current = true;
+    try {
+      const readIds = getLocallyReadIds();
+      const isCivilian = sessionScope.role === 'civilian';
 
-    // 2. Role/Unit-exclusive /api/alerts feed
-    if (alertsRes.status === 'fulfilled' && Array.isArray(alertsRes.value)) {
-      alertsRes.value.forEach((alertItem, idx) => {
-        const normalized = mapAlertToNotification(
-          alertItem,
-          idx,
-          readIds,
-          sessionScope.role,
-          sessionScope.unit
-        );
-        if (isNotificationExclusiveToSession(normalized, sessionScope)) {
-          itemMap.set(normalized.id, normalized);
+      const [alertsRes, reportsRes, dispatchesRes] = await Promise.allSettled([
+        getAlerts(),
+        isCivilian ? getMyReports() : getAllReports(),
+        !isCivilian ? getDispatchRequests() : Promise.resolve([] as DispatchRequestRecord[])
+      ]);
+
+      const itemMap = new Map<string, ResponderNotificationItem>();
+
+      // 1. Live in-session custom events
+      for (const evtItem of liveEventsRef.current) {
+        if (isNotificationExclusiveToSession(evtItem, sessionScope)) {
+          const milestoneKey = buildReadMilestoneKey(evtItem.id, evtItem.statusLabel);
+          itemMap.set(evtItem.id, {
+            ...evtItem,
+            isRead: evtItem.isRead || readIds.includes(milestoneKey)
+          });
         }
-      });
-    }
+      }
 
-    // 3. Role-exclusive report status feed (filter & sort BEFORE slicing top 25)
-    if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value)) {
-      const scopedReports = reportsRes.value
-        .map((reportItem, idx) =>
-          mapReportToNotification(
-            reportItem,
-            idx,
-            readIds,
-            sessionScope.role,
-            sessionScope.unit,
-            isCivilian
-          )
-        )
-        .filter((normalized) => !itemMap.has(normalized.id) && isNotificationExclusiveToSession(normalized, sessionScope))
-        .sort((a, b) => {
-          const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
-          const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
-          return tsB - tsA;
-        })
-        .slice(0, 25);
-
-      scopedReports.forEach((normalized) => {
-        itemMap.set(normalized.id, normalized);
-      });
-    }
-
-    // 4. Dispatch requests (filter & sort BEFORE slicing top 25)
-    if (!isCivilian && dispatchesRes.status === 'fulfilled' && Array.isArray(dispatchesRes.value)) {
-      const scopedDispatches = dispatchesRes.value
-        .map((dispatchItem, idx) =>
-          mapDispatchToNotification(
-            dispatchItem,
+      // 2. Role/Unit-exclusive /api/alerts feed
+      if (alertsRes.status === 'fulfilled' && Array.isArray(alertsRes.value)) {
+        alertsRes.value.forEach((alertItem, idx) => {
+          const normalized = mapAlertToNotification(
+            alertItem,
             idx,
             readIds,
             sessionScope.role,
             sessionScope.unit
+          );
+          if (isNotificationExclusiveToSession(normalized, sessionScope)) {
+            itemMap.set(normalized.id, normalized);
+          }
+        });
+      }
+
+      // 3. Role-exclusive report status feed (filter & sort BEFORE slicing top 25)
+      if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value)) {
+        const scopedReports = reportsRes.value
+          .map((reportItem, idx) =>
+            mapReportToNotification(
+              reportItem,
+              idx,
+              readIds,
+              sessionScope.role,
+              sessionScope.unit,
+              isCivilian
+            )
           )
-        )
-        .filter((normalized) => isNotificationExclusiveToSession(normalized, sessionScope))
-        .sort((a, b) => {
-          const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
-          const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
-          return tsB - tsA;
-        })
-        .slice(0, 25);
+          .filter((normalized) => !itemMap.has(normalized.id) && isNotificationExclusiveToSession(normalized, sessionScope))
+          .sort((a, b) => {
+            const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
+            const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
+            return tsB - tsA;
+          })
+          .slice(0, 25);
 
-      scopedDispatches.forEach((normalized) => {
-        itemMap.set(normalized.id, normalized);
-      });
+        scopedReports.forEach((normalized) => {
+          itemMap.set(normalized.id, normalized);
+        });
+      }
+
+      // 4. Dispatch requests (filter & sort BEFORE slicing top 25)
+      if (!isCivilian && dispatchesRes.status === 'fulfilled' && Array.isArray(dispatchesRes.value)) {
+        const scopedDispatches = dispatchesRes.value
+          .map((dispatchItem, idx) =>
+            mapDispatchToNotification(
+              dispatchItem,
+              idx,
+              readIds,
+              sessionScope.role,
+              sessionScope.unit
+            )
+          )
+          .filter((normalized) => isNotificationExclusiveToSession(normalized, sessionScope))
+          .sort((a, b) => {
+            const tsA = parseUtcTimestamp(a.timestamp)?.getTime() ?? (Date.parse(a.timestamp) || 0);
+            const tsB = parseUtcTimestamp(b.timestamp)?.getTime() ?? (Date.parse(b.timestamp) || 0);
+            return tsB - tsA;
+          })
+          .slice(0, 25);
+
+        scopedDispatches.forEach((normalized) => {
+          itemMap.set(normalized.id, normalized);
+        });
+      }
+
+      hasSyncedOnceRef.current = true;
+      setNotifications(Array.from(itemMap.values()));
+    } finally {
+      isNotificationsSyncInFlightRef.current = false;
     }
-
-    hasSyncedOnceRef.current = true;
-    setNotifications(Array.from(itemMap.values()));
   }, [getLocallyReadIds, sessionScope]);
 
   useEffect(() => {
@@ -1120,6 +1144,12 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   useEffect(() => {
     void synchronizeAllNotifications();
     const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      if (isNotificationsSyncInFlightRef.current) {
+        return;
+      }
       void synchronizeAllNotifications();
     }, ALERT_POLL_INTERVAL_MS);
 
@@ -1231,6 +1261,10 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
     let isCancelled = false;
     const syncMessageUnreadCount = async (): Promise<void> => {
+      if (isMessageUnreadSyncInFlightRef.current) {
+        return;
+      }
+      isMessageUnreadSyncInFlightRef.current = true;
       try {
         const channels = await fetchMessageChannels();
         if (!isCancelled && Array.isArray(channels)) {
@@ -1242,11 +1276,19 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
         }
       } catch {
         // Non-blocking background unread count poll
+      } finally {
+        isMessageUnreadSyncInFlightRef.current = false;
       }
     };
 
     void syncMessageUnreadCount();
     const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      if (isMessagesOpenRef.current || isMessageUnreadSyncInFlightRef.current) {
+        return;
+      }
       void syncMessageUnreadCount();
     }, MESSAGE_UNREAD_POLL_INTERVAL_MS);
 
@@ -1270,6 +1312,111 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     document.addEventListener('mousedown', handleOutsideClick);
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, [isAlertsOpen]);
+
+  useEffect(() => {
+    if (!isHelpOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      const targetNode = e.target as Node | null;
+      if (!targetNode) return;
+      const inHelpTrigger = helpWrapperRef.current?.contains(targetNode) ?? false;
+      const inHelpPanel = helpPanelRef.current?.contains(targetNode) ?? false;
+      if (!inHelpTrigger && !inHelpPanel) {
+        setIsHelpOpen(false);
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsHelpOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [isHelpOpen]);
+
+  useEffect(() => {
+    if (!isMobileSearchOpen) return;
+    const focusTimer = window.setTimeout(() => {
+      mobileSearchInputRef.current?.focus();
+    }, 30);
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsMobileSearchOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [isMobileSearchOpen]);
+
+  useEffect(() => {
+    if (!isMobile && isMobileSearchOpen) {
+      setIsMobileSearchOpen(false);
+    }
+  }, [isMobile, isMobileSearchOpen]);
+
+  const helpGuidanceItems = useMemo(() => {
+    if (sessionScope.role === 'admin') {
+      return [
+        {
+          icon: MapPin,
+          title: 'Live Map',
+          detail: 'Inspect active Katipunan GPS pins and sector overlays on Strategic Map.'
+        },
+        {
+          icon: ShieldCheck,
+          title: 'Incident Verification',
+          detail: 'Review AI-verified reports in Dispatch Manager and assign RHU, BFP, or PNP units.'
+        },
+        {
+          icon: MessageSquare,
+          title: 'Messaging',
+          detail: 'Coordinate live orders and unit updates through Responder Messaging.'
+        }
+      ];
+    }
+    if (sessionScope.role === 'responder') {
+      return [
+        {
+          icon: MapPin,
+          title: 'Live Map',
+          detail: 'Monitor assigned incident coordinates and deploy routes in real time.'
+        },
+        {
+          icon: ShieldCheck,
+          title: 'Incident Verification',
+          detail: 'Submit field progress logs and mark completed responses in Incident Logs.'
+        },
+        {
+          icon: MessageSquare,
+          title: 'Messaging',
+          detail: 'Use Responder Messaging to request backup or report status to LDRRMO Command.'
+        }
+      ];
+    }
+    return [
+      {
+        icon: MapPin,
+        title: 'Live Map',
+        detail: 'Check active Katipunan advisories and verified emergency zones on Live Map.'
+      },
+      {
+        icon: ShieldCheck,
+        title: 'Incident Verification',
+        detail: 'Attach a clear scene photo in Report Incident for rapid AI and LDRRMO triage.'
+      },
+      {
+        icon: Bell,
+        title: 'Status & Alerts',
+        detail: 'Track responder dispatch milestones in My Reports and Header Notifications.'
+      }
+    ];
+  }, [sessionScope.role]);
 
   const unitScopedNotifications = useMemo(
     () =>
@@ -1444,6 +1591,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
     e.preventDefault();
     const trimmed = searchQuery.trim();
     const querySuffix = trimmed ? `?q=${encodeURIComponent(trimmed)}` : '';
+    setIsMobileSearchOpen(false);
 
     if (sessionScope.role === 'admin') {
       navigate(`/admin/incidents${querySuffix}`);
@@ -1455,6 +1603,8 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   };
 
   const handleSettingsClick = () => {
+    setIsHelpOpen(false);
+    setIsMobileSearchOpen(false);
     const role = (user?.role || '').toLowerCase();
     if (role === 'ldrrmo_admin' || role === 'admin') {
       navigate('/admin/settings');
@@ -1466,9 +1616,10 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
   };
 
   const handleHelpClick = () => {
-    alert(
-      'ResQTrack Emergency Response Command System\nKatipunan, Zamboanga del Norte\nMulti-Agency Dispatch Mesh: LDRRMO / RHU / BFP / PNP'
-    );
+    setIsAlertsOpen(false);
+    setIsMessagesOpen(false);
+    setIsMobileSearchOpen(false);
+    setIsHelpOpen((prev) => !prev);
   };
 
   const handleLogout = async () => {
@@ -1503,18 +1654,29 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
 
   const handleToggleAlerts = () => {
     setIsMessagesOpen(false);
+    setIsHelpOpen(false);
+    setIsMobileSearchOpen(false);
     setIsAlertsOpen((prev) => !prev);
   };
 
   const handleToggleMessages = () => {
     setIsAlertsOpen(false);
+    setIsHelpOpen(false);
+    setIsMobileSearchOpen(false);
     setIsMessagesOpen((prev) => !prev);
+  };
+
+  const handleToggleMobileSearch = () => {
+    setIsAlertsOpen(false);
+    setIsMessagesOpen(false);
+    setIsHelpOpen(false);
+    setIsMobileSearchOpen((prev) => !prev);
   };
 
   return (
     <header
       className="topbar select-none relative bg-[#400014]/95 backdrop-blur-xl border-b border-[#FFD9DD]/18 shadow-[0_8px_28px_rgba(43,1,14,0.45)]"
-      style={{ zIndex: isAlertsOpen || isMessagesOpen ? 999999 : 100000 }}
+      style={{ zIndex: isAlertsOpen || isMessagesOpen || isHelpOpen || isMobileSearchOpen ? 999999 : 100000 }}
       role="banner"
     >
       <div
@@ -1542,7 +1704,7 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
         )}
       </div>
 
-      <form className="search" id="search-form" role="search" onSubmit={handleSearchSubmit}>
+      <form className="search !hidden md:!block" id="search-form" role="search" onSubmit={handleSearchSubmit}>
         <Search className="search__icon w-4 h-4 text-[#FFD9DD]/80 pointer-events-none flex-shrink-0" aria-hidden="true" />
         <input
           className="search__input !h-9 !text-sm !bg-[#670626]/75 !border !border-[#FFD9DD]/25 focus:!border-[#F7F1EA] !text-[#F7F1EA] placeholder:!text-[#FFD9DD]/65 rounded-xl"
@@ -1559,6 +1721,23 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
       </form>
 
       <div className="topbar__actions flex items-center gap-1.5 sm:gap-2">
+        <button
+          className={`iconbtn md:!hidden relative flex items-center justify-center p-2 rounded-xl border transition-all ${
+            isMobileSearchOpen
+              ? 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA] shadow-sm'
+              : 'text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border-transparent hover:border-[#FFD9DD]/25'
+          }`}
+          type="button"
+          id="btn-mobile-search"
+          title="Search incidents"
+          aria-label="Toggle search"
+          aria-expanded={isMobileSearchOpen}
+          aria-controls="mobile-search-bar"
+          onClick={handleToggleMobileSearch}
+        >
+          <Search className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
+        </button>
+
         {canAccessResponderMessaging && (
           <button
             className="iconbtn relative flex items-center justify-center p-2 rounded-xl text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border border-transparent hover:border-[#FFD9DD]/25 transition-all"
@@ -1807,16 +1986,111 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           <Settings className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
         </button>
 
-        <button
-          className="iconbtn iconbtn--desk p-2 rounded-xl text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border border-transparent hover:border-[#FFD9DD]/25 transition-all hidden sm:flex items-center justify-center"
-          type="button"
-          id="btn-help"
-          aria-label="Help"
-          title="Emergency Command Support"
-          onClick={handleHelpClick}
-        >
-          <HelpCircle className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
-        </button>
+        <div className="relative hidden md:flex items-center" ref={helpWrapperRef}>
+          <button
+            className={`iconbtn iconbtn--desk p-2 rounded-xl border transition-all hidden sm:flex items-center justify-center ${
+              isHelpOpen
+                ? 'bg-[#F7F1EA] text-[#670626] border-[#F7F1EA] shadow-sm'
+                : 'text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border-transparent hover:border-[#FFD9DD]/25'
+            }`}
+            type="button"
+            id="btn-help"
+            aria-label="Help"
+            title="Emergency Command Support"
+            aria-haspopup="dialog"
+            aria-expanded={isHelpOpen}
+            aria-controls="help-support-panel"
+            onClick={handleHelpClick}
+          >
+            <HelpCircle className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
+          </button>
+
+          {isHelpOpen && (
+            <section
+              ref={helpPanelRef}
+              id="help-support-panel"
+              role="dialog"
+              aria-label="Emergency Command Support"
+              className="clay-surface absolute right-0 top-full mt-2 w-[360px] max-w-[calc(100vw-1.5rem)] rounded-2xl overflow-hidden border border-[#670626]/25 shadow-[0_18px_40px_rgba(43,1,14,0.5)] z-[999999] bg-[#F7F1EA] text-[#2B010E]"
+            >
+              <header className="px-4 py-3 bg-[#670626] text-[#F7F1EA] border-b border-[#FFD9DD]/20 flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <HelpCircle className="w-4 h-4 text-[#FFD9DD] flex-shrink-0" aria-hidden="true" />
+                    <h2 className="text-sm font-black tracking-wide text-[#F7F1EA] truncate">
+                      Emergency Command Support
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#FFD9DD] font-mono mt-0.5">
+                    Katipunan LDRRMO Command &bull; {scopeMeta.badge}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsHelpOpen(false)}
+                  aria-label="Close help support"
+                  className="p-1 rounded-lg text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#400014] transition-colors flex-shrink-0"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </header>
+
+              <div className="p-3.5 space-y-3 bg-[#F7F1EA]">
+                <div className="px-3 py-2 rounded-xl bg-[#E9D9D0]/75 border border-[#A83B4D]/25 flex items-center gap-2">
+                  <Radio className="w-4 h-4 text-[#670626] flex-shrink-0" aria-hidden="true" />
+                  <p className="text-xs font-semibold text-[#400014] leading-snug">
+                    Multi-Agency Dispatch Mesh Online: LDRRMO, RHU Medic, BFP Fire &amp; PNP Police.
+                  </p>
+                </div>
+
+                <ul className="space-y-2">
+                  {helpGuidanceItems.map((tip) => {
+                    const TipIcon = tip.icon;
+                    return (
+                      <li
+                        key={tip.title}
+                        className="flex items-start gap-2.5 p-2 rounded-xl bg-[#FAF5EE] border border-[#A83B4D]/15"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-[#E9D9D0] text-[#670626] flex items-center justify-center flex-shrink-0 mt-0.5">
+                          <TipIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-[#2B010E] leading-tight">
+                            {tip.title}
+                          </p>
+                          <p className="text-xs text-[#670626]/90 leading-snug mt-0.5">
+                            {tip.detail}
+                          </p>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                <div className="pt-2 border-t border-[#A83B4D]/20 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#670626]">
+                  <span className="inline-flex items-center gap-1 font-bold">
+                    <Keyboard className="w-3.5 h-3.5 text-[#A83B4D]" aria-hidden="true" />
+                    <span>Shortcuts</span>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span>
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#E9D9D0] text-[#400014] border border-[#A83B4D]/30 font-bold">
+                        Enter
+                      </kbd>{' '}
+                      Search
+                    </span>
+                    <span>
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#E9D9D0] text-[#400014] border border-[#A83B4D]/30 font-bold">
+                        Esc
+                      </kbd>{' '}
+                      Close
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
 
         <span className="topbar__sep w-px h-5 bg-[#FFD9DD]/20 mx-1" aria-hidden="true" />
 
@@ -1837,6 +2111,53 @@ export const Header: React.FC<HeaderProps> = ({ user }) => {
           <LogOut className="w-4 h-4 text-current transition-colors" aria-hidden="true" />
         </button>
       </div>
+
+      {isMobileSearchOpen && (
+        <div
+          id="mobile-search-bar"
+          className="md:!hidden absolute top-full left-0 right-0 z-[999990] bg-[#400014]/98 backdrop-blur-xl border-b border-[#FFD9DD]/20 px-3 py-2.5 shadow-[0_12px_28px_rgba(43,1,14,0.5)]"
+        >
+          <form
+            role="search"
+            onSubmit={handleSearchSubmit}
+            className="flex items-center gap-2 w-full"
+          >
+            <div className="relative flex-1 min-w-0">
+              <Search
+                className="w-4 h-4 text-[#FFD9DD]/80 pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
+                aria-hidden="true"
+              />
+              <input
+                ref={mobileSearchInputRef}
+                className="w-full h-10 pl-9 pr-3 text-sm bg-[#670626]/85 border border-[#FFD9DD]/30 focus:border-[#F7F1EA] focus:outline-none text-[#F7F1EA] placeholder:text-[#FFD9DD]/65 rounded-xl"
+                id="mobile-search-input"
+                type="search"
+                name="q"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search incidents..."
+                autoComplete="off"
+                spellCheck={false}
+                aria-label="Search incidents"
+              />
+            </div>
+            <button
+              type="submit"
+              className="h-10 px-3 rounded-xl bg-[#F7F1EA] text-[#670626] hover:bg-[#E9D9D0] text-xs font-extrabold uppercase tracking-wider flex-shrink-0 transition-colors"
+            >
+              Go
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsMobileSearchOpen(false)}
+              aria-label="Close search"
+              className="h-10 w-10 rounded-xl flex items-center justify-center text-[#FFD9DD] hover:text-[#F7F1EA] hover:bg-[#670626] border border-[#FFD9DD]/20 flex-shrink-0 transition-colors"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </form>
+        </div>
+      )}
 
       {canAccessResponderMessaging && (
         <ResponderMessagesDrawer

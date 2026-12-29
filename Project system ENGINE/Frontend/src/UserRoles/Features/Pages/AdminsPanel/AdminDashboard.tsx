@@ -28,7 +28,7 @@ import {
   Sliders
 } from 'lucide-react';
 import { getAllReports, sendNonIncidentWarning, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
-import { getIncidentFixtures, allocateReportUnit, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
+import { allocateReportUnit } from '@/Endpoints/adminGovernanceApi';
 import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
 import {
   ASIA_MANILA_OFFSET_MS,
@@ -385,10 +385,10 @@ const toIncidentPinData = (rep: ReportItem): IncidentPinData => {
 export const AdminDashboard: FC = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState<ReportItem[]>([]);
-  const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
   const [roster, setRoster] = useState<DutyUnit[]>([]);
   const [dispatchRequests, setDispatchRequests] = useState<DispatchRequestRecord[]>([]);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummaryDto | null>(null);
+  const [hasLoadedTelemetry, setHasLoadedTelemetry] = useState<boolean>(false);
   const [isViewAllModalOpen, setIsViewAllModalOpen] = useState<boolean>(false);
 
   // Nearby Auto-Dispatch (Instructor #8)
@@ -440,20 +440,20 @@ export const AdminDashboard: FC = () => {
 
   const loadData = useCallback(async () => {
     try {
-      const [r, f, u, s, dr] = await Promise.all([
+      const [r, u, s, dr] = await Promise.all([
         getAllReports().catch(() => [] as ReportItem[]),
-        getIncidentFixtures().catch(() => [] as IncidentFixture[]),
         getDutyRoster().catch(() => [] as DutyUnit[]),
         getAnalyticsSummary().catch(() => null as AnalyticsSummaryDto | null),
         getDispatchRequests().catch(() => [] as DispatchRequestRecord[])
       ]);
       setReports(Array.isArray(r) ? r : []);
-      setFixtures(Array.isArray(f) ? f : []);
       setRoster(Array.isArray(u) ? u.filter((unit) => isFieldResponderAgencyCode(unit.agency)) : []);
       setAnalyticsSummary(s || null);
       setDispatchRequests(Array.isArray(dr) ? dr : []);
     } catch (err) {
       console.error('[AdminDashboard] Failed to load telemetry:', err);
+    } finally {
+      setHasLoadedTelemetry(true);
     }
   }, []);
 
@@ -650,17 +650,8 @@ export const AdminDashboard: FC = () => {
     }
   };
 
+  // Plot ONLY real submitted incident reports on the map (zero hardcoded static fixture or base-coordinate unit pins)
   const markers: MapMarker[] = useMemo(() => [
-    ...fixtures.map((fix) => ({
-      id: fix.id,
-      lat: fix.latitude,
-      lng: fix.longitude,
-      title: fix.title,
-      type: 'fixture' as const,
-      category: fix.category,
-      agency: fix.assignedUnitType,
-      locationLabel: resolveDisplayLocationLabel(undefined, fix.latitude, fix.longitude)
-    })),
     ...reports.map((rep) => ({
       id: rep.id,
       lat: Number(rep.currentLatitude ?? rep.latitude),
@@ -696,46 +687,10 @@ export const AdminDashboard: FC = () => {
       allocatedUnitId: rep.allocatedUnitId,
       allocatedUnitCode: rep.allocatedUnitCode,
       dispatchedUnits: rep.dispatchedUnits
-    })),
-    ...roster
-      .filter(
-        (u) =>
-          isFieldResponderAgencyCode(u.agency) &&
-          typeof u.baseLatitude === 'number' &&
-          typeof u.baseLongitude === 'number'
-      )
-      .map((u) => ({
-        id: u.id,
-        lat: u.baseLatitude,
-        lng: u.baseLongitude,
-        title: `${u.unitCode} - ${u.unitName} (${u.status})`,
-        type: 'gps' as const,
-        agency: u.agency,
-        status: u.status,
-        locationLabel: resolveDisplayLocationLabel(undefined, u.baseLatitude, u.baseLongitude)
-      }))
-  ], [fixtures, reports, roster]);
+    }))
+  ], [reports]);
 
-  const mapResponders: ResponderMapUnit[] = useMemo(
-    () =>
-      roster
-        .filter(
-          (u) =>
-            isFieldResponderAgencyCode(u.agency) &&
-            typeof u.baseLatitude === 'number' &&
-            typeof u.baseLongitude === 'number'
-        )
-        .map((u) => ({
-          id: u.id,
-          unitCode: u.unitCode,
-          name: `${u.unitCode} - ${u.unitName}`,
-          lat: u.baseLatitude,
-          lng: u.baseLongitude,
-          status: u.status,
-          agency: u.agency
-        })),
-    [roster]
-  );
+  const mapResponders: ResponderMapUnit[] = useMemo(() => [], []);
 
   const { points: chartCurveData, subtitle: curveHorizonSubtitle } = useMemo(
     () => buildTrendSeriesForHorizon(reports, curveTimeHorizon),
@@ -886,10 +841,10 @@ export const AdminDashboard: FC = () => {
           <div>
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold tracking-wider">Active Units</p>
             <h3 className="text-3xl font-black text-[#670626] mt-1">
-              {onDutyCount} / {roster.length}
+              {hasLoadedTelemetry ? `${onDutyCount} / ${roster.length}` : '— / —'}
             </h3>
             <span className="text-xs text-[#670626]/80 font-mono mt-0.5 block">
-              {dispatchedCount} dispatched
+              {hasLoadedTelemetry ? `${dispatchedCount} dispatched` : 'Loading roster…'}
             </span>
           </div>
           <div className="w-11 h-11 rounded-xl bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] flex items-center justify-center">
@@ -1054,6 +1009,9 @@ export const AdminDashboard: FC = () => {
                 </span>
               </div>
               <select
+                id="admin-dashboard-focused-incident"
+                name="focusedIncidentId"
+                aria-label="Select Focused Incident"
                 value={focusedIncident.id}
                 onChange={(e) => setFocusedIncidentId(e.target.value)}
                 className="w-full bg-[#F7F1EA] border border-[#670626]/20 rounded-lg px-2.5 py-1.5 text-xs font-bold text-[#670626] focus:outline-none focus:border-[#670626]"

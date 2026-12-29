@@ -12,6 +12,8 @@ namespace Backend.Features.Services.Implementations;
 
 public class SettingsService(ISettingsRepository settingsRepo, IAuditLogRepository auditRepo) : ISettingsService
 {
+    private static readonly SemaphoreSlim AuditChainLock = new(1, 1);
+
     public async Task<List<SettingResponse>> GetAllSettingsAsync(CancellationToken ct = default) =>
         (await settingsRepo.GetAllAsync(ct)).Select(s => new SettingResponse(
             s.Id, s.Key, s.Value, s.Category, s.Description, s.UpdatedAt
@@ -23,8 +25,10 @@ public class SettingsService(ISettingsRepository settingsRepo, IAuditLogReposito
     public async Task<List<AuditLog>> GetRecentAuditLogsAsync(int count = 50, CancellationToken ct = default) =>
         await auditRepo.GetRecentAsync(count, ct);
 
-    private async Task<bool> ExecuteUpdateSettingAsync(string key, string value, Guid adminId, CancellationToken ct) =>
-        await Task.Run(async () =>
+    private async Task<bool> ExecuteUpdateSettingAsync(string key, string value, Guid adminId, CancellationToken ct)
+    {
+        await AuditChainLock.WaitAsync(ct);
+        try
         {
             var setting = await settingsRepo.GetByKeyAsync(key, ct);
             if (setting == null)
@@ -66,5 +70,10 @@ public class SettingsService(ISettingsRepository settingsRepo, IAuditLogReposito
             }, ct);
 
             return true;
-        }, ct);
+        }
+        finally
+        {
+            AuditChainLock.Release();
+        }
+    }
 }

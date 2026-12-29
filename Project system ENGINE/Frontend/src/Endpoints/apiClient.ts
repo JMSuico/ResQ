@@ -21,6 +21,31 @@ export const getApiBaseUrl = (): string => {
   return '';
 };
 
+const getPortalMode = (): string =>
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_PORTAL_MODE
+    ? (import.meta.env.VITE_PORTAL_MODE as string).trim().toLowerCase()
+    : 'all';
+
+const getUnreachableErrorMessage = (status?: number): string => {
+  const activeBaseUrl = getApiBaseUrl();
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1', '::1'].includes((window.location.hostname || '').toLowerCase());
+
+  if (activeBaseUrl || !isLocalHost) {
+    const targetLabel = activeBaseUrl || 'backend API';
+    if (status === 502 || status === 503) {
+      return `Unable to reach ${targetLabel} (HTTP ${status}). The backend service may be waking up or temporarily unavailable; please retry shortly.`;
+    }
+    return `Unable to reach ${targetLabel}. Please verify your connection and that the backend service is online.`;
+  }
+
+  if (status === 502 || status === 503) {
+    return 'Backend API is unreachable on port 1999. Please launch the backend with ".\\start.ps1 start".';
+  }
+  return 'Backend API is unreachable. Ensure .NET backend is running on port 1999 (run ".\\start.ps1 start" or ".\\start.ps1 -Dev").';
+};
+
 export const getAuthToken = (): string | null => {
   if (typeof window === 'undefined') return null;
   try {
@@ -41,8 +66,11 @@ export const getAuthToken = (): string | null => {
 
     // 3. Port-scoped local storage
     const port = window.location.port;
-    if (port === '1996') {
-      const adminToken = localStorage.getItem(`resqtrack_token_${port}`) || localStorage.getItem('resqtrack_token_1996');
+    const isAdminPortal = getPortalMode() === 'admin' || port === '1996';
+    if (isAdminPortal) {
+      const adminToken =
+        (port ? localStorage.getItem(`resqtrack_token_${port}`) : null) ||
+        localStorage.getItem('resqtrack_token_1996');
       if (adminToken && adminToken.trim() !== '') {
         return adminToken;
       }
@@ -83,7 +111,7 @@ export const getAuthToken = (): string | null => {
 export const clearStalePortTokens = (): void => {
   if (typeof window === 'undefined') return;
   try {
-    const port = window.location.port || '1998';
+    const port = window.location.port || (getPortalMode() === 'admin' ? '1996' : '1998');
     const tabUnit = (sessionStorage.getItem('resqtrack_unit') || '').toLowerCase().trim();
     sessionStorage.removeItem('resqtrack_token');
     sessionStorage.removeItem('resqtrack_session');
@@ -131,14 +159,13 @@ export const requestJson = async <T>(url: string, options: RequestInit = {}): Pr
       url.includes('/login') || url.includes('/biometric-login') || url.includes('/register') || url.includes('/logout');
     if (response.status === 401 && !isAuthAttempt) {
       clearStalePortTokens();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('resqtrack:auth-expired'));
+      }
     }
   } catch (err: unknown) {
     const rawError = err instanceof Error ? err.message : String(err);
-    throw new ApiError(
-      'Backend API is unreachable. Ensure .NET backend is running on port 1999 (run ".\\start.ps1 start" or ".\\start.ps1 -Dev").',
-      0,
-      { raw: rawError }
-    );
+    throw new ApiError(getUnreachableErrorMessage(), 0, { raw: rawError });
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -186,7 +213,7 @@ export const requestJson = async <T>(url: string, options: RequestInit = {}): Pr
       if (response.status === 401) {
         errorMsg = 'Session expired or unauthorized. Please sign in again.';
       } else if (response.status === 502 || response.status === 503) {
-        errorMsg = 'Backend API is unreachable on port 1999. Please launch the backend with ".\\start.ps1 start".';
+        errorMsg = getUnreachableErrorMessage(response.status);
       } else {
         errorMsg = `HTTP error ${response.status}`;
       }

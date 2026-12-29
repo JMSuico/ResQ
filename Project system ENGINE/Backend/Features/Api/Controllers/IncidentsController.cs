@@ -60,7 +60,9 @@ public class IncidentsController(ITriageService triageService, IReportService re
 
     [HttpPost("incidents/analyze-image")]
     public async Task<IActionResult> AnalyzeIncidentImageAsync([FromBody] AnalyzeIncidentImageRequest request, CancellationToken ct) =>
-        Ok(await reportService.AnalyzeIncidentImageAsync(request, ct));
+        Ok(await reportService.AnalyzeIncidentImageAsync(
+            request with { SubmittedIpAddress = ClientNetworkHelper.ResolveClientIpAddress(HttpContext) },
+            ct));
 
     [HttpGet("incidents")]
     public async Task<IActionResult> GetAllIncidentsAsync(CancellationToken ct) =>
@@ -101,11 +103,23 @@ public class IncidentsController(ITriageService triageService, IReportService re
         {
             if (request.UnitIds is { Count: > 0 })
             {
-                var (multiSuccess, multiError) = await triageService.AllocateUnitsAsync(
+                IReadOnlyDictionary<Guid, int>? unitResponderCounts = request.UnitResponderCounts;
+                if (unitResponderCounts is null &&
+                    request.RequestedResponderCount is { } requestedCount &&
+                    request.UnitIds.Count == 1)
+                {
+                    unitResponderCounts = new Dictionary<Guid, int>
+                    {
+                        [request.UnitIds[0]] = requestedCount
+                    };
+                }
+
+                var (multiSuccess, multiError) = await triageService.AllocateUnitsWithHeadcountAsync(
                     id,
                     CurrentUserId,
                     request.UnitIds,
                     request.Append,
+                    unitResponderCounts,
                     ct);
                 return multiSuccess
                     ? Ok(new { message = "Units successfully allocated.", reportId = id, unitIds = request.UnitIds, @event = "resqtrack:report" })
@@ -115,7 +129,12 @@ public class IncidentsController(ITriageService triageService, IReportService re
             if ((request.UnitId ?? request.ResponderId) is not { } targetId)
                 return BadRequest(new { message = "Target unitId or responderId is required." });
 
-            var (success, error) = await triageService.AllocateUnitAsync(id, CurrentUserId, targetId, ct);
+            int? count = request.RequestedResponderCount ??
+                (request.UnitResponderCounts is not null && request.UnitResponderCounts.TryGetValue(targetId, out int c)
+                    ? c
+                    : null);
+
+            var (success, error) = await triageService.AllocateUnitWithHeadcountAsync(id, CurrentUserId, targetId, count, ct);
             return success
                 ? Ok(new { message = "Unit successfully allocated.", reportId = id.ToString(), responderId = targetId.ToString() })
                 : BadRequest(new { message = error });
@@ -174,9 +193,16 @@ public class IncidentsController(ITriageService triageService, IReportService re
         if (!mayAccess)
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for authorized reports." });
 
-        return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
-            ? Ok(new { message = "Distress beacon telemetry recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })
-            : NotFound();
+        try
+        {
+            return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
+                ? Ok(new { message = "Distress beacon telemetry recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })
+                : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [HttpPut("reports/{id:guid}/severity")]

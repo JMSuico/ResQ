@@ -691,6 +691,9 @@ export const UserManagementPage: React.FC = () => {
             <div className="flex items-center gap-1.5">
               <span className="text-xs uppercase tracking-wider">Rows:</span>
               <select
+                id="admin-users-page-size"
+                name="pageSize"
+                aria-label="Users per page"
                 value={pageSize}
                 onChange={(e) => setPageSize(Number(e.target.value))}
                 className="bg-[#E9D9D0] border border-[#670626]/20 rounded-lg px-2.5 py-1 text-sm text-[#670626] font-bold font-mono"

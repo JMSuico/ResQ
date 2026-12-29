@@ -1,5 +1,5 @@
 // [Layer: UserRoles/Features/Pages/CiviliansPanel]
-// Responsibility: Detailed incident submission screen ("Reports Incident") with live GPS tracking,
+// Responsibility: Detailed incident submission screen ("Report Incident") with live GPS tracking,
 // auto-resolved Katipunan street address, live camera capture / image upload with clean un-watermarked AI vision analysis,
 // visible AI Processing & Auto-Approve Evaluation indicator synced with fail-closed server rules,
 // optional personal contact text field (no tel: links), pre-submission confirmation modal, and clean receipt.
@@ -543,7 +543,8 @@ export const ReportAccidentPage: React.FC = () => {
   const lastWarnedNonIncidentKeyRef = useRef<string | null>(null);
 
   const isLiveCameraMode =
-    evidenceMode === 'LIVE_CAMERA' || captureMetadata?.captureSource === 'LIVE_CAMERA';
+    Boolean(imageDataUrl) &&
+    (evidenceMode === 'LIVE_CAMERA' || captureMetadata?.captureSource === 'LIVE_CAMERA');
 
   useEffect(() => {
     const prev = prevCoordsRef.current;
@@ -778,6 +779,7 @@ export const ReportAccidentPage: React.FC = () => {
   };
 
   const handleCaptureComplete = (dataUrl: string, meta: CameraCaptureMetadata): void => {
+    if (!dataUrl || !dataUrl.trim()) return;
     setError(null);
     setIsNonIncidentModalOpen(false);
     lastWarnedNonIncidentKeyRef.current = null;
@@ -936,7 +938,7 @@ export const ReportAccidentPage: React.FC = () => {
   const isBlurryPhoto = Boolean(captureMetadata?.isBlurry || aiAnalysis?.isBlurryImage);
   const isAiNonIncident = isAiNonIncidentResult(aiAnalysis);
   const isBlockedNonIncident =
-    !isBlurryPhoto && Boolean(aiAnalysis?.isNonIncidentRejection || isAiNonIncident);
+    Boolean(aiAnalysis?.isNonIncidentRejection || isAiNonIncident);
 
   useEffect(() => {
     if (!isBlockedNonIncident || isAnalyzingAi) {
@@ -1285,7 +1287,7 @@ export const ReportAccidentPage: React.FC = () => {
               Submission Receipt
             </span>
             <h1 className="text-2xl md:text-3xl font-black text-[#F7F1EA] tracking-tight mt-0.5">
-              Reports Incident Logged
+              Report Incident Logged
             </h1>
           </div>
           <CivilianButton
@@ -1429,7 +1431,7 @@ export const ReportAccidentPage: React.FC = () => {
             Katipunan Incident Filing
           </span>
           <h1 className="text-2xl md:text-3xl font-black text-[#F7F1EA] tracking-tight mt-0.5">
-            Reports Incident
+            Report Incident
           </h1>
           <p className="text-sm text-[#E9D9D0] mt-1">
             Direct to LDRRMO, RHU, BFP, and PNP.
@@ -1616,7 +1618,7 @@ export const ReportAccidentPage: React.FC = () => {
 
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-sm font-bold text-[#670626]">
+              <label htmlFor="incident-plus-code-location" className="text-sm font-bold text-[#670626]">
                 Plus Code Location
               </label>
               {hasEditedLocation && (
@@ -1633,6 +1635,8 @@ export const ReportAccidentPage: React.FC = () => {
               )}
             </div>
             <input
+              id="incident-plus-code-location"
+              name="incident-plus-code-location"
               type="text"
               value={locationLabel}
               maxLength={255}
@@ -1667,6 +1671,7 @@ export const ReportAccidentPage: React.FC = () => {
           <input
             ref={fileUploadInputRef}
             id="incident-image-upload-input"
+            name="incident-image-upload-input"
             type="file"
             accept="image/jpeg,image/png,image/webp"
             onChange={handleFileUploadChange}
@@ -1732,7 +1737,6 @@ export const ReportAccidentPage: React.FC = () => {
                       if (!isHardwareGeolocated && coords.isFallback) {
                         refreshLocation();
                       }
-                      setEvidenceMode('LIVE_CAMERA');
                       setIsCameraOpen(true);
                     }}
                     icon={<Camera className="w-5 h-5" />}
@@ -1764,7 +1768,6 @@ export const ReportAccidentPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          setEvidenceMode('LIVE_CAMERA');
                           setIsCameraOpen(true);
                         }}
                         className="text-sm font-mono text-[#670626] hover:text-[#4A041A] underline font-bold flex items-center gap-1.5 cursor-pointer"
@@ -1797,7 +1800,7 @@ export const ReportAccidentPage: React.FC = () => {
           </div>
 
           {/* Blurry Image Info Banner — Allows submission into Manual Verification */}
-          {imageDataUrl && !isAnalyzingAi && isBlurryPhoto && (
+          {imageDataUrl && !isAnalyzingAi && isBlurryPhoto && !isBlockedNonIncident && (
             <div
               id="incident-blurry-manual-verification-banner"
               className="p-3.5 rounded-xl bg-amber-50 border-2 border-amber-400 text-amber-950 text-xs font-mono font-bold flex items-center gap-2.5 shadow-sm"
@@ -2331,10 +2334,12 @@ export const ReportAccidentPage: React.FC = () => {
           ) : (
             <>
               <div className="flex flex-col gap-1.5">
-                <label className="text-sm font-bold text-[#670626]">
+                <label htmlFor="incident-title" className="text-sm font-bold text-[#670626]">
                   Title <span className="text-[#A83B4D]">*</span>
                 </label>
                 <input
+                  id="incident-title"
+                  name="incident-title"
                   type="text"
                   value={title}
                   maxLength={200}
@@ -2456,8 +2461,10 @@ export const ReportAccidentPage: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-sm font-bold text-[#670626]">Severity</label>
+                  <label htmlFor="incident-severity" className="text-sm font-bold text-[#670626]">Severity</label>
                   <select
+                    id="incident-severity"
+                    name="incident-severity"
                     value={severity}
                     onChange={(e) => setSeverity(e.target.value)}
                     className="px-4 py-3 bg-[#E9D9D0] border border-[#670626]/20 rounded-xl text-sm text-[#670626] font-bold focus:outline-none focus:border-[#670626]"
@@ -2471,11 +2478,13 @@ export const ReportAccidentPage: React.FC = () => {
 
                 {/* Personal Contact Number Text Input (Strictly text only, ZERO tel: links) */}
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-sm font-bold text-[#670626]">
+                  <label htmlFor="incident-contact-number" className="text-sm font-bold text-[#670626]">
                     Contact Number{' '}
                     <span className="text-[#A83B4D] font-normal">(Optional)</span>
                   </label>
                   <input
+                    id="incident-contact-number"
+                    name="incident-contact-number"
                     type="text"
                     value={reporterContactNumber}
                     maxLength={40}
@@ -2487,10 +2496,12 @@ export const ReportAccidentPage: React.FC = () => {
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-sm font-bold text-[#670626]">
+                <label htmlFor="incident-notes" className="text-sm font-bold text-[#670626]">
                   Notes <span className="text-[#A83B4D] font-normal">(Optional)</span>
                 </label>
                 <textarea
+                  id="incident-notes"
+                  name="incident-notes"
                   value={note}
                   maxLength={2000}
                   onChange={(e) => setNote(e.target.value)}
@@ -2541,7 +2552,7 @@ export const ReportAccidentPage: React.FC = () => {
       <CivilianModalCard
         isOpen={isConfirmModalOpen}
         onClose={() => setIsConfirmModalOpen(false)}
-        title="Confirm Reports Incident"
+        title="Confirm Report Incident"
         size="md"
       >
         {(() => {
@@ -2732,7 +2743,6 @@ export const ReportAccidentPage: React.FC = () => {
               size="md"
               onClick={() => {
                 setIsNonIncidentModalOpen(false);
-                setEvidenceMode('LIVE_CAMERA');
                 setIsCameraOpen(true);
               }}
               icon={<Camera className="w-4 h-4" />}
@@ -2757,12 +2767,9 @@ export const ReportAccidentPage: React.FC = () => {
         isOpen={isCameraOpen}
         onClose={() => {
           setIsCameraOpen(false);
-          if (!imageDataUrl && captureMetadata?.captureSource !== 'LIVE_CAMERA') {
-            setEvidenceMode('NONE');
-          }
         }}
         onCapture={handleCaptureComplete}
-        title="Reports Incident Camera"
+        title="Report Incident Camera"
         categoryHint={hasUserSelectedCategory ? category : undefined}
         titleHint={title}
         noteHint={note}

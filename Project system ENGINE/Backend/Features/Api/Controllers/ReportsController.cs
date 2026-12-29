@@ -102,7 +102,7 @@ public class ReportsController(
         string? path = await reportService.GetReportImagePathAsync(id, ct);
         if (string.IsNullOrWhiteSpace(path) ||
             !CaptureStorageHelper.IsPathWithinAllowedRoots(path) ||
-            !System.IO.File.Exists(path))
+            !await CaptureStorageHelper.CaptureExistsAsync(path, ct))
             return NotFound(new { message = "No image is attached to this report." });
 
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(path, ct);
@@ -134,10 +134,20 @@ public class ReportsController(
     }
 
     [HttpPost("{id:guid}/evidences")]
-    public async Task<IActionResult> AddReportEvidenceAsync(Guid id, [FromBody] CreateReportEvidenceRequest request, CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin()
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Responders and LDRRMO Administrators may upload incident evidences." })
-            : await reportService.AddReportEvidenceAsync(
+    public async Task<IActionResult> AddReportEvidenceAsync(Guid id, [FromBody] CreateReportEvidenceRequest request, CancellationToken ct)
+    {
+        if (HttpContext?.Items["UserRole"] is not UserRole)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!IsAuthorizedResponderOrAdmin())
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Responders and LDRRMO Administrators may upload incident evidences." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only upload evidences for reports you have access to." });
+
+        try
+        {
+            return await reportService.AddReportEvidenceAsync(
                 id,
                 request,
                 CurrentUserId == Guid.Empty ? null : CurrentUserId,
@@ -149,6 +159,12 @@ public class ReportsController(
                 { Success: false, Error: var err } => BadRequest(new { message = err }),
                 { Evidence: var evidence } => StatusCode(StatusCodes.Status201Created, evidence)
             };
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
 
     [HttpGet("{reportId:guid}/evidences/{evidenceId:guid}")]
     public async Task<IActionResult> GetReportEvidenceFileAsync(Guid reportId, Guid evidenceId, CancellationToken ct)
@@ -163,7 +179,7 @@ public class ReportsController(
         if (evidence is null ||
             string.IsNullOrWhiteSpace(evidence.FilePath) ||
             !CaptureStorageHelper.IsPathWithinAllowedRoots(evidence.FilePath) ||
-            !System.IO.File.Exists(evidence.FilePath))
+            !await CaptureStorageHelper.CaptureExistsAsync(evidence.FilePath, ct))
             return NotFound(new { message = "Evidence record not found." });
 
         var (bytes, contentType) = await CaptureStorageHelper.ReadCaptureFileAsync(evidence.FilePath, ct);
@@ -171,8 +187,16 @@ public class ReportsController(
     }
 
     [HttpGet("{id:guid}/feedback")]
-    public async Task<IActionResult> GetReportFeedbackAsync(Guid id, CancellationToken ct) =>
-        Ok(await reportService.GetReportFeedbackAsync(id, ct));
+    public async Task<IActionResult> GetReportFeedbackAsync(Guid id, CancellationToken ct)
+    {
+        if (HttpContext?.Items["UserRole"] is not UserRole)
+            return Unauthorized(new { message = "Authentication session required." });
+
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only view feedback for reports you have access to." });
+
+        return Ok(await reportService.GetReportFeedbackAsync(id, ct));
+    }
 
     [HttpPost("{id:guid}/feedback")]
     public async Task<IActionResult> SubmitReportFeedbackAsync(Guid id, [FromBody] SubmitReportFeedbackRequest request, CancellationToken ct)
@@ -183,12 +207,19 @@ public class ReportsController(
         if (!await CallerMayAccessReportAsync(id, ct, requireOwnReportForCivilian: true))
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only submit feedback on your own reports." });
 
-        return await reportService.SubmitReportFeedbackAsync(id, CurrentUserId, request, ct) switch
+        try
         {
-            { NotFound: true, Error: var err } => NotFound(new { message = err }),
-            { Success: false, Error: var err } => BadRequest(new { message = err }),
-            { Feedback: var feedback } => Ok(feedback)
-        };
+            return await reportService.SubmitReportFeedbackAsync(id, CurrentUserId, request, ct) switch
+            {
+                { NotFound: true, Error: var err } => NotFound(new { message = err }),
+                { Success: false, Error: var err } => BadRequest(new { message = err }),
+                { Feedback: var feedback } => Ok(feedback)
+            };
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [HttpPost("{id:guid}/beacon")]
@@ -200,9 +231,16 @@ public class ReportsController(
         if (!await CallerMayAccessReportAsync(id, ct, requireOwnReportForCivilian: true))
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only send distress beacons for your own reports." });
 
-        return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
-            ? Ok(new { message = "Distress beacon recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })
-            : NotFound();
+        try
+        {
+            return await reportService.RecordDistressBeaconAsync(id, beacon, ct)
+                ? Ok(new { message = "Distress beacon recorded (1 BPM).", reportId = id, latitude = beacon.Latitude, longitude = beacon.Longitude })
+                : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [HttpPost("{id:guid}/ai-auto-approve")]
@@ -234,22 +272,32 @@ public class ReportsController(
         if (role != UserRole.Responder && role != UserRole.LDRRMO_Admin)
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Responders and LDRRMO Administrators may submit closure evidence." });
 
-        var (actorUnit, actorName) = await ResolveCallerIdentityAsync(ct);
-        return await reportService.SubmitClosureEvidenceAsync(
-            id,
-            request,
-            CurrentUserId,
-            role,
-            actorUnit,
-            actorName,
-            EvidencesDirectory,
-            ct) switch
+        if (!await CallerMayAccessReportAsync(id, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "You may only submit closure evidence for reports you have access to." });
+
+        try
         {
-            { NotFound: true, Error: var err } => NotFound(new { message = err }),
-            { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
-            { Success: false, Error: var err } => BadRequest(new { message = err }),
-            { Result: var result } => Ok(result)
-        };
+            var (actorUnit, actorName) = await ResolveCallerIdentityAsync(ct);
+            return await reportService.SubmitClosureEvidenceAsync(
+                id,
+                request,
+                CurrentUserId,
+                role,
+                actorUnit,
+                actorName,
+                EvidencesDirectory,
+                ct) switch
+            {
+                { NotFound: true, Error: var err } => NotFound(new { message = err }),
+                { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
+                { Success: false, Error: var err } => BadRequest(new { message = err }),
+                { Result: var result } => Ok(result)
+            };
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [HttpPost("{id:guid}/approve-closure")]
@@ -264,21 +312,44 @@ public class ReportsController(
         if (role != UserRole.LDRRMO_Admin)
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may approve incident closure." });
 
-        var (_, actorName) = await ResolveCallerIdentityAsync(ct);
-        return await reportService.ApproveClosureAsync(
-            id,
-            request,
-            CurrentUserId,
-            role,
-            actorName,
-            ct) switch
+        try
         {
-            { NotFound: true, Error: var err } => NotFound(new { message = err }),
-            { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
-            { Success: false, Error: var err } => BadRequest(new { message = err }),
-            { Result: var result } => Ok(result)
-        };
+            var (_, actorName) = await ResolveCallerIdentityAsync(ct);
+            return await reportService.ApproveClosureAsync(
+                id,
+                request,
+                CurrentUserId,
+                role,
+                actorName,
+                ct) switch
+            {
+                { NotFound: true, Error: var err } => NotFound(new { message = err }),
+                { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
+                { Success: false, Error: var err } => BadRequest(new { message = err }),
+                { Result: var result } => Ok(result)
+            };
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
+
+    [HttpPut("{id:guid}")]
+    public async Task<IActionResult> UpdateReportAsync(
+        Guid id,
+        [FromBody] UpdateReportRequest request,
+        CancellationToken ct) =>
+        HttpContext?.Items["UserRole"] is not UserRole role || CurrentUserId == Guid.Empty
+            ? Unauthorized(new { message = "Authentication session required." })
+            : await reportService.UpdateReportAsync(id, request, CurrentUserId, role, ct) switch
+            {
+                { NotFound: true, Error: var err } => NotFound(new { message = err }),
+                { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
+                { Conflict: true, Error: var err } => Conflict(new { message = err }),
+                { Success: false, Error: var err } => BadRequest(new { message = err }),
+                { Report: var report } => Ok(new { message = "Report updated successfully.", report, @event = "resqtrack:report" })
+            };
 
     [HttpPut("{id:guid}/investigation-status")]
     public async Task<IActionResult> UpdateInvestigationStatusAsync(

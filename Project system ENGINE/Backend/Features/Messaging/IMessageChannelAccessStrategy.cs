@@ -209,6 +209,14 @@ public sealed class DirectMessageAccessStrategy : IMessageChannelAccessStrategy
                 "Direct message recipient account is suspended.");
         }
 
+        if (recipient.Status != AccountStatus.Verified)
+        {
+            return MessageChannelKeyHelper.Denied(
+                MessageChannelType.Direct,
+                normalizedKey,
+                "Direct message recipient account is not verified.");
+        }
+
         string firstGroup = $"user:{firstId:D}";
         string secondGroup = $"user:{secondId:D}";
         string[] orderedGroups = string.CompareOrdinal(firstGroup, secondGroup) <= 0

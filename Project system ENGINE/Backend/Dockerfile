@@ -27,8 +27,8 @@ COPY --from=build /app/publish .
 COPY Scripts/ /app/Scripts/
 RUN mkdir -p /app/server-data/uploads/captures /app/server-data/uploads/reports /app/LocalConfig
 
+# Leave ASPNETCORE_URLS unset so Render's injected PORT is honored via RuntimePortabilityHelper (falls back to 0.0.0.0:1999 locally)
 EXPOSE 1999
-ENV ASPNETCORE_URLS=http://0.0.0.0:1999
 ENV ASPNETCORE_ENVIRONMENT=Production
 
 ENTRYPOINT ["dotnet", "Backend.dll"]

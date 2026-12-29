@@ -164,7 +164,8 @@ public static class DispatchAllocationHelper
                 DispatchRequestCode: record.RequestCode,
                 DispatchStatus: record.Status,
                 IsPrimary: isPrimary,
-                DispatchedAtUtc: record.CreatedAtUtc));
+                DispatchedAtUtc: record.CreatedAtUtc,
+                RequestedResponderCount: record.RequestedResponderCount > 0 ? record.RequestedResponderCount : 1));
         }
 
         bool isActiveReportStatus = report.Status is ReportStatus.Allocated

@@ -53,14 +53,16 @@ const CLOSED_OR_REJECTED_INCIDENT_STATUSES = new Set([
 export const normalizeIncidentId = (id?: string | null): string =>
   (id || '').trim().replace(/^(my-report-|community-report-)/i, '');
 
-export const isTerminalDispatchStatus = (status?: string | null): boolean =>
-  TERMINAL_DISPATCH_STATUSES.has((status || '').trim().toUpperCase());
+export const isTerminalDispatchStatus = (status?: string | null): boolean => {
+  const upper = (status || '').trim().toUpperCase();
+  return upper === 'CANCELLED' || upper === 'CANCELED' || TERMINAL_DISPATCH_STATUSES.has(upper);
+};
 
 export const isActiveDispatchRecord = (req: DispatchRequestRecord): boolean => {
   const upper = (req.status || '').trim().toUpperCase();
-  if (isTerminalDispatchStatus(upper)) return false;
+  if (!upper || isTerminalDispatchStatus(upper)) return false;
   if (upper === 'PENDING' && req.direction !== 'ADMIN_ORDER') return false;
-  return true;
+  return ACTIVE_DISPATCH_RECORD_STATUSES.has(upper) || (upper === 'PENDING' && req.direction === 'ADMIN_ORDER');
 };
 
 export type NormalizedDispatchedAgency = 'RHU' | 'FIRE' | 'PNP' | 'UNIT';
@@ -147,8 +149,7 @@ export const computeActiveDispatchedUnits = (
     if (isTerminalDispatchStatus(statusUpper)) return;
     const activeRecord =
       ACTIVE_DISPATCH_RECORD_STATUSES.has(statusUpper) ||
-      statusUpper !== 'PENDING' ||
-      req.direction === 'ADMIN_ORDER';
+      (statusUpper === 'PENDING' && req.direction === 'ADMIN_ORDER');
     if (!activeRecord) return;
 
     const unitId = (req.allocatedUnitId || req.responderId || req.targetUnit || req.id || '').trim();

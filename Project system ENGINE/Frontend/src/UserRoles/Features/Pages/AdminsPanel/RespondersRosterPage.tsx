@@ -31,6 +31,8 @@ import { CLAY_SURFACE, CLAY_WELL } from './Shared/adminCommandHelpers';
 
 export type ExtendedDutyUnit = DutyUnit;
 
+const formatUnitCount = (count: number): string => (count === 1 ? '1 Unit' : `${count} Units`);
+
 export const RespondersRosterPage: FC = () => {
   const [roster, setRoster] = useState<ExtendedDutyUnit[]>([]);
   const [searchRaw, setSearchRaw] = useState<string>('');
@@ -195,7 +197,7 @@ export const RespondersRosterPage: FC = () => {
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold">RHU (Medical)</p>
             <HeartPulse className="w-4 h-4 text-[#670626]" />
           </div>
-          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{rhuCount} Units</h3>
+          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{formatUnitCount(rhuCount)}</h3>
           <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Emergency Medical</span>
         </div>
 
@@ -204,7 +206,7 @@ export const RespondersRosterPage: FC = () => {
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold">PNP (Police)</p>
             <Shield className="w-4 h-4 text-sky-700" />
           </div>
-          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{pnpCount} Units</h3>
+          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{formatUnitCount(pnpCount)}</h3>
           <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Law Enforcement</span>
         </div>
 
@@ -213,7 +215,7 @@ export const RespondersRosterPage: FC = () => {
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold">BFP (Fire)</p>
             <Flame className="w-4 h-4 text-orange-700" />
           </div>
-          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{bfpCount} Units</h3>
+          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{formatUnitCount(bfpCount)}</h3>
           <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Fire & Hazmat</span>
         </div>
 
@@ -222,7 +224,7 @@ export const RespondersRosterPage: FC = () => {
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold">Off-Duty Shift</p>
             <Clock className="w-4 h-4 text-[#A83B4D]" />
           </div>
-          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{offDutyCount} Units</h3>
+          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{formatUnitCount(offDutyCount)}</h3>
           <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Reserve Shift</span>
         </div>
 
@@ -231,7 +233,7 @@ export const RespondersRosterPage: FC = () => {
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold">Standby Ready</p>
             <Activity className="w-4 h-4 text-emerald-700" />
           </div>
-          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{standbyCount} Units</h3>
+          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{formatUnitCount(standbyCount)}</h3>
           <span className="text-xs text-[#A83B4D] font-mono mt-0.5">Personnel: {totalPersonnelCount}</span>
         </div>
       </div>
@@ -335,6 +337,9 @@ export const RespondersRosterPage: FC = () => {
 
                     <td className="py-3.5 px-4">
                       <select
+                        id={`roster-status-${u.id}`}
+                        name="dutyStatus"
+                        aria-label={`Duty status for ${u.unitName || u.unitCode || u.id}`}
                         value={u.status}
                         onChange={(e) =>
                           void handleUpdateStatus(
@@ -364,7 +369,9 @@ export const RespondersRosterPage: FC = () => {
                       <div className="flex flex-col text-sm text-[#670626]">
                         <span className="font-mono text-xs font-bold flex items-center gap-1.5">
                           <Users className="w-3.5 h-3.5 text-[#A83B4D]" />
-                          {u.activePersonnelCount || 1} Officers
+                          {(u.activePersonnelCount || 1) === 1
+                            ? '1 Officer'
+                            : `${u.activePersonnelCount || 1} Officers`}
                         </span>
                         <span className="text-xs font-mono text-[#A83B4D] flex items-center gap-1.5 mt-0.5">
                           <Clock className="w-3.5 h-3.5" />
@@ -412,6 +419,9 @@ export const RespondersRosterPage: FC = () => {
                   <h3 className="font-bold text-[#670626] text-base mt-0.5">{u.unitName || 'Officer'}</h3>
                 </div>
                 <select
+                  id={`roster-card-status-${u.id}`}
+                  name="dutyStatus"
+                  aria-label={`Duty status for ${u.unitName || u.unitCode || u.id}`}
                   value={u.status}
                   onChange={(e) =>
                     void handleUpdateStatus(
@@ -467,6 +477,9 @@ export const RespondersRosterPage: FC = () => {
         <div className="flex items-center gap-2">
           <span>Show</span>
           <select
+            id="responders-page-size"
+            name="pageSize"
+            aria-label="Responders per page"
             value={pageSize}
             onChange={(e) => setPageSize(Number(e.target.value))}
             className="bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] font-bold text-sm rounded-lg px-2.5 py-1"
@@ -477,7 +490,7 @@ export const RespondersRosterPage: FC = () => {
               </option>
             ))}
           </select>
-          <span>per page (Total: {totalItems} units)</span>
+          <span>per page (Total: {totalItems === 1 ? '1 unit' : `${totalItems} units`})</span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -538,6 +551,9 @@ export const RespondersRosterPage: FC = () => {
                   </div>
                 </div>
                 <select
+                  id={`roster-modal-status-${u.id}`}
+                  name="dutyStatus"
+                  aria-label={`Duty status for ${u.unitName || u.unitCode || u.id}`}
                   value={u.status}
                   onChange={(e) =>
                     void handleUpdateStatus(

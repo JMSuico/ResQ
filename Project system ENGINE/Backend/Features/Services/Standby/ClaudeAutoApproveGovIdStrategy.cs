@@ -233,6 +233,11 @@ public class ClaudeAutoApproveGovIdStrategy : IStandbyGovIdAutoApproveStrategy
 
     private static string? ResolveExistingFilePath(string rawPath)
     {
+        if (SupabaseCaptureStorageStrategy.IsSupabaseCaptureUri(rawPath))
+        {
+            return rawPath;
+        }
+
         if (CaptureStorageHelper.IsPathWithinAllowedRoots(rawPath) && File.Exists(rawPath))
         {
             return rawPath;

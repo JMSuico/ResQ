@@ -281,7 +281,10 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
         {/* Photo Evidence Uploader */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <label className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#670626]">
+            <label
+              htmlFor="responder-closure-scene-photo"
+              className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#670626]"
+            >
               <Camera className="w-3.5 h-3.5 text-[#A83B4D]" />
               <span>Scene Photo</span>
             </label>
@@ -301,6 +304,8 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
 
           <input
             ref={fileInputRef}
+            id="responder-closure-scene-photo"
+            name="scenePhoto"
             type="file"
             accept="image/*"
             capture="environment"
@@ -359,10 +364,10 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
 
         {/* Requested Outcome Toggle */}
         <div className="space-y-1.5">
-          <label className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#670626]">
+          <span className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#670626]">
             <Clock className="w-3.5 h-3.5 text-[#A83B4D]" />
             <span>Case Outcome</span>
-          </label>
+          </span>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {outcomeOptions.map((opt) => {
               const isSelected = requestedOutcome === opt.value;
@@ -394,10 +399,15 @@ export const ResponderClosureEvidenceModal: FC<ResponderClosureEvidenceModalProp
 
         {/* Responder Notes */}
         <div className="space-y-1.5">
-          <label className="block text-xs font-extrabold uppercase tracking-wider text-[#670626]">
+          <label
+            htmlFor="responder-closure-field-notes"
+            className="block text-xs font-extrabold uppercase tracking-wider text-[#670626]"
+          >
             Field Notes
           </label>
           <textarea
+            id="responder-closure-field-notes"
+            name="notes"
             rows={3}
             value={notes}
             disabled={Boolean(submissionResult)}

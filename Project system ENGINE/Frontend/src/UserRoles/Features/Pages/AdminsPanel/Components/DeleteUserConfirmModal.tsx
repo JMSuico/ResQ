@@ -3,7 +3,7 @@
 // Stitch Warm Ivory (#F7F1EA) + Soft Beige (#E9D9D0) + Cherry (#670626) claymorphic styling.
 // Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis.
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, ShieldAlert, Trash2 } from 'lucide-react';
 import { deleteUser, UserDetail, UserSummary } from '@/Endpoints/adminGovernanceApi';
 import { AdminButton } from '../Shared/AdminButton';
@@ -27,6 +27,10 @@ export const DeleteUserConfirmModal: React.FC<DeleteUserConfirmModalProps> = ({
 }) => {
   const [isDeleting, setIsDeleting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setErrorMessage(null);
+  }, [isOpen, user?.id]);
 
   const handleDelete = async () => {
     if (!user) return;

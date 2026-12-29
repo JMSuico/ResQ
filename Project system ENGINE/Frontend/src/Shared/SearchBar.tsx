@@ -4,7 +4,7 @@
 // Universal lambda expressions (=>).
 // DO NOT put feature-specific or API business logic here.
 
-import React, { FC } from 'react';
+import React, { FC, useId } from 'react';
 import { Search, X } from 'lucide-react';
 
 export interface SearchBarProps {
@@ -15,6 +15,9 @@ export interface SearchBarProps {
   className?: string;
   shortcutKey?: string;
   autoFocus?: boolean;
+  id?: string;
+  name?: string;
+  ariaLabel?: string;
 }
 
 export const SearchBar: FC<SearchBarProps> = ({
@@ -25,7 +28,14 @@ export const SearchBar: FC<SearchBarProps> = ({
   className = '',
   shortcutKey = '⌘K',
   autoFocus = false,
+  id,
+  name,
+  ariaLabel,
 }) => {
+  const generatedId = useId();
+  const effectiveId = id || `search-bar-${generatedId}`;
+  const effectiveName = name || effectiveId;
+
   const handleClear = () => {
     onChange('');
     onClear?.();
@@ -37,11 +47,14 @@ export const SearchBar: FC<SearchBarProps> = ({
         <Search className="w-4 h-4" />
       </div>
       <input
+        id={effectiveId}
+        name={effectiveName}
         type="text"
         autoFocus={autoFocus}
         value={value}
         onChange={(e: React.ChangeEvent<HTMLInputElement>) => onChange(e.target.value)}
         placeholder={placeholder}
+        aria-label={ariaLabel || placeholder}
         className="w-full bg-[#FFFBF7] pl-10 pr-14 py-2 rounded-xl text-sm text-[#3B1722] placeholder-[#9B727D] border border-[#D8C1B5] hover:border-[#A83B4D] focus:outline-none focus:border-[#670626] focus:ring-2 focus:ring-[#A83B4D]/25 shadow-[inset_0_2px_4px_rgba(103,6,38,0.05)] transition-all duration-150"
       />
       {value ? (

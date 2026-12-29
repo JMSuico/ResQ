@@ -362,12 +362,15 @@ export const ResponderProfile: React.FC = () => {
 
             {isEditing && (
               <label
+                htmlFor="responder-avatar-overlay-input"
                 className="absolute inset-0 bg-[#4A041A]/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-[#F7F1EA] text-xs font-mono font-bold"
                 title="Upload Officer Photo"
               >
                 <Camera className="w-5 h-5 mb-0.5 text-[#F7F1EA]" />
                 <span>Photo</span>
                 <input
+                  id="responder-avatar-overlay-input"
+                  name="avatarOverlay"
                   type="file"
                   accept="image/*"
                   disabled={!isEditing}
@@ -403,10 +406,15 @@ export const ResponderProfile: React.FC = () => {
 
             {isEditing && (
               <div className="flex items-center gap-4 mt-2">
-                <label className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
+                <label
+                  htmlFor="responder-avatar-upload-input"
+                  className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5"
+                >
                   <Camera className="w-4 h-4" />
                   <span>Upload Photo</span>
                   <input
+                    id="responder-avatar-upload-input"
+                    name="avatarUpload"
                     type="file"
                     accept="image/*"
                     disabled={!isEditing}
@@ -482,8 +490,10 @@ export const ResponderProfile: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
             <div className="flex flex-col gap-1.5">
-              <label className="text-[#670626] text-xs font-bold">Radio Frequency (Optional)</label>
+              <label htmlFor="responder-radio-frequency" className="text-[#670626] text-xs font-bold">Radio Frequency (Optional)</label>
               <input
+                id="responder-radio-frequency"
+                name="radioFrequency"
                 type="text"
                 value={radioFreq}
                 disabled={!isEditing}
@@ -494,8 +504,10 @@ export const ResponderProfile: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-[#670626] text-xs font-bold">Station / Call Sign</label>
+              <label htmlFor="responder-station-callsign" className="text-[#670626] text-xs font-bold">Station / Call Sign</label>
               <input
+                id="responder-station-callsign"
+                name="stationCallSign"
                 type="text"
                 value={apparatusPlate}
                 disabled={!isEditing}
@@ -506,8 +518,10 @@ export const ResponderProfile: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-[#670626] text-xs font-bold">Contact Number</label>
+              <label htmlFor="responder-contact-number" className="text-[#670626] text-xs font-bold">Contact Number</label>
               <input
+                id="responder-contact-number"
+                name="contactNumber"
                 type="text"
                 value={emergencyPhone}
                 disabled={!isEditing}

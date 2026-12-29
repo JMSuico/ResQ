@@ -1,7 +1,7 @@
 // [Layer: UserRoles/Features/Pages/RespondersPanel]
 // Responsibility: Tactical field operations console for RHU, BFP Fire, and PNP units with live dispatches,
 // closure evidence submission, and satellite GPS radar
-// strictly backed by PostgreSQL /api/reports, /api/incidents/fixtures, and /api/responder-ops/roster.
+// strictly backed by PostgreSQL /api/reports and /api/responder-ops/roster.
 // Stitch Official Cherry (#670626) / Warm Ivory (#F7F1EA) / Soft Beige (#E9D9D0) / Muted Cherry (#A83B4D) Clay Design System.
 // Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis, ZERO external Unsplash URLs.
 
@@ -20,6 +20,7 @@ import {
 } from '@/Endpoints/reportsApi';
 import {
   getRoleAnalyticsDashboard,
+  parseUtcTimestamp,
   toManilaParts,
   RoleAnalyticsDashboardDto
 } from '@/Endpoints/analyticsApi';
@@ -32,7 +33,6 @@ import {
   resolvePointerCategory,
   resolveSeverityBadgeClasses
 } from '@/Shared/radarPointerCategories';
-import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import {
   getDutyRoster,
   updateUnitDutyStatus,
@@ -385,7 +385,6 @@ export const ResponderDashboard: React.FC = () => {
 
   const [allReports, setAllReports] = useState<ReportItem[]>([]);
   const [dispatches, setDispatches] = useState<ReportItem[]>([]);
-  const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
   const [roster, setRoster] = useState<DutyUnit[]>([]);
   const [fieldStatus, setFieldStatus] = useState<FieldStatusType>('AVAILABLE');
   const [pendingStatusTarget, setPendingStatusTarget] = useState<FieldStatusType | null>(null);
@@ -441,10 +440,9 @@ export const ResponderDashboard: React.FC = () => {
   const loadData = useCallback(async () => {
     if (!session) return;
     try {
-      const [allReps, agencyReps, fixs, rost, roleAnalytics] = await Promise.all([
+      const [allReps, agencyReps, rost, roleAnalytics] = await Promise.all([
         getAllReports().catch(() => [] as ReportItem[]),
         getAgencyReports(activeUnit).catch(() => [] as ReportItem[]),
-        getIncidentFixtures().catch(() => [] as IncidentFixture[]),
         getDutyRoster(activeUnit).catch(() => [] as DutyUnit[]),
         getRoleAnalyticsDashboard('30d').catch(() => null)
       ]);
@@ -452,7 +450,6 @@ export const ResponderDashboard: React.FC = () => {
       const safeAgency = Array.isArray(agencyReps) ? agencyReps : [];
       setAllReports(safeAll.length > 0 ? allReps : safeAgency);
       setDispatches(safeAgency);
-      setFixtures(Array.isArray(fixs) ? fixs : []);
       setRoster(Array.isArray(rost) ? rost : []);
       setAnalyticsDashboard(roleAnalytics);
 
@@ -760,7 +757,10 @@ export const ResponderDashboard: React.FC = () => {
       const weightA = SEVERITY_PRIORITY_WEIGHT[a.severity] || 1;
       const weightB = SEVERITY_PRIORITY_WEIGHT[b.severity] || 1;
       if (weightB !== weightA) return weightB - weightA;
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      return (
+        (parseUtcTimestamp(b.createdAt)?.getTime() ?? new Date(b.createdAt).getTime()) -
+        (parseUtcTimestamp(a.createdAt)?.getTime() ?? new Date(a.createdAt).getTime())
+      );
     });
   }, [combinedQueueItems, severityFilter, debouncedSearch]);
 
@@ -906,38 +906,9 @@ export const ResponderDashboard: React.FC = () => {
     return { volumeTrend, severityBreakdown, heatmapMatrix };
   }, [analyticsDashboard, dispatches]);
 
+  // Plot ONLY real visible incident reports on the responder map (zero hardcoded static fixture, roster base-coord, or fallback self-gps pins)
   const markers: MapMarker[] = useMemo(() => {
-    const list: TacticalMapMarker[] = [
-      {
-        id: 'self-gps',
-        lat: coords.latitude,
-        lng: coords.longitude,
-        title: `${responderFullName} · ${fieldStatus}`,
-        type: 'gps',
-        agency: activeUnit,
-        severity: 'active'
-      }
-    ];
-
-    roster
-      .filter(
-        (u) =>
-          (u.agency || '').toUpperCase() === activeUnit &&
-          typeof u.baseLatitude === 'number' &&
-          typeof u.baseLongitude === 'number' &&
-          (u.status === 'OnDuty' || u.status === 'Dispatched')
-      )
-      .forEach((u) => {
-        list.push({
-          id: `unit-${u.id}`,
-          lat: u.baseLatitude,
-          lng: u.baseLongitude,
-          title: `${u.unitCode} · ${u.unitName}`,
-          type: 'gps',
-          agency: activeUnit,
-          status: u.status
-        });
-      });
+    const list: TacticalMapMarker[] = [];
 
     visibleRadarPointers.forEach((ptr) => {
       list.push({
@@ -972,32 +943,8 @@ export const ResponderDashboard: React.FC = () => {
       });
     });
 
-    fixtures.forEach((f) => {
-      list.push({
-        id: f.id,
-        lat: f.latitude,
-        lng: f.longitude,
-        title: `Fixture · ${f.title}`,
-        type: 'fixture',
-        category: f.category,
-        agency: f.assignedUnitType,
-        locationLabel: resolveStreetAddressSync(f.latitude, f.longitude),
-        description: f.description || undefined,
-        severity: 'Low'
-      });
-    });
-
     return list;
-  }, [
-    coords.latitude,
-    coords.longitude,
-    responderFullName,
-    fieldStatus,
-    activeUnit,
-    roster,
-    visibleRadarPointers,
-    fixtures
-  ]);
+  }, [visibleRadarPointers]);
 
   const statusStyles: Record<
     FieldStatusType,
@@ -1029,33 +976,7 @@ export const ResponderDashboard: React.FC = () => {
   const effectiveMapCenterLat = mapCenterOverride?.lat ?? coords.latitude;
   const effectiveMapCenterLng = mapCenterOverride?.lng ?? coords.longitude;
 
-  const mapResponders: ResponderMapUnit[] = useMemo(() => {
-    const units: ResponderMapUnit[] = roster
-      .filter((u) => typeof u.baseLatitude === 'number' && typeof u.baseLongitude === 'number')
-      .map((u) => ({
-        id: u.id,
-        unitCode: u.unitCode,
-        name: `${u.unitCode} · ${u.unitName}`,
-        lat: u.baseLatitude,
-        lng: u.baseLongitude,
-        status: u.status,
-        agency: u.agency
-      }));
-
-    if (typeof coords.latitude === 'number' && typeof coords.longitude === 'number') {
-      units.unshift({
-        id: 'self-gps',
-        unitCode: activeUnit,
-        name: `${responderFullName} · ${fieldStatus}`,
-        lat: coords.latitude,
-        lng: coords.longitude,
-        status: fieldStatus,
-        agency: activeUnit
-      });
-    }
-
-    return units;
-  }, [roster, coords.latitude, coords.longitude, activeUnit, responderFullName, fieldStatus]);
+  const mapResponders: ResponderMapUnit[] = useMemo(() => [], []);
 
   const handleCloseMapCallout = useCallback(() => {
     setSelectedPointer(null);
@@ -1422,7 +1343,7 @@ export const ResponderDashboard: React.FC = () => {
         <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
           <LinearCurveyChart
             data={unitAnalytics.volumeTrend}
-            title="24h Activity"
+            title="30D ACTIVITY"
             color="#670626"
           />
           <BarGraphChart
@@ -2373,10 +2294,15 @@ export const ResponderDashboard: React.FC = () => {
       >
         <form onSubmit={(e) => void handleQuickEvidenceSubmit(e)} className="space-y-4 text-sm text-[#2B010E]">
           <div className="space-y-2">
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626]">
+            <label
+              htmlFor="responder-dashboard-evidence-photo"
+              className="block text-xs font-mono font-bold uppercase text-[#670626]"
+            >
               Field Photo *
             </label>
             <input
+              id="responder-dashboard-evidence-photo"
+              name="quickEvidencePhoto"
               ref={quickEvidenceFileInputRef}
               type="file"
               accept="image/*"
@@ -2398,10 +2324,15 @@ export const ResponderDashboard: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5">
+            <label
+              htmlFor="responder-dashboard-evidence-caption"
+              className="block text-xs font-mono font-bold uppercase text-[#670626] mb-1.5"
+            >
               Evidence Caption (Optional)
             </label>
             <input
+              id="responder-dashboard-evidence-caption"
+              name="quickEvidenceCaption"
               type="text"
               value={quickEvidenceCaption}
               onChange={(e) => setQuickEvidenceCaption(e.target.value)}

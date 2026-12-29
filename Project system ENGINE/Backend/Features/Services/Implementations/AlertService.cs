@@ -34,8 +34,11 @@ public class AlertService(
     public async Task<object> CreateBroadcastAsync(Guid adminId, CreateAlertBroadcastRequest request, CancellationToken ct = default) =>
         await ExecuteBroadcastInternalAsync(adminId, request, ct);
 
-    public async Task MarkReadAsync(Guid userId, string reportId, CancellationToken ct = default) =>
-        await ExecuteMarkReadInternalAsync(userId, reportId, ct);
+    public Task MarkReadAsync(Guid userId, string reportId, CancellationToken ct = default) =>
+        ExecuteMarkReadInternalAsync(userId, reportId, ct);
+
+    public Task<bool> TryMarkReadAsync(Guid userId, string reportId, CancellationToken ct = default) =>
+        ExecuteMarkReadInternalAsync(userId, reportId, ct);
 
     public async Task<(bool Success, bool Forbidden, bool NotFound, string? Error, Guid? AlertId)> SendNonIncidentWarningAsync(
         Guid callerId,
@@ -81,11 +84,13 @@ public class AlertService(
                     r.ReferenceCode.StartsWith("WRN-", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(r.PointerIconType?.Trim(), "non-incident", StringComparison.OrdinalIgnoreCase) ||
                     safeStatus == ReportStatus.Rejected;
-                string? warningMessage = isNonIncidentWarning
+                string? alertMessage = isNonIncidentWarning
                     ? (string.IsNullOrWhiteSpace(r.ClosureSummary)
                         ? DefaultNonIncidentWarningMessage
                         : r.ClosureSummary)
-                    : null;
+                    : (IsMunicipalBroadcast(r) && !string.IsNullOrWhiteSpace(r.Note)
+                        ? InputSanitizer.Sanitize(r.Note).Trim()
+                        : null);
                 string? aiVerificationStatus = ExtractAlertAiVerificationStatus(r, isNonIncidentWarning);
                 return new AlertResponse(
                     r.Id,
@@ -102,7 +107,7 @@ public class AlertService(
                     targetUnit,
                     r.ReporterId,
                     safeStatus.ToString(),
-                    Message: warningMessage,
+                    Message: alertMessage,
                     AiVerificationStatus: aiVerificationStatus,
                     IsNonIncidentWarning: isNonIncidentWarning
                 );
@@ -156,8 +161,7 @@ public class AlertService(
             UserRole.LDRRMO_Admin => true,
             UserRole.Responder => MatchesResponderUnit(report, activeUser.Unit),
             UserRole.Civilian => report.ReporterId == activeUser.Id
-                || IsMunicipalBroadcast(report)
-                || ReportRepository.ResolveEffectiveVisibilityScope(report) == ResponderVisibilityScope.AllResponders,
+                || IsMunicipalBroadcast(report),
             _ => false
         };
     }
@@ -272,12 +276,21 @@ public class AlertService(
         return new { message = "Broadcast successfully dispatched to all operational units and civilians.", alertId = reportId.ToString() };
     }
 
-    private async Task ExecuteMarkReadInternalAsync(Guid userId, string reportId, CancellationToken ct)
+    private async Task<bool> ExecuteMarkReadInternalAsync(Guid userId, string reportId, CancellationToken ct)
     {
-        if (Guid.TryParse(reportId, out var parsedGuid) && userId != Guid.Empty)
+        if (userId == Guid.Empty || !Guid.TryParse(reportId, out Guid parsedGuid) || parsedGuid == Guid.Empty)
         {
-            await alertRepo.MarkAsReadAsync(userId, parsedGuid, ct);
+            return false;
         }
+
+        Report? report = await reportRepo.GetByIdAsync(parsedGuid, ct);
+        if (report is null)
+        {
+            return false;
+        }
+
+        await alertRepo.MarkAsReadAsync(userId, parsedGuid, ct);
+        return true;
     }
 
     private async Task<(bool Success, bool Forbidden, bool NotFound, string? Error, Guid? AlertId)> ExecuteNonIncidentWarningInternalAsync(
@@ -301,6 +314,11 @@ public class AlertService(
             if (report is null)
             {
                 return (false, false, true, "Report not found.", null);
+            }
+
+            if (report.Status is ReportStatus.Closed or ReportStatus.Resolved)
+            {
+                throw new InvalidOperationException($"Cannot issue a non-incident warning for a report that is already {report.Status}.");
             }
 
             await ReleaseDispatchesAndUnitsForRejectedReportAsync(report, now, ct);

@@ -125,10 +125,30 @@ const POST_REGISTER_LEARNING_STORAGE_KEY = 'resqtrack_post_register_learning_not
 const AI_LEARNING_REMINDER_TEXT =
   'Account and facial frames saved to database. Your 4-pose biometric template is ready for Biometric Login (background AI pose refinement completes within 1 minute).';
 
+const resolveInitialRegistrationRole = (search: string): 'Responder' | 'Civilian' => {
+  const params = new URLSearchParams(search);
+  const unitParam = (params.get('unit') || '').trim().toLowerCase();
+  const roleParam = (params.get('role') || '').trim().toLowerCase();
+
+  if (unitParam === 'security' || roleParam === 'civilian' || roleParam === 'resident') {
+    return 'Civilian';
+  }
+  if (Boolean(unitParam) || roleParam === 'responder') {
+    return 'Responder';
+  }
+
+  const currentPort = typeof window !== 'undefined' ? window.location.port : '';
+  if (currentPort === '1998') {
+    return 'Civilian';
+  }
+  return 'Responder';
+};
+
 export const RegisterPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { isMobile } = useFluidResposiveness();
+  const initialRole = resolveInitialRegistrationRole(location.search);
 
   // Unified 5-Phase Wizard Step State:
   // 0 = Phase 1: Role Selection
@@ -139,8 +159,10 @@ export const RegisterPage: React.FC = () => {
   const [step, setStep] = useState<number>(0);
 
   // ============ Phase 1: Role Selection ============
-  const [selectedRole, setSelectedRole] = useState<'Responder' | 'Civilian'>('Responder');
-  const [agencyUnit, setAgencyUnit] = useState<ResponderUnit>('FIRE');
+  const [selectedRole, setSelectedRole] = useState<'Responder' | 'Civilian'>(initialRole);
+  const [agencyUnit, setAgencyUnit] = useState<ResponderUnit>(
+    initialRole === 'Civilian' ? 'None' : 'FIRE'
+  );
 
   // ============ Phase 2: Government ID Upload & Personal Information ============
   const [idType, setIdType] = useState<string>('');
@@ -179,8 +201,12 @@ export const RegisterPage: React.FC = () => {
   const [streetOrPurok, setStreetOrPurok] = useState<string>('');
   const [weight, setWeight] = useState<string>('');
   const [height, setHeight] = useState<string>('');
-  const [employeeId, setEmployeeId] = useState<string>('');
-  const [rankOrTitle, setRankOrTitle] = useState<string>('');
+  const [employeeId, setEmployeeId] = useState<string>(
+    initialRole === 'Civilian' ? 'RES-ZN-2026' : ''
+  );
+  const [rankOrTitle, setRankOrTitle] = useState<string>(
+    initialRole === 'Civilian' ? 'Resident' : ''
+  );
 
   const fullname = [firstName.trim(), middleName.trim(), lastName.trim(), suffix.trim()]
     .filter(Boolean)
@@ -418,7 +444,7 @@ export const RegisterPage: React.FC = () => {
 
     if (unitParam === 'security' || roleParam === 'civilian' || roleParam === 'resident') {
       setSelectedRole('Civilian');
-      setAgencyUnit('Security');
+      setAgencyUnit('None');
       setRankOrTitle('Resident');
       setEmployeeId('RES-ZN-2026');
     } else if (unitParam === 'rhu') {
@@ -433,6 +459,11 @@ export const RegisterPage: React.FC = () => {
       setSelectedRole('Responder');
       setAgencyUnit('FIRE');
       setRankOrTitle('Senior Inspector');
+    } else if (roleParam === 'responder') {
+      setSelectedRole('Responder');
+      setAgencyUnit((prev) => (prev === 'Security' || prev === 'None' ? 'FIRE' : prev));
+      setRankOrTitle((prev) => (prev === 'Resident' ? '' : prev));
+      setEmployeeId((prev) => (prev === 'RES-ZN-2026' ? '' : prev));
     }
   }, [location.search]);
 
@@ -688,7 +719,7 @@ export const RegisterPage: React.FC = () => {
         handleIdTypeChange('');
       }
     } else {
-      setAgencyUnit('Security');
+      setAgencyUnit('None');
       if (!rankOrTitle) setRankOrTitle('Resident');
       if (!employeeId) setEmployeeId('RES-ZN-2026');
       const isResponderOnlyIdType = GOVERNMENT_ID_OPTIONS.some(
@@ -996,7 +1027,7 @@ export const RegisterPage: React.FC = () => {
 
       const payload: RegisterSubmissionPayload = {
         role: isCivilian ? 'Civilian' : 'Responder',
-        unit: isCivilian ? 'Security' : (agencyUnit as ResponderUnit),
+        unit: isCivilian ? 'None' : (agencyUnit as ResponderUnit),
         firstName: firstName.trim(),
         middleName: middleName.trim() || undefined,
         surname: lastName.trim(),
@@ -1355,12 +1386,11 @@ export const RegisterPage: React.FC = () => {
                         className="mt-4 pt-3 border-t border-[#D5BEB3]"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <label
+                        <span
                           className="block font-mono text-xs sm:text-sm uppercase tracking-wider text-[#670626] font-bold mb-2"
-                          htmlFor="phase1-agency-unit"
                         >
                           Unit <span className="text-[#A83B4D]">*</span>
-                        </label>
+                        </span>
                         <div className="grid grid-cols-3 gap-2">
                           {(['FIRE', 'RHU', 'PNP'] as const).map((u) => (
                             <button
@@ -1575,6 +1605,8 @@ export const RegisterPage: React.FC = () => {
                           type="file"
                           ref={frontFileInputRef}
                           id="front-id-input"
+                          name="frontIdInput"
+                          aria-label="Front Government ID image upload"
                           data-side="front"
                           accept="image/png,image/jpeg,image/jpg,image/webp"
                           className="hidden"
@@ -1674,11 +1706,11 @@ export const RegisterPage: React.FC = () => {
                             <div className="p-3 rounded-full bg-[#F7F1EA] border border-[#D5BEB3] text-[#670626] mb-2">
                               <Upload className="w-5 h-5" />
                             </div>
-                            <span className="font-mono text-sm font-bold text-[#670626] uppercase tracking-wider">
-                              Front ID <span className="text-[#A83B4D]">*</span>
+                            <span className="font-mono text-xs font-bold text-[#670626] uppercase tracking-wider">
+                              Drop or Click to Upload
                             </span>
                             <span className="font-sans text-xs text-[#7D2B3D] mt-1">
-                              Drop or click (PNG/JPG/WebP, &lt;= 5 MB)
+                              PNG / JPG / WebP &middot; Max 5 MB
                             </span>
                           </div>
                         )}
@@ -1690,6 +1722,8 @@ export const RegisterPage: React.FC = () => {
                           type="file"
                           ref={backFileInputRef}
                           id="back-id-input"
+                          name="backIdInput"
+                          aria-label="Back Government ID image upload"
                           data-side="back"
                           accept="image/png,image/jpeg,image/jpg,image/webp"
                           className="hidden"
@@ -1777,11 +1811,11 @@ export const RegisterPage: React.FC = () => {
                             <div className="p-3 rounded-full bg-[#F7F1EA] border border-[#D5BEB3] text-[#670626] mb-2">
                               <Upload className="w-5 h-5" />
                             </div>
-                            <span className="font-mono text-sm font-bold text-[#670626] uppercase tracking-wider">
-                              Back ID <span className="text-[#A83B4D]">*</span>
+                            <span className="font-mono text-xs font-bold text-[#670626] uppercase tracking-wider">
+                              Drop or Click to Upload
                             </span>
                             <span className="font-sans text-xs text-[#7D2B3D] mt-1">
-                              Drop or click (PNG/JPG/WebP, &lt;= 5 MB)
+                              PNG / JPG / WebP &middot; Max 5 MB
                             </span>
                           </div>
                         )}
@@ -2306,6 +2340,7 @@ export const RegisterPage: React.FC = () => {
                               <select
                                 className="w-full py-2 bg-transparent font-sans text-[#670626] text-sm appearance-none cursor-pointer focus:outline-none"
                                 id="agency-unit"
+                                name="agencyUnit"
                                 value={agencyUnit}
                                 onChange={(e) =>
                                   handleAgencyUnitChange(e.target.value as 'RHU' | 'FIRE' | 'PNP')
@@ -2333,6 +2368,7 @@ export const RegisterPage: React.FC = () => {
                               <input
                                 className="w-full py-2 bg-transparent font-sans text-[#670626] text-sm placeholder:text-[#A83B4D]/70 focus:outline-none"
                                 id="employee-id"
+                                name="employeeId"
                                 type="text"
                                 value={employeeId}
                                 onChange={(e) => setEmployeeId(e.target.value)}
@@ -2364,6 +2400,7 @@ export const RegisterPage: React.FC = () => {
                               <input
                                 className="w-full py-2 bg-transparent font-sans text-[#670626] text-sm placeholder:text-[#A83B4D]/70 focus:outline-none"
                                 id="rank-title"
+                                name="rankOrTitle"
                                 type="text"
                                 value={rankOrTitle}
                                 onChange={(e) => setRankOrTitle(e.target.value)}
@@ -2718,6 +2755,7 @@ export const RegisterPage: React.FC = () => {
                     <input
                       type="checkbox"
                       id="show-password-check"
+                      name="showPassword"
                       checked={showPassword}
                       onChange={(e) => setShowPassword(e.target.checked)}
                       className="w-4 h-4 accent-[#670626] cursor-pointer"
@@ -2770,6 +2808,7 @@ export const RegisterPage: React.FC = () => {
                     <input
                       type="checkbox"
                       id="consent-1"
+                      name="consent1"
                       checked={consent1}
                       onChange={(e) => {
                         setConsent1(e.target.checked);
@@ -2802,6 +2841,7 @@ export const RegisterPage: React.FC = () => {
                     <input
                       type="checkbox"
                       id="consent-2"
+                      name="consent2"
                       checked={consent2}
                       onChange={(e) => {
                         setConsent2(e.target.checked);

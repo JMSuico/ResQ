@@ -1,7 +1,7 @@
 // [Layer: UserRoles/Features/Pages/CiviliansPanel]
 // Responsibility: Resident emergency dashboard with 2-column hero layout:
-// Left column: Evacuation Safe Zones map with legend and ENLARGE TO REDIRECT CTA to /civilian/live-map.
-// Right column: Reports Incident card with One-Tap Incident camera trigger, Detailed Report CTA,
+// Left column: Evacuation Safe Zones map with legend and OPEN LIVE MAP CTA to /civilian/live-map.
+// Right column: Report Incident card with One-Tap Incident camera trigger, Detailed Report CTA,
 // live GPS lock & resolved street address readout, optional personal contact text input, and clean status tracking.
 // Strictly 100% arrow functions (=>), ZERO 'any', ZERO emojis, and ZERO tel:/sms: dial links.
 
@@ -41,6 +41,7 @@ import {
   resolveDisplayLocationLabel,
   resolveStreetAddressSync
 } from '@/Libs/Map/addressResolver';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { getReportStatusProgression } from '@/Utils/reportStatusProgression';
 import { CivilianButton } from './Shared/CivilianButton';
 
@@ -181,8 +182,10 @@ export const CivilianDashboard: React.FC = () => {
         return true;
       });
       filteredMine.sort((a, b) => {
-        const ta = new Date(a.createdAt || a.submittedAt || 0).getTime();
-        const tb = new Date(b.createdAt || b.submittedAt || 0).getTime();
+        const rawA = a.createdAt || a.submittedAt;
+        const rawB = b.createdAt || b.submittedAt;
+        const ta = parseUtcTimestamp(rawA)?.getTime() ?? new Date(rawA || 0).getTime();
+        const tb = parseUtcTimestamp(rawB)?.getTime() ?? new Date(rawB || 0).getTime();
         return tb - ta;
       });
       setMyReports(filteredMine);
@@ -408,18 +411,6 @@ export const CivilianDashboard: React.FC = () => {
         locationLabel: currentStreetAddress,
         type: 'gps' as const
       },
-      ...fixtures.map((f) => ({
-        id: f.id,
-        lat: f.latitude,
-        lng: f.longitude,
-        title: f.title,
-        type: 'fixture' as const,
-        category: f.category,
-        agency: f.assignedUnitType,
-        severity: 'Low',
-        description: f.description || undefined,
-        locationLabel: resolveStreetAddressSync(f.latitude, f.longitude)
-      })),
       ...myReports
         .filter((r) => !isWarningRecord(r))
         .map((r) => {
@@ -458,7 +449,7 @@ export const CivilianDashboard: React.FC = () => {
         };
       })
     ],
-    [coords.latitude, coords.longitude, currentStreetAddress, fixtures, myReports]
+    [coords.latitude, coords.longitude, currentStreetAddress, myReports]
   );
 
   const latestReport = myReports[0] || null;
@@ -570,24 +561,22 @@ export const CivilianDashboard: React.FC = () => {
               icon={<Maximize2 className="w-4 h-4" />}
               className="whitespace-nowrap tracking-wide text-xs font-mono uppercase"
             >
-              ENLARGE TO REDIRECT
+              OPEN LIVE MAP
             </CivilianButton>
           </div>
 
           {/* Safe Zone Legend */}
-          <div className="flex flex-wrap items-center gap-2.5 p-3 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono text-[#670626]">
-            <span className="inline-flex items-center gap-1.5 font-bold">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 border border-white" />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono text-[#670626]">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#F7F1EA]/80 border border-[#670626]/15 font-bold whitespace-nowrap">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 border border-white shrink-0" />
               <span>Your Position</span>
             </span>
-            <span className="text-[#670626]/40">|</span>
-            <span className="inline-flex items-center gap-1.5 font-bold">
-              <span className="w-2.5 h-2.5 rounded-full bg-sky-600 border border-white" />
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#F7F1EA]/80 border border-[#670626]/15 font-bold whitespace-nowrap">
+              <span className="w-2.5 h-2.5 rounded-full bg-sky-600 border border-white shrink-0" />
               <span>Safe Zones ({fixtures.length})</span>
             </span>
-            <span className="text-[#670626]/40">|</span>
-            <span className="inline-flex items-center gap-1.5 font-bold">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#670626] border border-white" />
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#F7F1EA]/80 border border-[#670626]/15 font-bold whitespace-nowrap">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#670626] border border-white shrink-0" />
               <span>My Reports ({myReports.length})</span>
             </span>
           </div>
@@ -606,9 +595,9 @@ export const CivilianDashboard: React.FC = () => {
           </div>
         </section>
 
-        {/* RIGHT COLUMN: REPORTS INCIDENT CARD + CLEAN STATUS TRACKING */}
+        {/* RIGHT COLUMN: REPORT INCIDENT CARD + CLEAN STATUS TRACKING */}
         <section
-          aria-label="Reports Incident"
+          aria-label="Report Incident"
           className="lg:col-span-5 clay-surface p-5 sm:p-6 rounded-2xl bg-[#F7F1EA] text-[#670626] border border-[#670626]/15 shadow-[0_16px_38px_rgba(74,4,26,0.28),inset_0_1px_0_rgba(255,255,255,0.85)] flex flex-col justify-between gap-5"
         >
           <div className="flex flex-col gap-4">
@@ -617,7 +606,7 @@ export const CivilianDashboard: React.FC = () => {
                 Emergency Dispatch
               </span>
               <h2 className="text-2xl font-black text-[#670626] tracking-tight mt-0.5">
-                Reports Incident
+                Report Incident
               </h2>
             </div>
 
@@ -658,8 +647,10 @@ export const CivilianDashboard: React.FC = () => {
 
             {/* Personal Contact Optional Check & Stored Text Input (NO tel: links) */}
             <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex flex-col gap-2.5">
-              <label className="flex items-center gap-2 text-xs font-mono font-bold text-[#670626] cursor-pointer">
+              <label htmlFor="civilian-include-contact-check" className="flex items-center gap-2 text-xs font-mono font-bold text-[#670626] cursor-pointer">
                 <input
+                  id="civilian-include-contact-check"
+                  name="includeContactCheck"
                   type="checkbox"
                   checked={includeContactCheck}
                   onChange={(e) => setIncludeContactCheck(e.target.checked)}
@@ -670,7 +661,10 @@ export const CivilianDashboard: React.FC = () => {
 
               {includeContactCheck && (
                 <input
+                  id="civilian-reporter-contact-number"
+                  name="reporterContactNumber"
                   type="text"
+                  aria-label="Contact Number (Optional)"
                   value={reporterContactNumber}
                   onChange={(e) => handleContactChange(e.target.value)}
                   placeholder="e.g. 0917 123 4567"
@@ -761,7 +755,7 @@ export const CivilianDashboard: React.FC = () => {
         isOpen={isCameraOpen}
         onClose={() => setIsCameraOpen(false)}
         onCapture={handleQuickReport}
-        title="Reports Incident Camera"
+        title="Report Incident Camera"
         instructionText="Take a live scene photo."
         externalCoords={coords}
       />

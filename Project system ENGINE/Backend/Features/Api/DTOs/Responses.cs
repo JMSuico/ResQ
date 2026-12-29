@@ -148,7 +148,8 @@ public record DispatchedUnitSummaryDto(
     string? DispatchRequestCode,
     string DispatchStatus,
     bool IsPrimary,
-    DateTime? DispatchedAtUtc = null
+    DateTime? DispatchedAtUtc = null,
+    int RequestedResponderCount = 1
 );
 
 public record ReportResponse(
@@ -207,7 +208,9 @@ public record ReportResponse(
     InvestigationStatus InvestigationStatus = InvestigationStatus.Unspecified,
     DateTime? InvestigationStatusUpdatedAt = null,
     List<DispatchedUnitSummaryDto>? DispatchedUnits = null,
-    List<BlotterResponse>? PoliceBlotters = null
+    List<BlotterResponse>? PoliceBlotters = null,
+    DateTime? LastEditedAtUtc = null,
+    int EditCount = 0
 );
 
 public record ModifyDeployResponse(

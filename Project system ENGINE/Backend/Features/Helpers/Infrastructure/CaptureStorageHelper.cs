@@ -12,9 +12,30 @@ public static class CaptureStorageHelper
 {
     private static readonly byte[] EncryptedFileMarker = [0x52, 0x51, 0x54, 0x43]; // "RQTC" header
     private static readonly byte[] EncryptedTemplateMarker = [0x52, 0x51, 0x54, 0x45]; // "RQTE" header
+    private static readonly LocalEncryptedCaptureStorageStrategy DefaultLocalStrategy = new();
+    private static ICaptureStorageStrategy? _overrideStrategy;
     private const int NonceSize = 12;
     private const int TagSize = 16;
     private const int MaxUploadSizeBytes = 5 * 1024 * 1024; // 5.0 MB maximum
+
+    internal static void SetStrategyForTesting(ICaptureStorageStrategy? strategy) =>
+        _overrideStrategy = strategy;
+
+    private static ICaptureStorageStrategy ResolveActiveStrategy()
+    {
+        if (_overrideStrategy is not null)
+        {
+            return _overrideStrategy;
+        }
+
+        var supabase = new SupabaseCaptureStorageStrategy();
+        return supabase.IsConfigured ? supabase : DefaultLocalStrategy;
+    }
+
+    private static ICaptureStorageStrategy ResolveSupabaseStrategy() =>
+        _overrideStrategy is not null && _overrideStrategy is not LocalEncryptedCaptureStorageStrategy
+            ? _overrideStrategy
+            : new SupabaseCaptureStorageStrategy();
 
     public static byte[] EncryptBiometricTemplateBytes(byte[] plainTemplateBytes)
     {
@@ -127,11 +148,9 @@ public static class CaptureStorageHelper
         if (extension is null)
             return null;
 
-        Directory.CreateDirectory(folderPath);
         string fileName = $"{prefix}_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}{extension}.enc";
-        string fullPath = Path.Combine(folderPath, fileName);
 
-        // 3. Encrypt payload with AES-256-GCM before writing to disk
+        // 3. Encrypt payload with AES-256-GCM before persisting
         byte[] key = GetMasterEncryptionKey();
         byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
         byte[] tag = new byte[TagSize];
@@ -149,8 +168,13 @@ public static class CaptureStorageHelper
         Buffer.BlockCopy(tag, 0, encryptedFileBuffer, EncryptedFileMarker.Length + NonceSize, TagSize);
         Buffer.BlockCopy(ciphertext, 0, encryptedFileBuffer, EncryptedFileMarker.Length + NonceSize + TagSize, ciphertext.Length);
 
-        await File.WriteAllBytesAsync(fullPath, encryptedFileBuffer, ct);
-        return fullPath;
+        ICaptureStorageStrategy activeStrategy = ResolveActiveStrategy();
+        if (activeStrategy.IsConfigured && activeStrategy is not LocalEncryptedCaptureStorageStrategy)
+        {
+            return await activeStrategy.SaveEncryptedAsync(folderPath, fileName, encryptedFileBuffer, ct);
+        }
+
+        return await DefaultLocalStrategy.SaveEncryptedAsync(folderPath, fileName, encryptedFileBuffer, ct);
     }
 
     public static Task<string?> SavePngDataUrlAsync(string? dataUrl, string folderPath, string prefix, CancellationToken ct = default) =>
@@ -161,6 +185,11 @@ public static class CaptureStorageHelper
         if (string.IsNullOrWhiteSpace(filePath))
         {
             return false;
+        }
+
+        if (SupabaseCaptureStorageStrategy.TryParseSupabaseCaptureUri(filePath, out _, out _))
+        {
+            return true;
         }
 
         string fullTarget;
@@ -280,12 +309,48 @@ public static class CaptureStorageHelper
         }
     }
 
+    public static async Task<bool> CaptureExistsAsync(string? filePath, CancellationToken ct = default) =>
+        !string.IsNullOrWhiteSpace(filePath) &&
+        IsPathWithinAllowedRoots(filePath) &&
+        (SupabaseCaptureStorageStrategy.IsSupabaseCaptureUri(filePath)
+            ? await ResolveSupabaseStrategy().ExistsAsync(filePath, ct)
+            : File.Exists(filePath));
+
+    public static async Task DeleteCaptureAsync(string? filePath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !IsPathWithinAllowedRoots(filePath))
+        {
+            return;
+        }
+
+        if (SupabaseCaptureStorageStrategy.IsSupabaseCaptureUri(filePath))
+        {
+            await ResolveSupabaseStrategy().DeleteAsync(filePath, ct);
+            return;
+        }
+
+        await DefaultLocalStrategy.DeleteAsync(filePath, ct);
+    }
+
     public static async Task<(byte[] Bytes, string ContentType)> ReadCaptureFileAsync(string? filePath, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !IsPathWithinAllowedRoots(filePath) || !File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath) || !IsPathWithinAllowedRoots(filePath))
             return (GenerateSyntheticFallbackPng(), "image/png");
 
-        byte[] rawDiskBytes = await File.ReadAllBytesAsync(filePath, ct);
+        byte[]? rawDiskBytes;
+        if (SupabaseCaptureStorageStrategy.IsSupabaseCaptureUri(filePath))
+        {
+            rawDiskBytes = await ResolveSupabaseStrategy().ReadEncryptedAsync(filePath, ct);
+            if (rawDiskBytes is null || rawDiskBytes.Length == 0)
+                return (GenerateSyntheticFallbackPng(), "image/png");
+        }
+        else
+        {
+            if (!File.Exists(filePath))
+                return (GenerateSyntheticFallbackPng(), "image/png");
+
+            rawDiskBytes = await File.ReadAllBytesAsync(filePath, ct);
+        }
 
         // Check if file is encrypted with RQTC marker
         bool isEncrypted = rawDiskBytes.Length >= (EncryptedFileMarker.Length + NonceSize + TagSize) &&
@@ -364,7 +429,8 @@ public static class CaptureStorageHelper
         bytes != null && ValidatePngHeader(bytes) ? "image/png" :
         bytes != null && ValidateJpegHeader(bytes) ? "image/jpeg" :
         bytes != null && ValidateWebpHeader(bytes) ? "image/webp" :
-        !string.IsNullOrWhiteSpace(filePath) ? (Path.GetExtension(filePath).Replace(".enc", "").ToLowerInvariant() switch
+        !string.IsNullOrWhiteSpace(filePath) ? (Path.GetExtension(
+            filePath.EndsWith(".enc", StringComparison.OrdinalIgnoreCase) ? filePath[..^4] : filePath).ToLowerInvariant() switch
         {
             ".png" => "image/png",
             ".jpg" or ".jpeg" => "image/jpeg",
