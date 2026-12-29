@@ -40,7 +40,7 @@ public static class StartupSchemaReconciler
                         VALUES (N'20261120000001_InitialBaselineSchema', N'10.0.12');
                     END;
                 END
-                ELSE IF OBJECT_ID(N'dbo.Users', N'U') IS NULL AND OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') IS NULL
+                ELSE IF OBJECT_ID(N'dbo.Users', N'U') IS NULL
                 BEGIN
                     IF OBJECT_ID(N'dbo.ReportFeedbacks', N'U') IS NOT NULL DROP TABLE [dbo].[ReportFeedbacks];
                     IF OBJECT_ID(N'dbo.ReportEvidences', N'U') IS NOT NULL DROP TABLE [dbo].[ReportEvidences];
@@ -68,7 +68,7 @@ public static class StartupSchemaReconciler
                         INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
                         VALUES ('20261120000001_InitialBaselineSchema', '10.0.12')
                         ON CONFLICT ("MigrationId") DO NOTHING;
-                    ELSIF to_regclass('public."Users"') IS NULL AND to_regclass('public."__EFMigrationsHistory"') IS NULL THEN
+                    ELSIF to_regclass('public."Users"') IS NULL THEN
                         DROP TABLE IF EXISTS "ReportFeedbacks";
                         DROP TABLE IF EXISTS "ReportEvidences";
                         DROP TABLE IF EXISTS "ResponderMessageReadCursors";
