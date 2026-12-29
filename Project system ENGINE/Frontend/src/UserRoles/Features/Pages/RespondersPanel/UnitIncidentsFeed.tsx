@@ -24,8 +24,10 @@ import {
 import {
   DispatchRequestRecord,
   getDispatchRequests,
+  respondToAdminDeployOrder,
   updateDispatchRequestStatus
 } from '@/Endpoints/responderOpsApi';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { resolveDisplayLocationLabel } from '@/Libs/Map/addressResolver';
 import {
   ImageLightboxModal,
@@ -45,6 +47,10 @@ import {
   resolveSeverityBadgeClasses
 } from '@/Shared';
 import { ResponderButton } from './Shared/ResponderButton';
+import {
+  DeclineDispatchConfirmModal,
+  DeclineDispatchConfirmPayload
+} from './Shared/DeclineDispatchConfirmModal';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
 import {
   Ambulance,
@@ -69,7 +75,9 @@ import {
   Timer,
   Upload,
   Plus,
-  Phone
+  Phone,
+  Check,
+  X
 } from 'lucide-react';
 
 export interface EvidenceMediaItem {
@@ -410,6 +418,9 @@ export const UnitIncidentsFeed: React.FC = () => {
   const [selectedDetailIncident, setSelectedDetailIncident] = useState<ReportItem | null>(null);
   const [closureTargetIncident, setClosureTargetIncident] = useState<ReportItem | null>(null);
   const [respondingRequestId, setRespondingRequestId] = useState<string | null>(null);
+  const [declineTargetRecord, setDeclineTargetRecord] = useState<DispatchRequestRecord | null>(null);
+  const [isDecliningOrder, setIsDecliningOrder] = useState<boolean>(false);
+  const [declineError, setDeclineError] = useState<string | null>(null);
 
   const [evidenceModalIncident, setEvidenceModalIncident] = useState<ReportItem | null>(null);
   const [evidenceMap, setEvidenceMap] = useState<Record<string, EvidenceMediaItem[]>>({});
@@ -505,7 +516,7 @@ export const UnitIncidentsFeed: React.FC = () => {
   const findActiveDeployRequest = useCallback(
     (inc: ReportItem): DispatchRequestRecord | null => {
       const candidates = dispatchRequests.filter((req) => {
-        if (req.status !== 'DEPLOY') return false;
+        if (req.status !== 'DEPLOY' && req.status !== 'TO BE DEPLOYED') return false;
         const idMatch = Boolean(req.incidentId) && req.incidentId === inc.id;
         const codeMatch =
           Boolean(req.incidentCode) &&
@@ -522,6 +533,118 @@ export const UnitIncidentsFeed: React.FC = () => {
     },
     [dispatchRequests, activeAgencyUnit]
   );
+
+  const handleAcceptDeployOrder = async (
+    inc: ReportItem,
+    req: DispatchRequestRecord,
+    e?: React.MouseEvent
+  ) => {
+    e?.stopPropagation();
+    setRespondingRequestId(req.id);
+    try {
+      const updated = await respondToAdminDeployOrder(req.id, 'ACCEPT');
+      if (updated) {
+        showToast(`Accepted ${inc.referenceCode} -> DEPLOY.`);
+        await loadIncidents();
+      } else {
+        showToast('Failed to accept deploy order.');
+      }
+    } catch {
+      showToast('Failed to accept deploy order.');
+    } finally {
+      setRespondingRequestId(null);
+    }
+  };
+
+  const openDeclineModal = (req: DispatchRequestRecord, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setDeclineError(null);
+    setDeclineTargetRecord(req);
+  };
+
+  const handleConfirmDeclineOrder = async ({
+    declineReason,
+    isAutoDeclined
+  }: DeclineDispatchConfirmPayload): Promise<void> => {
+    if (!declineTargetRecord) return;
+    setIsDecliningOrder(true);
+    setDeclineError(null);
+    try {
+      const updated = await respondToAdminDeployOrder(
+        declineTargetRecord.id,
+        'DECLINE',
+        declineReason,
+        isAutoDeclined
+      );
+      if (updated) {
+        await loadIncidents();
+        showToast(
+          isAutoDeclined
+            ? `Auto-declined ${updated.incidentCode} for Admin rerouting.`
+            : `Declined ${updated.incidentCode}.`
+        );
+        setDeclineTargetRecord(null);
+      } else {
+        const msg = 'Order decline failed.';
+        setDeclineError(msg);
+        showToast(msg);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Order decline failed.';
+      setDeclineError(msg);
+      showToast(msg);
+    } finally {
+      setIsDecliningOrder(false);
+    }
+  };
+
+  const renderDispatchOrderActions = (
+    inc: ReportItem,
+    activeDeployReq: DispatchRequestRecord | null,
+    size: 'xs' | 'sm',
+    compactBadge: boolean = false
+  ): React.ReactNode => {
+    if (!activeDeployReq) {
+      return renderReadonlyRespondedBadge(inc, compactBadge);
+    }
+    if (activeDeployReq.status === 'TO BE DEPLOYED') {
+      return (
+        <>
+          <ResponderButton
+            type="button"
+            variant="action-green"
+            size={size}
+            isLoading={respondingRequestId === activeDeployReq.id}
+            onClick={(e) => void handleAcceptDeployOrder(inc, activeDeployReq, e)}
+            icon={<Check className={size === 'xs' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />}
+          >
+            Accept
+          </ResponderButton>
+          <ResponderButton
+            type="button"
+            variant="danger"
+            size={size}
+            onClick={(e) => openDeclineModal(activeDeployReq, e)}
+            icon={<X className={size === 'xs' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />}
+          >
+            Decline
+          </ResponderButton>
+        </>
+      );
+    }
+    return (
+      <ResponderButton
+        type="button"
+        variant="action-green"
+        size={size}
+        isLoading={respondingRequestId === activeDeployReq.id}
+        onClick={(e) => void handleMarkResponded(inc, activeDeployReq, e)}
+        icon={<CheckCircle2 className={size === 'xs' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />}
+      >
+        Mark Responded
+      </ResponderButton>
+    );
+  };
 
   const handleMarkResponded = async (
     inc: ReportItem,
@@ -778,13 +901,22 @@ export const UnitIncidentsFeed: React.FC = () => {
           (severityRank[normalizeIncidentSeverity(b.severity)] || 0) -
           (severityRank[normalizeIncidentSeverity(a.severity)] || 0);
         if (diff !== 0) return diff;
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        return (
+          (parseUtcTimestamp(b.createdAt)?.getTime() ?? new Date(b.createdAt).getTime()) -
+          (parseUtcTimestamp(a.createdAt)?.getTime() ?? new Date(a.createdAt).getTime())
+        );
       }
       if (sortMode === 'NEWEST_FIRST') {
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        return (
+          (parseUtcTimestamp(b.createdAt)?.getTime() ?? new Date(b.createdAt).getTime()) -
+          (parseUtcTimestamp(a.createdAt)?.getTime() ?? new Date(a.createdAt).getTime())
+        );
       }
       if (sortMode === 'OLDEST_FIRST') {
-        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        return (
+          (parseUtcTimestamp(a.createdAt)?.getTime() ?? new Date(a.createdAt).getTime()) -
+          (parseUtcTimestamp(b.createdAt)?.getTime() ?? new Date(b.createdAt).getTime())
+        );
       }
       if (sortMode === 'STATUS_ORDER') {
         const stA = statusRank[getEffectiveStatus(a)] || 99;
@@ -984,6 +1116,8 @@ export const UnitIncidentsFeed: React.FC = () => {
             <div className="flex items-center gap-1.5 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl px-3 py-2 text-sm font-mono">
               <ArrowUpDown className="w-4 h-4 text-[#A83B4D] flex-shrink-0" />
               <select
+                id="unit-incidents-sort-mode"
+                name="sortMode"
                 aria-label="Sort Dispatches"
                 value={sortMode}
                 onChange={(e) => setSortMode(e.target.value as SortMode)}
@@ -1229,20 +1363,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                           Navigate
                         </ResponderButton>
 
-                        {activeDeployReq ? (
-                          <ResponderButton
-                            type="button"
-                            variant="action-green"
-                            size="sm"
-                            isLoading={respondingRequestId === activeDeployReq.id}
-                            onClick={(e) => void handleMarkResponded(inc, activeDeployReq, e)}
-                            icon={<CheckCircle2 className="w-4 h-4" />}
-                          >
-                            Mark Responded
-                          </ResponderButton>
-                        ) : (
-                          renderReadonlyRespondedBadge(inc)
-                        )}
+                        {renderDispatchOrderActions(inc, activeDeployReq, 'sm')}
 
                         {canOperate && incEvidences.length < MAX_EVIDENCE_SLOTS && (
                           <ResponderButton
@@ -1378,20 +1499,7 @@ export const UnitIncidentsFeed: React.FC = () => {
                                 Navigate
                               </ResponderButton>
 
-                              {activeDeployReq ? (
-                                <ResponderButton
-                                  type="button"
-                                  variant="action-green"
-                                  size="xs"
-                                  isLoading={respondingRequestId === activeDeployReq.id}
-                                  onClick={(e) => void handleMarkResponded(inc, activeDeployReq, e)}
-                                  icon={<CheckCircle2 className="w-3.5 h-3.5" />}
-                                >
-                                  Mark Responded
-                                </ResponderButton>
-                              ) : (
-                                renderReadonlyRespondedBadge(inc, true)
-                              )}
+                              {renderDispatchOrderActions(inc, activeDeployReq, 'xs', true)}
 
                               {canOperate && incEvidences.length < MAX_EVIDENCE_SLOTS && (
                                 <ResponderButton
@@ -1521,20 +1629,7 @@ export const UnitIncidentsFeed: React.FC = () => {
 
                   {(() => {
                     const activeDeployReq = findActiveDeployRequest(selectedDetailIncident);
-                    return activeDeployReq ? (
-                      <ResponderButton
-                        type="button"
-                        variant="action-green"
-                        size="sm"
-                        isLoading={respondingRequestId === activeDeployReq.id}
-                        onClick={() => void handleMarkResponded(selectedDetailIncident, activeDeployReq)}
-                        icon={<CheckCircle2 className="w-4 h-4" />}
-                      >
-                        Mark Responded
-                      </ResponderButton>
-                    ) : (
-                      renderReadonlyRespondedBadge(selectedDetailIncident)
-                    );
+                    return renderDispatchOrderActions(selectedDetailIncident, activeDeployReq, 'sm');
                   })()}
                 </div>
 
@@ -1846,6 +1941,9 @@ export const UnitIncidentsFeed: React.FC = () => {
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
                     <div className="md:col-span-5">
                       <input
+                        id="unit-incidents-evidence-file"
+                        name="evidenceFile"
+                        aria-label="Field evidence photo file"
                         ref={galleryFileInputRef}
                         type="file"
                         accept="image/*"
@@ -1855,6 +1953,9 @@ export const UnitIncidentsFeed: React.FC = () => {
                     </div>
                     <div className="md:col-span-4">
                       <input
+                        id="unit-incidents-evidence-caption"
+                        name="evidenceCaption"
+                        aria-label="Field evidence caption"
                         type="text"
                         value={pendingEvidenceCaption}
                         onChange={(e) => setPendingEvidenceCaption(e.target.value)}
@@ -2048,6 +2149,23 @@ export const UnitIncidentsFeed: React.FC = () => {
         onClose={() => setLightboxImageUrl(null)}
         imageUrl={lightboxImageUrl}
         title={lightboxTitle}
+      />
+
+      {/* Decline Dispatch Confirmation Modal */}
+      <DeclineDispatchConfirmModal
+        isOpen={Boolean(declineTargetRecord)}
+        orderTitle={declineTargetRecord?.incidentTitle || ''}
+        orderCode={declineTargetRecord?.incidentCode}
+        targetUnit={declineTargetRecord?.targetUnit || declineTargetRecord?.responderId}
+        callerUnit={activeAgencyUnit}
+        category={declineTargetRecord?.category}
+        submitting={isDecliningOrder}
+        errorMessage={declineError}
+        onCancel={() => {
+          setDeclineTargetRecord(null);
+          setDeclineError(null);
+        }}
+        onConfirm={handleConfirmDeclineOrder}
       />
     </div>
   );

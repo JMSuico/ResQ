@@ -16,6 +16,7 @@ import {
   Clock
 } from 'lucide-react';
 import { SatelliteCommandMap, MapMarker } from '@/Shared/SatelliteCommandMap';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { getAllReports, getMyReports, ReportItem, ResponderVisibilityScope } from '@/Endpoints/reportsApi';
 import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { useGpsLocation } from '@/Hooks/useGpsLocation';
@@ -109,8 +110,10 @@ export const CivilianLiveMapPage: React.FC = () => {
     });
 
     return [...filtered].sort((a, b) => {
-      const timeA = new Date(a.createdAt || a.submittedAt || 0).getTime();
-      const timeB = new Date(b.createdAt || b.submittedAt || 0).getTime();
+      const rawA = a.createdAt || a.submittedAt;
+      const rawB = b.createdAt || b.submittedAt;
+      const timeA = parseUtcTimestamp(rawA)?.getTime() ?? new Date(rawA || 0).getTime();
+      const timeB = parseUtcTimestamp(rawB)?.getTime() ?? new Date(rawB || 0).getTime();
       return timeB - timeA;
     });
   }, [myRawReports, session?.userId]);
@@ -144,21 +147,6 @@ export const CivilianLiveMapPage: React.FC = () => {
         title: 'Your Current Position',
         locationLabel: currentStreetAddress,
         type: 'gps' as const
-      });
-    }
-
-    if (activeLayer === 'ALL' || activeLayer === 'SHELTERS') {
-      fixtures.forEach((f) => {
-        list.push({
-          id: f.id,
-          lat: f.latitude,
-          lng: f.longitude,
-          title: f.title,
-          type: 'fixture' as const,
-          category: f.category,
-          agency: f.assignedUnitType,
-          locationLabel: resolveStreetAddressSync(f.latitude, f.longitude)
-        });
       });
     }
 
@@ -252,7 +240,6 @@ export const CivilianLiveMapPage: React.FC = () => {
     coords.latitude,
     coords.longitude,
     currentStreetAddress,
-    fixtures,
     myReports,
     allReports,
     activeLayer
@@ -274,7 +261,7 @@ export const CivilianLiveMapPage: React.FC = () => {
         <div className="flex items-center gap-2.5">
           <Link to="/civilian/report">
             <CivilianButton variant="danger" size="sm" className="min-h-[40px] text-sm">
-              + Reports Incident
+              + Report Incident
             </CivilianButton>
           </Link>
           <Link to="/civilian/dashboard">
@@ -401,7 +388,7 @@ export const CivilianLiveMapPage: React.FC = () => {
             </span>
             <Link to="/civilian/report" className="mt-2">
               <CivilianButton variant="danger" size="sm" className="text-sm">
-                + Reports Incident
+                + Report Incident
               </CivilianButton>
             </Link>
           </div>

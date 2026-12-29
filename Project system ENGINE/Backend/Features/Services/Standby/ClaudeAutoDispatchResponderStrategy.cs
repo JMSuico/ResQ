@@ -62,11 +62,17 @@ public class ClaudeAutoDispatchResponderStrategy(
             .Where(id => id != Guid.Empty)
             .ToHashSet();
         List<ResponderUnitType> requestedAgencies = ParseRequestedAgencies(request.RequestedAgencies, request.RequiredAgencyType);
+        List<ResponderUnitType> agencyCountAgencies = request.AgencyUnitCounts is { Count: > 0 }
+            ? ParseRequestedAgencies(
+                request.AgencyUnitCounts.Where(kv => kv.Value > 0).Select(kv => kv.Key).ToList(),
+                null)
+            : [];
 
-        List<DutyUnit> filteredUnits = (requestedUnitIdSet.Count > 0 || requestedAgencies.Count > 0)
+        List<DutyUnit> filteredUnits = (requestedUnitIdSet.Count > 0 || requestedAgencies.Count > 0 || agencyCountAgencies.Count > 0)
             ? units.Where(u =>
                     requestedUnitIdSet.Contains(u.Id) ||
-                    requestedAgencies.Any(a => MatchesAgencyEnum(u.Agency, a)))
+                    requestedAgencies.Any(a => MatchesAgencyEnum(u.Agency, a)) ||
+                    agencyCountAgencies.Any(a => MatchesAgencyEnum(u.Agency, a)))
                 .ToList()
             : FilterByRequiredAgency(units, request.RequiredAgencyType);
 
@@ -83,7 +89,9 @@ public class ClaudeAutoDispatchResponderStrategy(
             candidatePool,
             scoredCandidates,
             requestedUnitIdSet,
-            requestedAgencies);
+            requestedAgencies,
+            request.AgencyUnitCounts,
+            request.TotalUnitsToDispatch);
 
         var selected = selectedPairs.Select(p => p.Score).FirstOrDefault();
         List<StandbyDispatchUnitSummary>? dispatchedUnits = null;
@@ -164,6 +172,8 @@ public class ClaudeAutoDispatchResponderStrategy(
                     }
                 }
 
+                int requestedResponderCount = Math.Clamp(request.RequestedResponderCount ?? 1, 1, 50);
+
                 for (int i = 0; i < activePairs.Count; i++)
                 {
                     var (unitEntity, scoreDto) = activePairs[i];
@@ -220,6 +230,7 @@ public class ClaudeAutoDispatchResponderStrategy(
                                 ? $"/api/reports/{targetReport.Id}/image"
                                 : null,
                             AllocatedUnitId = unitEntity.Id,
+                            RequestedResponderCount = requestedResponderCount,
                             CreatedAtUtc = now,
                             UpdatedAtUtc = now
                         };
@@ -373,7 +384,9 @@ public class ClaudeAutoDispatchResponderStrategy(
         List<DutyUnit> candidatePool,
         List<StandbyCandidateScoreDto> scoredCandidates,
         HashSet<Guid> requestedUnitIdSet,
-        List<ResponderUnitType> requestedAgencies)
+        List<ResponderUnitType> requestedAgencies,
+        IReadOnlyDictionary<string, int>? agencyUnitCounts = null,
+        int? totalUnitsToDispatch = null)
     {
         List<(DutyUnit Unit, StandbyCandidateScoreDto Score)> selected = [];
         HashSet<Guid> addedUnitIds = [];
@@ -395,6 +408,37 @@ public class ClaudeAutoDispatchResponderStrategy(
             }
         }
 
+        if (agencyUnitCounts is { Count: > 0 })
+        {
+            foreach ((string rawAgencyKey, int desiredCount) in agencyUnitCounts)
+            {
+                if (desiredCount <= 0)
+                    continue;
+
+                List<ResponderUnitType> normalizedAgencies = ParseRequestedAgencies([rawAgencyKey], null);
+                int clampedDesiredCount = Math.Clamp(desiredCount, 1, 20);
+                foreach (ResponderUnitType agency in normalizedAgencies)
+                {
+                    int currentCountForAgency = selected.Count(s => MatchesAgencyEnum(s.Unit.Agency, agency));
+                    if (currentCountForAgency >= clampedDesiredCount)
+                        continue;
+
+                    foreach (StandbyCandidateScoreDto candidate in scoredCandidates)
+                    {
+                        if (currentCountForAgency >= clampedDesiredCount)
+                            break;
+
+                        DutyUnit? unit = FindUnit(candidate);
+                        if (unit != null && MatchesAgencyEnum(unit.Agency, agency) && addedUnitIds.Add(unit.Id))
+                        {
+                            selected.Add((unit, candidate));
+                            currentCountForAgency++;
+                        }
+                    }
+                }
+            }
+        }
+
         foreach (ResponderUnitType agency in requestedAgencies)
         {
             if (selected.Any(s => MatchesAgencyEnum(s.Unit.Agency, agency)))
@@ -409,6 +453,22 @@ public class ClaudeAutoDispatchResponderStrategy(
                 {
                     selected.Add((unit, candidate));
                     break;
+                }
+            }
+        }
+
+        if (totalUnitsToDispatch is > 0)
+        {
+            int targetTotal = Math.Clamp(totalUnitsToDispatch.Value, 1, 20);
+            foreach (StandbyCandidateScoreDto candidate in scoredCandidates)
+            {
+                if (selected.Count >= targetTotal)
+                    break;
+
+                DutyUnit? unit = FindUnit(candidate);
+                if (unit != null && addedUnitIds.Add(unit.Id))
+                {
+                    selected.Add((unit, candidate));
                 }
             }
         }

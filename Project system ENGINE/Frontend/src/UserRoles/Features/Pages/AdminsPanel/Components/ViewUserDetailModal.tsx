@@ -23,7 +23,7 @@ import {
   UserCheck
 } from 'lucide-react';
 import { getUserDetail, UserDetail } from '@/Endpoints/adminGovernanceApi';
-import { ImageLightboxModal } from '@/Shared/ImageLightboxModal';
+import { AuthenticatedImage, ImageLightboxModal } from '@/Shared';
 import { AdminButton } from '../Shared/AdminButton';
 import { AdminModalCard } from '../Shared/AdminModalCard';
 import { CLAY_WELL } from '../Shared/adminCommandHelpers';
@@ -33,6 +33,11 @@ export interface ViewUserDetailModalProps {
   isOpen: boolean;
   onClose: () => void;
   onEdit?: (user: UserDetail) => void;
+}
+
+interface UserDetailWithBackCapture extends UserDetail {
+  hasIdBackCapture?: boolean;
+  idBackCapturePath?: string | null;
 }
 
 export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
@@ -144,6 +149,11 @@ export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
     );
   };
 
+  const userWithBack = user as UserDetailWithBackCapture | null;
+  const hasBackIdCapture = Boolean(
+    userWithBack?.hasIdBackCapture || userWithBack?.idBackCapturePath
+  );
+
   const renderHeroIcon = () => {
     if (!user) return <User className="w-7 h-7 text-[#670626]" />;
     if (user.role === 'LDRRMO_Admin') return <Building2 className="w-7 h-7 text-[#670626]" />;
@@ -205,25 +215,26 @@ export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
               <div>{renderRoleBadge(user.role, user.unit)}</div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className={`grid grid-cols-1 ${hasBackIdCapture ? 'md:grid-cols-3' : 'md:grid-cols-2'} gap-4`}>
               <div className={`${CLAY_WELL} p-4 space-y-2.5`}>
                 <div className="flex items-center justify-between font-semibold text-xs">
                   <span className="flex items-center gap-1.5 font-mono uppercase tracking-wider text-[#670626]">
-                    <FileText className="w-4 h-4 text-[#A83B4D]" /> Government ID
+                    <FileText className="w-4 h-4 text-[#A83B4D]" /> {hasBackIdCapture ? 'Government ID (Front)' : 'Government ID'}
                   </span>
                   <span className="text-xs font-mono bg-[#F7F1EA] px-2.5 py-0.5 rounded border border-[#670626]/20">
                     {user.governmentIdType || 'National ID / LTO'}
                   </span>
                 </div>
                 <div className="h-48 rounded-lg overflow-hidden bg-[#F7F1EA] border border-[#670626]/15 flex items-center justify-center relative">
-                  <img
+                  <AuthenticatedImage
                     src={`/api/users/${user.id}/captures/id`}
-                    alt="Government ID"
+                    cacheKey={user.updatedAt}
+                    alt="Government ID (Front)"
                     className="w-full h-full object-contain cursor-pointer"
                     onClick={() =>
                       setLightboxData({
                         url: `/api/users/${user.id}/captures/id`,
-                        title: `${user.fullName} - Government ID`
+                        title: `${user.fullName} - Government ID (Front)`
                       })
                     }
                   />
@@ -232,7 +243,7 @@ export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
                     onClick={() =>
                       setLightboxData({
                         url: `/api/users/${user.id}/captures/id`,
-                        title: `${user.fullName} - Government ID`
+                        title: `${user.fullName} - Government ID (Front)`
                       })
                     }
                     className="absolute bottom-2.5 right-2.5 px-3 py-1.5 rounded-lg bg-[#670626] text-xs font-mono text-[#F7F1EA] cursor-pointer flex items-center gap-1.5"
@@ -241,6 +252,45 @@ export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {hasBackIdCapture && (
+                <div className={`${CLAY_WELL} p-4 space-y-2.5`}>
+                  <div className="flex items-center justify-between font-semibold text-xs">
+                    <span className="flex items-center gap-1.5 font-mono uppercase tracking-wider text-[#670626]">
+                      <FileText className="w-4 h-4 text-[#A83B4D]" /> Government ID (Back)
+                    </span>
+                    <span className="text-xs font-mono bg-[#F7F1EA] px-2.5 py-0.5 rounded border border-[#670626]/20">
+                      Reverse Side
+                    </span>
+                  </div>
+                  <div className="h-48 rounded-lg overflow-hidden bg-[#F7F1EA] border border-[#670626]/15 flex items-center justify-center relative">
+                    <AuthenticatedImage
+                      src={`/api/users/${user.id}/captures/back`}
+                      cacheKey={user.updatedAt}
+                      alt="Government ID (Back)"
+                      className="w-full h-full object-contain cursor-pointer"
+                      onClick={() =>
+                        setLightboxData({
+                          url: `/api/users/${user.id}/captures/back`,
+                          title: `${user.fullName} - Government ID (Back)`
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxData({
+                          url: `/api/users/${user.id}/captures/back`,
+                          title: `${user.fullName} - Government ID (Back)`
+                        })
+                      }
+                      className="absolute bottom-2.5 right-2.5 px-3 py-1.5 rounded-lg bg-[#670626] text-xs font-mono text-[#F7F1EA] cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Eye className="w-3.5 h-3.5" /> Enlarge Back ID
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className={`${CLAY_WELL} p-4 space-y-2.5`}>
                 <div className="flex items-center justify-between font-semibold text-xs">
@@ -252,8 +302,9 @@ export const ViewUserDetailModal: React.FC<ViewUserDetailModalProps> = ({
                   </span>
                 </div>
                 <div className="h-48 rounded-lg overflow-hidden bg-[#F7F1EA] border border-[#670626]/15 flex items-center justify-center relative">
-                  <img
+                  <AuthenticatedImage
                     src={`/api/users/${user.id}/captures/face`}
+                    cacheKey={user.updatedAt}
                     alt="Live Face Biometric"
                     className="w-full h-full object-contain cursor-pointer"
                     onClick={() =>

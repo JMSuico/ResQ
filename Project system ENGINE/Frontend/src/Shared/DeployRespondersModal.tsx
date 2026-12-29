@@ -24,7 +24,9 @@ import {
   Trash2,
   Loader2,
   Lock,
-  Users
+  Users,
+  Minus,
+  Plus
 } from 'lucide-react';
 import { DefaultFloatingModalCard } from './DefaultFloatingModalCard';
 import { Button } from './Button';
@@ -85,6 +87,9 @@ export interface EvaluatedResponderUnit extends DutyUnit {
 }
 
 const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const clampResponderCount = (value: number): number =>
+  Math.min(50, Math.max(1, Math.floor(Number.isFinite(value) ? value : 1)));
 
 const isUnitOffDuty = (unit: Pick<DutyUnit, 'status'>): boolean =>
   (unit.status || '').trim().toLowerCase() === 'offduty';
@@ -155,6 +160,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
   const [hasFetchedDispatchedUnits, setHasFetchedDispatchedUnits] = useState<boolean>(false);
   const [locallyCancelledKeys, setLocallyCancelledKeys] = useState<string[]>([]);
   const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([]);
+  const [unitResponderCounts, setUnitResponderCounts] = useState<Record<string, number>>({});
+  const [updatingCountUnitId, setUpdatingCountUnitId] = useState<string | null>(null);
   const [cancellingUnitId, setCancellingUnitId] = useState<string | null>(null);
   const [sortStrategy, setSortStrategy] = useState<'BALANCED' | 'PROXIMITY' | 'FRESH'>('BALANCED');
   const [agencyFilter, setAgencyFilter] = useState<string>('ALL');
@@ -163,6 +170,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const hasInitializedSelectionRef = useRef<boolean>(false);
+  const editedResponderCountUnitIdsRef = useRef<Set<string>>(new Set());
   const closeTimerRef = useRef<number | null>(null);
   const rosterPropRef = useRef<DutyUnit[] | undefined>(rosterProp);
   rosterPropRef.current = rosterProp;
@@ -193,7 +201,10 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     const currentRosterProp = rosterPropRef.current;
 
     hasInitializedSelectionRef.current = false;
+    editedResponderCountUnitIdsRef.current.clear();
     setSelectedUnitIds([]);
+    setUnitResponderCounts({});
+    setUpdatingCountUnitId(null);
     setCancellingUnitId(null);
     setSuccessBanner(null);
     setErrorBanner(null);
@@ -263,12 +274,34 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
   const dispatchCountMap = useMemo(() => {
     const map: Record<string, number> = {};
     dispatchHistory.forEach((req) => {
-      if (req.responderId) {
-        map[req.responderId] = (map[req.responderId] || 0) + 1;
+      const candidateKeys = new Set<string>();
+      const primaryKey = (req.allocatedUnitId || req.responderId || '').trim();
+      if (primaryKey) candidateKeys.add(primaryKey.toUpperCase());
+      if (req.responderId && req.responderId.trim()) {
+        candidateKeys.add(req.responderId.trim().toUpperCase());
+      }
+      if (req.targetUnit && req.targetUnit.trim()) {
+        candidateKeys.add(req.targetUnit.trim().toUpperCase());
+      }
+      if (candidateKeys.size === 0) return;
+
+      const matchedUnit = dutyRoster.find(
+        (u) =>
+          candidateKeys.has(u.id.trim().toUpperCase()) ||
+          Boolean(u.unitCode && candidateKeys.has(u.unitCode.trim().toUpperCase()))
+      );
+      if (matchedUnit) {
+        const idKey = matchedUnit.id.trim().toUpperCase();
+        map[idKey] = (map[idKey] || 0) + 1;
+      } else {
+        const fallbackKey = (req.allocatedUnitId || req.responderId || req.targetUnit || '').trim().toUpperCase();
+        if (fallbackKey) {
+          map[fallbackKey] = (map[fallbackKey] || 0) + 1;
+        }
       }
     });
     return map;
-  }, [dispatchHistory]);
+  }, [dispatchHistory, dutyRoster]);
 
   // Evaluate and score each candidate unit against incident target
   const evaluatedUnits: EvaluatedResponderUnit[] = useMemo(() => {
@@ -295,7 +328,9 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
       const resolvedUnitCode = unit.unitCode || resolvedUnitName;
       const dist = calculateHaversineDistanceKm(incLat, incLng, uLat, uLng);
       const eta = calculateDynamicEtaMinutes(dist);
-      const count = (dispatchCountMap[unit.id] || 0) + (resolvedUnitCode ? dispatchCountMap[resolvedUnitCode] || 0 : 0);
+      const count =
+        dispatchCountMap[unit.id.trim().toUpperCase()] ??
+        (resolvedUnitCode ? dispatchCountMap[resolvedUnitCode.trim().toUpperCase()] || 0 : 0);
 
       const proximityScore = Math.max(0, Math.round(100 - (dist / 10) * 100));
       const workloadScore = computeWorkloadScore(count);
@@ -516,6 +551,71 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     );
   };
 
+  // Sync responder counts for already-deployed units and selectable roster units
+  useEffect(() => {
+    if (!isOpen) return;
+    setUnitResponderCounts((prev) => {
+      let changed = false;
+      const next: Record<string, number> = { ...prev };
+
+      deployedUnits.forEach((u) => {
+        if (!editedResponderCountUnitIdsRef.current.has(u.unitId)) {
+          const desired = clampResponderCount(u.requestedResponderCount ?? 1);
+          if (next[u.unitId] !== desired) {
+            next[u.unitId] = desired;
+            changed = true;
+          }
+        }
+      });
+
+      evaluatedUnits.forEach((u) => {
+        if (next[u.id] === undefined) {
+          next[u.id] = clampResponderCount(u.activePersonnelCount || 1);
+          changed = true;
+        }
+      });
+
+      return changed ? next : prev;
+    });
+  }, [isOpen, deployedUnits, evaluatedUnits]);
+
+  const setResponderCountForUnit = (unitId: string, value: number) => {
+    const clamped = clampResponderCount(value);
+    editedResponderCountUnitIdsRef.current.add(unitId);
+    setUnitResponderCounts((prev) => ({
+      ...prev,
+      [unitId]: clamped
+    }));
+  };
+
+  const selectedUnitsEvaluated = useMemo(
+    () =>
+      evaluatedUnits.filter(
+        (u) => selectedUnitIds.includes(u.id) && !isUnitAlreadyDeployed(u) && !isUnitOffDuty(u)
+      ),
+    [evaluatedUnits, selectedUnitIds, isUnitAlreadyDeployed]
+  );
+
+  const selectedRespondersTotal = useMemo(
+    () =>
+      selectedUnitsEvaluated.reduce(
+        (sum, u) => sum + clampResponderCount(unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1),
+        0
+      ),
+    [selectedUnitsEvaluated, unitResponderCounts]
+  );
+
+  const deployedRespondersTotal = useMemo(
+    () =>
+      deployedUnits.reduce(
+        (sum, u) => sum + clampResponderCount(unitResponderCounts[u.unitId] ?? u.requestedResponderCount ?? 1),
+        0
+      ),
+    [deployedUnits, unitResponderCounts]
+  );
+
+  const totalRequestedResponders = deployedRespondersTotal + selectedRespondersTotal;
+
   // Filter and sort evaluated units based on active UI controls
   const filteredAndSortedUnits = useMemo(() => {
     let list = [...evaluatedUnits];
@@ -575,9 +675,77 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     ? (incident.title || incident.type || resolvedIncidentLocation || 'Incident')
     : 'Incident';
 
+  // Update requested responder count on an already-deployed unit
+  const handleUpdateDeployedUnitCount = async (unit: DispatchedUnitSummary) => {
+    if (!incident || updatingCountUnitId || cancellingUnitId || isSubmitting) return;
+    const targetId = cleanIncidentId || incident.id;
+    const nextCount = clampResponderCount(
+      unitResponderCounts[unit.unitId] ?? unit.requestedResponderCount ?? 1
+    );
+
+    setUpdatingCountUnitId(unit.unitId);
+    setSuccessBanner(null);
+    setErrorBanner(null);
+
+    try {
+      const modRes = await modifyReportDeploy(targetId, {
+        unitResponderCounts: { [unit.unitId]: nextCount }
+      });
+      const nextActive = (modRes.activeDispatchedUnits || []).filter(
+        (u) => !isTerminalDispatchStatus(u.dispatchStatus)
+      );
+      const updatedUnitsList =
+        nextActive.length > 0
+          ? nextActive
+          : deployedUnits.map((u) =>
+              u.unitId === unit.unitId ? { ...u, requestedResponderCount: nextCount } : u
+            );
+
+      setFetchedDispatchedUnits(updatedUnitsList);
+      setHasFetchedDispatchedUnits(true);
+      editedResponderCountUnitIdsRef.current.delete(unit.unitId);
+
+      const updatedIncident: IncidentPinData = {
+        ...incident,
+        status: modRes.report?.status || incident.status,
+        allocatedUnitId: modRes.report?.allocatedUnitId ?? incident.allocatedUnitId,
+        allocatedUnitCode: modRes.report?.allocatedUnitCode ?? incident.allocatedUnitCode,
+        dispatchedUnits: updatedUnitsList
+      };
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('resqtrack:report', {
+            detail: {
+              id: targetId,
+              reportId: targetId,
+              incidentId: targetId,
+              referenceCode: targetId,
+              type: 'MODIFY_DEPLOY',
+              unitId: unit.unitId,
+              unitCode: unit.unitCode,
+              unitResponderCounts: { [unit.unitId]: nextCount },
+              activeDispatchedUnits: updatedUnitsList,
+              remainingCount: updatedUnitsList.length
+            }
+          })
+        );
+      }
+
+      onModifySuccess?.(updatedIncident, updatedUnitsList.length);
+      setSuccessBanner(`Updated ${unit.unitCode} requested responders to ${nextCount}.`);
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : `Failed to update responder count for ${unit.unitCode}.`
+      );
+    } finally {
+      setUpdatingCountUnitId(null);
+    }
+  };
+
   // Cancel a specific currently deployed responder unit
   const handleCancelDeployedUnit = async (unit: DispatchedUnitSummary) => {
-    if (!incident || cancellingUnitId || isSubmitting) return;
+    if (!incident || cancellingUnitId || updatingCountUnitId || isSubmitting) return;
     setCancellingUnitId(unit.unitId);
     setSuccessBanner(null);
     setErrorBanner(null);
@@ -733,6 +901,12 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
     const unitIds = unitsToDeploy.map((u) => u.id);
     const validSelectedIds = unitIds.filter((id) => GUID_REGEX.test(id));
     const isModifyAction = mode === 'modify' || deployedUnits.length > 0;
+    const selectedCountsMap: Record<string, number> = {};
+    unitsToDeploy.forEach((u) => {
+      selectedCountsMap[u.id] = clampResponderCount(
+        unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1
+      );
+    });
 
     setIsSubmitting(true);
     setSuccessBanner(null);
@@ -749,7 +923,10 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
           throw new Error('Selected responder unit IDs are invalid and cannot be dispatched.');
         }
         try {
-          const modRes = await modifyReportDeploy(targetId, { addUnitIds: validSelectedIds });
+          const modRes = await modifyReportDeploy(targetId, {
+            addUnitIds: validSelectedIds,
+            unitResponderCounts: selectedCountsMap
+          });
           finalDispatchedUnits = (modRes.activeDispatchedUnits || []).filter(
             (u) => !isTerminalDispatchStatus(u.dispatchStatus)
           );
@@ -766,13 +943,18 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
           if (!isNotFound) {
             throw modErr;
           }
-          await allocateReportUnits(targetId, validSelectedIds, true);
+          await allocateReportUnits(targetId, validSelectedIds, true, selectedCountsMap);
           const refreshed = await getReportDispatchedUnits(targetId).catch(() => [] as DispatchedUnitSummary[]);
           finalDispatchedUnits = refreshed.filter((u) => !isTerminalDispatchStatus(u.dispatchStatus));
         }
       } else {
         try {
-          await allocateReportUnits(targetId, validSelectedIds.length > 0 ? validSelectedIds : unitIds, true);
+          await allocateReportUnits(
+            targetId,
+            validSelectedIds.length > 0 ? validSelectedIds : unitIds,
+            true,
+            selectedCountsMap
+          );
           const refreshed = await getReportDispatchedUnits(targetId).catch(() => [] as DispatchedUnitSummary[]);
           finalDispatchedUnits = refreshed.filter((u) => !isTerminalDispatchStatus(u.dispatchStatus));
         } catch (allocErr: unknown) {
@@ -807,7 +989,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                   responderName: `${unitToDeploy.unitName} (${resolvedTargetUnit})`,
                   direction: 'ADMIN_ORDER',
                   status: 'TO BE DEPLOYED',
-                  notes: `Dispatched via C2 (${unitToDeploy.compositeScore}%, ${unitToDeploy.distanceKm} km).`
+                  notes: `Dispatched via C2 (${unitToDeploy.compositeScore}%, ${unitToDeploy.distanceKm} km).`,
+                  requestedResponderCount: selectedCountsMap[unitToDeploy.id]
                 });
               })
             );
@@ -829,7 +1012,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
             agency: normalizeDispatchedAgency(u.agency, u.unitCode),
             unitStatus: 'Dispatched',
             dispatchStatus: 'TO BE DEPLOYED',
-            isPrimary: mergedMap.size === 0
+            isPrimary: mergedMap.size === 0,
+            requestedResponderCount: selectedCountsMap[u.id]
           });
         });
         finalDispatchedUnits = Array.from(mergedMap.values());
@@ -870,6 +1054,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               unitId: unitsToDeploy[0].id,
               unitIds,
               unitCode: unitCodesJoined,
+              unitResponderCounts: selectedCountsMap,
               activeDispatchedUnits: finalDispatchedUnits
             }
           })
@@ -1033,63 +1218,157 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               {deployedUnits.map((unit) => {
                 const isCancelling = cancellingUnitId === unit.unitId;
+                const isUpdatingCount = updatingCountUnitId === unit.unitId;
+                const currentCount = clampResponderCount(
+                  unitResponderCounts[unit.unitId] ?? unit.requestedResponderCount ?? 1
+                );
+                const savedCount = clampResponderCount(unit.requestedResponderCount ?? 1);
+                const controlsDisabled =
+                  Boolean(cancellingUnitId) || Boolean(updatingCountUnitId) || isSubmitting;
+
                 return (
                   <div
                     key={unit.unitId}
-                    className="p-2.5 rounded-xl bg-[#FFFBF7] border border-emerald-300/90 flex items-center justify-between gap-2.5 shadow-sm"
+                    className="p-2.5 rounded-xl bg-[#FFFBF7] border border-emerald-300/90 flex flex-col gap-2 shadow-sm"
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div
-                        className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
-                          unit.agency === 'RHU'
-                            ? 'bg-sky-100 border-sky-300 text-sky-700'
-                            : unit.agency === 'FIRE' || unit.agency === 'BFP'
-                            ? 'bg-orange-100 border-orange-300 text-orange-700'
-                            : 'bg-blue-100 border-blue-300 text-blue-700'
-                        }`}
+                    <div className="flex items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+                            unit.agency === 'RHU'
+                              ? 'bg-sky-100 border-sky-300 text-sky-700'
+                              : unit.agency === 'FIRE' || unit.agency === 'BFP'
+                              ? 'bg-orange-100 border-orange-300 text-orange-700'
+                              : 'bg-blue-100 border-blue-300 text-blue-700'
+                          }`}
+                        >
+                          {unit.agency === 'RHU' ? (
+                            <HeartPulse className="w-4 h-4" />
+                          ) : unit.agency === 'FIRE' || unit.agency === 'BFP' ? (
+                            <Flame className="w-4 h-4" />
+                          ) : (
+                            <Shield className="w-4 h-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-xs text-[#3B1722] truncate">
+                              {unit.unitName}
+                            </span>
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-bold">
+                              {unit.unitCode}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 mt-0.5 text-[11px] font-mono">
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-900 font-bold">
+                              {unit.agency}
+                            </span>
+                            <span className="text-[#7A4E59] font-semibold">
+                              {unit.dispatchStatus || 'DEPLOY'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelDeployedUnit(unit)}
+                        disabled={controlsDisabled}
+                        className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-[#991B1B] border border-rose-300 font-mono font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        title={`Cancel ${unit.unitCode} deployment`}
                       >
-                        {unit.agency === 'RHU' ? (
-                          <HeartPulse className="w-4 h-4" />
-                        ) : unit.agency === 'FIRE' || unit.agency === 'BFP' ? (
-                          <Flame className="w-4 h-4" />
+                        {isCancelling ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
-                          <Shield className="w-4 h-4" />
+                          <Trash2 className="w-3.5 h-3.5" />
                         )}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-bold text-xs text-[#3B1722] truncate">
-                            {unit.unitName}
-                          </span>
-                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#F7F1EA] border border-[#D4B8AA] text-[#670626] font-bold">
-                            {unit.unitCode}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 mt-0.5 text-[11px] font-mono">
-                          <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-900 font-bold">
-                            {unit.agency}
-                          </span>
-                          <span className="text-[#7A4E59] font-semibold">
-                            {unit.dispatchStatus || 'DEPLOY'}
-                          </span>
-                        </div>
-                      </div>
+                        <span>{isCancelling ? 'Cancelling...' : 'Cancel Unit'}</span>
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleCancelDeployedUnit(unit)}
-                      disabled={Boolean(cancellingUnitId) || isSubmitting}
-                      className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-[#991B1B] border border-rose-300 font-mono font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                      title={`Cancel ${unit.unitCode} deployment`}
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex items-center justify-between gap-2 pt-1.5 border-t border-emerald-200/80"
                     >
-                      {isCancelling ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Trash2 className="w-3.5 h-3.5" />
-                      )}
-                      <span>{isCancelling ? 'Cancelling...' : 'Cancel Unit'}</span>
-                    </button>
+                      <span className="text-[11px] font-mono font-bold text-[#5C313E]">
+                        Responders Requested
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <div className="inline-flex items-center rounded-lg border border-[#D4B8AA] bg-[#F7F1EA] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setResponderCountForUnit(unit.unitId, currentCount - 1);
+                            }}
+                            disabled={controlsDisabled || currentCount <= 1}
+                            aria-label={`Decrease responders for ${unit.unitCode}`}
+                            className="px-2 py-1 text-[#670626] hover:bg-[#E9D9D0] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            value={currentCount}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              if (!Number.isNaN(parsed)) {
+                                setResponderCountForUnit(unit.unitId, parsed);
+                              }
+                            }}
+                            onBlur={(e) => {
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              setResponderCountForUnit(
+                                unit.unitId,
+                                Number.isNaN(parsed) ? 1 : parsed
+                              );
+                            }}
+                            disabled={controlsDisabled}
+                            aria-label={`Responder count for ${unit.unitCode}`}
+                            className="w-10 text-center font-mono text-xs font-bold text-[#3B1722] bg-transparent focus:outline-none py-0.5 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setResponderCountForUnit(unit.unitId, currentCount + 1);
+                            }}
+                            disabled={controlsDisabled || currentCount >= 50}
+                            aria-label={`Increase responders for ${unit.unitCode}`}
+                            className="px-2 py-1 text-[#670626] hover:bg-[#E9D9D0] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleUpdateDeployedUnitCount(unit);
+                          }}
+                          disabled={controlsDisabled}
+                          title={`Save responder count (${currentCount}) for ${unit.unitCode}`}
+                          className={`px-2.5 py-1 rounded-lg font-mono font-bold text-[11px] border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1 ${
+                            currentCount !== savedCount
+                              ? 'bg-[#670626] hover:bg-[#7D0A30] text-[#F7F1EA] border-[#670626]'
+                              : 'bg-[#E9D9D0] hover:bg-[#DFC9BE] text-[#670626] border-[#D4B8AA]'
+                          }`}
+                        >
+                          {isUpdatingCount && <Loader2 className="w-3 h-3 animate-spin" />}
+                          <span>
+                            {isUpdatingCount
+                              ? 'Saving...'
+                              : currentCount !== savedCount
+                              ? `Save ${currentCount}`
+                              : 'Update'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 );
               })}
@@ -1098,7 +1377,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
         )}
 
         {/* Section 2: Strategy Controls Bar + Available Units Multi-Select */}
-        <div className="flex items-center justify-between gap-2 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex items-center gap-1.5 text-xs font-mono font-extrabold uppercase tracking-wider text-[#670626]">
             <SlidersHorizontal className="w-3.5 h-3.5" />
             <span>
@@ -1107,9 +1386,20 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                 : 'Available Units to Deploy (Multi-Select)'}
             </span>
           </div>
-          <span className="text-xs font-mono font-bold text-[#7A4E59]">
-            {selectedUnitIds.length} selected
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="px-2.5 py-0.5 rounded-full bg-[#670626] text-[#F7F1EA] font-mono font-bold text-xs inline-flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5" />
+              <span>
+                Total Responders: {totalRequestedResponders}
+                {deployedUnits.length > 0 && selectedRespondersTotal > 0
+                  ? ` (${deployedRespondersTotal} deployed + ${selectedRespondersTotal} selected)`
+                  : ''}
+              </span>
+            </span>
+            <span className="text-xs font-mono font-bold text-[#7A4E59]">
+              {selectedUnitIds.length} selected
+            </span>
+          </div>
         </div>
 
         {/* 3. Strategy Controls Bar: Sort Mode + Agency Filter */}
@@ -1280,8 +1570,8 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Right: Metrics + Workload + Score + Multi-Select Checkbox */}
-                  <div className="flex items-center gap-4 shrink-0 justify-between md:justify-end">
+                  {/* Right: Metrics + Workload + Score + Responder Count Stepper + Multi-Select Checkbox */}
+                  <div className="flex items-center gap-3 sm:gap-4 shrink-0 justify-between md:justify-end flex-wrap">
                     {/* Distance & ETA */}
                     <div className="flex flex-col text-right font-mono text-sm">
                       <span className="font-extrabold text-[#3B1722]">{u.distanceKm} km</span>
@@ -1316,6 +1606,83 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                         />
                       </div>
                     </div>
+
+                    {/* Numeric Responder Count Stepper */}
+                    {!isUnavailable && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex flex-col items-center gap-0.5"
+                      >
+                        <span className="text-[10px] font-mono font-bold uppercase text-[#7A4E59]">
+                          Responders
+                        </span>
+                        <div className="inline-flex items-center rounded-lg border border-[#D4B8AA] bg-[#FFFBF7] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const currentVal = clampResponderCount(
+                                unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1
+                              );
+                              setResponderCountForUnit(u.id, currentVal - 1);
+                            }}
+                            disabled={
+                              clampResponderCount(
+                                unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1
+                              ) <= 1
+                            }
+                            aria-label={`Decrease responders for ${u.unitCode}`}
+                            className="px-1.5 py-1 text-[#670626] hover:bg-[#E9D9D0] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            value={clampResponderCount(
+                              unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1
+                            )}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              if (!Number.isNaN(parsed)) {
+                                setResponderCountForUnit(u.id, parsed);
+                              }
+                            }}
+                            onBlur={(e) => {
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              setResponderCountForUnit(
+                                u.id,
+                                Number.isNaN(parsed) ? 1 : parsed
+                              );
+                            }}
+                            aria-label={`Responder count for ${u.unitCode}`}
+                            className="w-9 text-center font-mono text-xs font-bold text-[#3B1722] bg-transparent focus:outline-none py-0.5 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const currentVal = clampResponderCount(
+                                unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1
+                              );
+                              setResponderCountForUnit(u.id, currentVal + 1);
+                            }}
+                            disabled={
+                              clampResponderCount(
+                                unitResponderCounts[u.id] ?? u.activePersonnelCount ?? 1
+                              ) >= 50
+                            }
+                            aria-label={`Increase responders for ${u.unitCode}`}
+                            className="px-1.5 py-1 text-[#670626] hover:bg-[#E9D9D0] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Multi-Select Checkbox */}
                     <button
@@ -1378,7 +1745,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               variant="outline"
               size="sm"
               onClick={onClose}
-              disabled={isSubmitting || Boolean(cancellingUnitId)}
+              disabled={isSubmitting || Boolean(cancellingUnitId) || Boolean(updatingCountUnitId)}
             >
               {isModifyMode ? 'Close' : 'Cancel'}
             </Button>
@@ -1389,7 +1756,7 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
                 variant="action-green"
                 size="sm"
                 onClick={handleAutoDeployOptimal}
-                disabled={isSubmitting || Boolean(cancellingUnitId)}
+                disabled={isSubmitting || Boolean(cancellingUnitId) || Boolean(updatingCountUnitId)}
                 className="font-mono font-bold flex items-center gap-1.5"
               >
                 <Zap className="w-3.5 h-3.5 text-white" />
@@ -1402,7 +1769,12 @@ export const DeployRespondersModal: FC<DeployRespondersModalProps> = ({
               variant="primary"
               size="sm"
               onClick={() => void handleConfirmDeploy()}
-              disabled={selectedUnitIds.length === 0 || isSubmitting || Boolean(cancellingUnitId)}
+              disabled={
+                selectedUnitIds.length === 0 ||
+                isSubmitting ||
+                Boolean(cancellingUnitId) ||
+                Boolean(updatingCountUnitId)
+              }
               className="font-mono font-bold flex items-center gap-1.5"
             >
               <Send className="w-3.5 h-3.5 text-[#F7F1EA]" />

@@ -1,8 +1,12 @@
 // [Layer: Hooks]
 // Responsibility: Automatic polling, interval refresh, and event-based refresh hook for UI values.
-// Supports dynamic polling interval, tab focus detection, manual trigger, and last refreshed telemetry.
+// Supports dynamic polling interval with minimum floor, in-flight promise lock, tab visibility guard,
+// manual trigger, and last refreshed telemetry.
+// Strictly 100% arrow lambdas (=>), ZERO 'any', ZERO emojis.
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+
+const MIN_REFRESH_INTERVAL_MS = 5000;
 
 export interface UseValueRefreshAutoOptions {
   intervalMs?: number;
@@ -33,55 +37,86 @@ export const useValueRefreshAuto = (
   const [isEnabled, setIsEnabled] = useState<boolean>(enabled);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(new Date());
-  
+
   const savedCallback = useRef<(() => void | Promise<void>) | undefined>(callback || onRefresh);
+  const isInFlightRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    setIsEnabled(enabled);
+  }, [enabled]);
 
   useEffect(() => {
     savedCallback.current = callback || onRefresh;
   }, [callback, onRefresh]);
 
-  const refreshNow = useCallback(async () => {
-    if (!savedCallback.current) return;
-    setIsRefreshing(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      isInFlightRef.current = false;
+    };
+  }, []);
+
+  const refreshNow = useCallback(async (): Promise<void> => {
+    if (!savedCallback.current || isInFlightRef.current) return;
+    isInFlightRef.current = true;
+    if (isMountedRef.current) {
+      setIsRefreshing(true);
+    }
     try {
       await savedCallback.current();
-      setLastRefreshedAt(new Date());
-    } catch (err) {
+      if (isMountedRef.current) {
+        setLastRefreshedAt(new Date());
+      }
+    } catch (err: unknown) {
       console.error('[useValueRefreshAuto] Refresh failed:', err);
     } finally {
-      setIsRefreshing(false);
+      isInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
-  const toggleAutoRefresh = useCallback((val?: boolean) => {
+  const toggleAutoRefresh = useCallback((val?: boolean): void => {
     setIsEnabled((prev) => (val !== undefined ? val : !prev));
   }, []);
 
-  useEffect(() => {
-    if (!isEnabled || intervalMs <= 0) return;
+  const effectiveIntervalMs = intervalMs > 0 ? Math.max(intervalMs, MIN_REFRESH_INTERVAL_MS) : 0;
 
-    const timer = setInterval(() => {
+  useEffect(() => {
+    if (!isEnabled || effectiveIntervalMs <= 0) return;
+
+    const timer = globalThis.setInterval(() => {
       if (pauseOnHidden && typeof document !== 'undefined' && document.hidden) {
         return;
       }
-      refreshNow();
-    }, intervalMs);
+      if (isInFlightRef.current) {
+        return;
+      }
+      void refreshNow();
+    }, effectiveIntervalMs);
 
-    return () => clearInterval(timer);
-  }, [isEnabled, intervalMs, pauseOnHidden, refreshNow]);
+    return () => {
+      globalThis.clearInterval(timer);
+    };
+  }, [isEnabled, effectiveIntervalMs, pauseOnHidden, refreshNow]);
 
-  // Also trigger refresh when tab becomes visible again
+  // Trigger a single clean refresh when returning to a visible tab
   useEffect(() => {
-    if (!isEnabled || !pauseOnHidden) return;
+    if (!isEnabled || !pauseOnHidden || typeof document === 'undefined') return;
 
-    const handleVisibility = () => {
-      if (!document.hidden) {
-        refreshNow();
+    const handleVisibility = (): void => {
+      if (!document.hidden && !isInFlightRef.current) {
+        void refreshNow();
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [isEnabled, pauseOnHidden, refreshNow]);
 
   return {

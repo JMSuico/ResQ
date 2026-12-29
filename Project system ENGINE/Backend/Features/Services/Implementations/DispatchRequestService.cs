@@ -48,6 +48,67 @@ public class DispatchRequestService(
             .Select(MapToResponse)
             .ToList();
 
+    public async Task<List<DispatchRequestResponse>> GetVisibleForCallerAsync(
+        UserRole callerRole,
+        string? callerUnit,
+        CancellationToken ct = default)
+    {
+        List<DispatchRequestResponse> all = await GetAllAsync(ct);
+        if (callerRole != UserRole.Responder)
+            return all;
+
+        string normalizedCallerUnit = NormalizeDispatchUnit(callerUnit, null, null, string.Empty);
+        if (string.IsNullOrEmpty(normalizedCallerUnit) || string.Equals(normalizedCallerUnit, "NONE", StringComparison.Ordinal))
+            return [];
+
+        Dictionary<Guid, ResponderUnitType>? unitAgencies = null;
+        if (all.Any(d => d.AllocatedUnitId.HasValue && d.AllocatedUnitId.Value != Guid.Empty))
+        {
+            List<DutyUnit> units = unitRepo is not null
+                ? await unitRepo.GetAllAsync(ct)
+                : await db.DutyUnits.AsNoTracking().ToListAsync(ct);
+            unitAgencies = units.ToDictionary(u => u.Id, u => u.Agency);
+        }
+
+        return all
+            .Where(d => MatchesCallerAgency(d, normalizedCallerUnit, unitAgencies))
+            .ToList();
+    }
+
+    private static bool MatchesCallerAgency(
+        DispatchRequestResponse item,
+        string normalizedCallerUnit,
+        IReadOnlyDictionary<Guid, ResponderUnitType>? unitAgencies)
+    {
+        if (MatchesAgencyText(item.TargetUnit, normalizedCallerUnit) ||
+            MatchesAgencyText(item.OriginUnit, normalizedCallerUnit))
+        {
+            return true;
+        }
+
+        if (item.AllocatedUnitId is { } unitId &&
+            unitId != Guid.Empty &&
+            unitAgencies is not null &&
+            unitAgencies.TryGetValue(unitId, out ResponderUnitType agency) &&
+            TryMapCanonicalUnit(agency.ToString(), out string agencyToken))
+        {
+            return string.Equals(agencyToken, normalizedCallerUnit, StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
+    private static bool MatchesAgencyText(string? rawUnit, string normalizedCallerUnit)
+    {
+        if (string.IsNullOrWhiteSpace(rawUnit) || string.IsNullOrEmpty(normalizedCallerUnit))
+            return false;
+
+        string sanitized = InputSanitizer.Sanitize(rawUnit);
+        return TryMapCanonicalUnit(sanitized, out string mapped)
+            ? string.Equals(mapped, normalizedCallerUnit, StringComparison.Ordinal)
+            : string.Equals(sanitized.ToUpperInvariant(), normalizedCallerUnit, StringComparison.Ordinal);
+    }
+
     public async Task<DispatchRequestResponse> CreateAsync(
         CreateDispatchRequest request,
         Guid? actorUserId,
@@ -82,9 +143,19 @@ public class DispatchRequestService(
         if (effectiveAllocatedUnitId.HasValue)
         {
             DutyUnit? requestedUnit = await LoadDutyUnitByIdAsync(effectiveAllocatedUnitId.Value, ct);
-            if (requestedUnit is not null && !IsDeployableFieldAgency(requestedUnit.Agency))
+            if (requestedUnit is not null)
             {
-                effectiveAllocatedUnitId = null;
+                if (requestedUnit.Status == DutyStatus.OffDuty)
+                {
+                    throw new ArgumentException(
+                        "Selected duty unit is currently OffDuty and cannot be dispatched.",
+                        nameof(request));
+                }
+
+                if (!IsDeployableFieldAgency(requestedUnit.Agency))
+                {
+                    effectiveAllocatedUnitId = null;
+                }
             }
         }
 
@@ -159,6 +230,8 @@ public class DispatchRequestService(
                 ? "Katipunan, Zamboanga del Norte (7109)"
                 : sanitizedLocationLabel);
 
+        int responderCount = Math.Clamp(request.RequestedResponderCount, 1, 50);
+
         var record = new DispatchRequestRecord
         {
             RequestCode = requestCode,
@@ -179,6 +252,7 @@ public class DispatchRequestService(
             Category = category,
             EvidenceUrl = TruncateOptional(InputSanitizer.Sanitize(request.EvidenceUrl), 500),
             AllocatedUnitId = effectiveAllocatedUnitId,
+            RequestedResponderCount = responderCount,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
@@ -196,7 +270,7 @@ public class DispatchRequestService(
         await AppendAuditLogAsync(
             effectiveUserId == Guid.Empty ? null : effectiveUserId,
             "DISPATCH_REQUEST_CREATED",
-            $"Code: {record.RequestCode}, Direction: {record.Direction}, Origin: {record.OriginUnit}, Target: {record.TargetUnit}, Title: {record.Title}",
+            $"Code: {record.RequestCode}, Direction: {record.Direction}, Origin: {record.OriginUnit}, Target: {record.TargetUnit}, Responders: {responderCount}, Title: {record.Title}",
             ct);
 
         DispatchRequestResponse response = MapToResponse(record);
@@ -251,6 +325,26 @@ public class DispatchRequestService(
 
         if (record is null)
             return (false, "Dispatch request not found.", true, null);
+
+        if (DispatchAllocationHelper.IsTerminalDispatchStatus(record.Status))
+        {
+            throw new InvalidOperationException(
+                $"Dispatch request '{record.RequestCode}' is already in terminal status '{record.Status}' and cannot be modified.");
+        }
+
+        if (record.IncidentId.HasValue &&
+            normalizedStatus is "DEPLOY" or "ACCEPTED" or "APPROVED" or "DISPATCHED" or "TO BE DEPLOYED")
+        {
+            Report? linkedReport = reportRepo is not null
+                ? await reportRepo.GetByIdAsync(record.IncidentId.Value, ct)
+                : await db.Reports.AsNoTracking().FirstOrDefaultAsync(r => r.Id == record.IncidentId.Value, ct);
+
+            if (linkedReport is not null &&
+                linkedReport.Status is ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected)
+            {
+                return (false, $"Cannot set dispatch request to '{normalizedStatus}' because the linked report is already {linkedReport.Status}.", false, null);
+            }
+        }
 
         Guid effectiveUserId = actorUserId.HasValue && actorUserId.Value != Guid.Empty ? actorUserId.Value : Guid.Empty;
         string responderName = await ResolveActorDisplayNameAsync(effectiveUserId, request.RespondedByName ?? actorName, ct);
@@ -394,7 +488,8 @@ public class DispatchRequestService(
             d.AllocatedUnitId,
             d.DeclineReason,
             d.DeclinedAtUtc,
-            d.IsAutoDeclined);
+            d.IsAutoDeclined,
+            d.RequestedResponderCount > 0 ? d.RequestedResponderCount : 1);
 
     private async Task SyncLinkedIncidentAndUnitAsync(DispatchRequestRecord record, string normalizedStatus, CancellationToken ct)
     {
@@ -572,9 +667,11 @@ public class DispatchRequestService(
             {
                 linkedReport.AllocatedUnitId = null;
                 linkedReport.AllocatedUnitCode = null;
-                if (linkedReport.Status is ReportStatus.Allocated or ReportStatus.EnRoute or ReportStatus.OnScene or ReportStatus.InProgress)
+                linkedReport.AllocatedUnit = null;
+                if (linkedReport.Status is ReportStatus.Allocated or ReportStatus.EnRoute or ReportStatus.OnScene or ReportStatus.InProgress or ReportStatus.Responded)
                 {
                     linkedReport.Status = linkedReport.VerifiedAt.HasValue ? ReportStatus.Verified : ReportStatus.Reported;
+                    linkedReport.ResolvedAt = null;
                 }
                 linkedReport.VisibilityScope = ResponderVisibilityScope.UnassignedOrAdminOnly;
                 reportChanged = true;

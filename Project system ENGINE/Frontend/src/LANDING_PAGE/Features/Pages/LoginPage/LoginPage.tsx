@@ -15,7 +15,9 @@ const POST_REGISTER_LEARNING_STORAGE_KEY = 'resqtrack_post_register_learning_not
 
 export const LoginPage: FC = () => {
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
-  const isDedicatedAdminPort = currentPort === '1996';
+  const portalMode = ((import.meta.env.VITE_PORTAL_MODE as string | undefined) || 'all').trim().toLowerCase();
+  const isDedicatedAdminPort = portalMode === 'admin' || currentPort === '1996';
+  const isDedicatedPublicPortal = portalMode === 'public' || currentPort === '1997' || currentPort === '1998';
 
   const { isMobile } = useFluidResposiveness();
   const navigate = useNavigate();
@@ -98,13 +100,17 @@ export const LoginPage: FC = () => {
 
   const handleForgotPassword = (e: React.MouseEvent) => {
     e.preventDefault();
-    setStatusMessage('Password reset is governed via local terminal CLI: .\\start.ps1 createsuperadmin');
+    setStatusMessage(
+      isDedicatedAdminPort
+        ? 'Contact your LDRRMO IT Administrator for authorized account recovery.'
+        : 'Contact your LDRRMO System Administrator to reset your account password.'
+    );
     setStatusTone('');
   };
 
   const processSuccessfulSession = (res: LoginResponse) => {
     if (res?.token) {
-      const portKey = currentPort || '1997';
+      const portKey = currentPort || (isDedicatedAdminPort ? '1996' : '1997');
       const normUnit = (res.session?.unit || 'none').toLowerCase().trim();
       const normRole = (res.session?.role || '').toLowerCase().trim();
       const isAdminUser = normRole.includes('admin') || normRole.includes('ldrrmo');
@@ -127,7 +133,7 @@ export const LoginPage: FC = () => {
       }
 
       // 3. Port-scoped storage (:1996 Admin / :1997 Responder / :1998 Civilian)
-      if (isAdminUser || portKey === '1996') {
+      if (isAdminUser || isDedicatedAdminPort) {
         localStorage.setItem('resqtrack_token_1996', res.token);
         if (res.session) {
           localStorage.setItem('resqtrack_user_1996', JSON.stringify(res.session));
@@ -164,9 +170,20 @@ export const LoginPage: FC = () => {
 
     setTimeout(() => {
       if (isLdrrmo) {
-        const host = window.location.hostname || '127.0.0.1';
-        if (currentPort === '1997' || currentPort === '1998') {
-          window.location.href = `http://${host}:1996/admin/dashboard?session_token=${encodeURIComponent(res.token)}`;
+        const configuredAdminOrigin = ((import.meta.env.VITE_ADMIN_PORTAL_URL as string | undefined) || '')
+          .trim()
+          .replace(/\/+$/, '');
+        const tokenQuery = res.token ? `?session_token=${encodeURIComponent(res.token)}` : '';
+        if (!isDedicatedAdminPort && configuredAdminOrigin) {
+          window.location.href = `${configuredAdminOrigin}/admin/dashboard${tokenQuery}`;
+        } else if (currentPort === '1997' || currentPort === '1998') {
+          const protocol =
+            typeof window !== 'undefined' && window.location.protocol ? window.location.protocol : 'http:';
+          const host =
+            typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+          window.location.href = `${protocol}//${host}:1996/admin/dashboard${tokenQuery}`;
+        } else if (isDedicatedPublicPortal) {
+          navigate('/admin/login');
         } else {
           navigate('/admin/dashboard');
         }

@@ -23,7 +23,8 @@ public record CreateDispatchRequest(
     Guid? IncidentId = null,
     string? Category = null,
     string? EvidenceUrl = null,
-    Guid? AllocatedUnitId = null
+    Guid? AllocatedUnitId = null,
+    int RequestedResponderCount = 1
 );
 
 public record UpdateDispatchStatusRequest(
@@ -59,5 +60,6 @@ public record DispatchRequestResponse(
     Guid? AllocatedUnitId = null,
     string? DeclineReason = null,
     DateTime? DeclinedAtUtc = null,
-    bool IsAutoDeclined = false
+    bool IsAutoDeclined = false,
+    int RequestedResponderCount = 1
 );

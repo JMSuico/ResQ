@@ -154,6 +154,7 @@ export const AnalyticsReportsPage: FC = () => {
     });
 
     const entries = Object.entries(buckets).map(([label, value]) => ({ label, value }));
+    if (validReports.length === 0) return entries;
     return entries.some((e) => e.value > 0) ? entries : volumeData;
   }, [validReports, volumeData]);
 
@@ -167,10 +168,20 @@ export const AnalyticsReportsPage: FC = () => {
       grid[parts.dayIndex][hIdx] += 1;
       anyCount += 1;
     });
+    if (validReports.length === 0) return grid;
     return anyCount > 0 ? grid : heatmapMatrix;
   }, [validReports, heatmapMatrix]);
 
   const computedSeverityData = useMemo(() => {
+    if (validReports.length === 0) {
+      return [
+        { label: 'Low', value: 0, color: '#10b981' },
+        { label: 'Medium', value: 0, color: '#f59e0b' },
+        { label: 'High', value: 0, color: '#ea580c' },
+        { label: 'Critical', value: 0, color: '#670626' }
+      ];
+    }
+
     const low = validReports.filter((r) => (r.severity || '').toLowerCase() === 'low').length;
     const med = validReports.filter((r) => (r.severity || '').toLowerCase() === 'medium').length;
     const high = validReports.filter((r) => (r.severity || '').toLowerCase() === 'high').length;
@@ -193,6 +204,13 @@ export const AnalyticsReportsPage: FC = () => {
 
   const computedAgencyData = useMemo(() => {
     const built = buildAgencyWorkloadFromReports(validReports);
+    if (validReports.length === 0) {
+      return built.map((item) => ({
+        label: item.label,
+        value: 0,
+        color: item.color
+      }));
+    }
     const hasValues = built.some((b) => b.value > 0);
     if (!hasValues && agencyData.length > 0) {
       return agencyData;
@@ -311,6 +329,13 @@ export const AnalyticsReportsPage: FC = () => {
     ];
   }, [validReports, summary]);
 
+  const sanitizeCsvCell = (raw: unknown): string => {
+    const str = String(raw ?? '');
+    const formulaSafe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    const escaped = formulaSafe.replace(/"/g, '""');
+    return `"${escaped}"`;
+  };
+
   const handleExportCSV = (): void => {
     const headers = 'ID,ReferenceCode,Title,Category,Severity,Status,Location,CreatedAt,VerifiedAt\n';
     const rows = validReports
@@ -321,11 +346,19 @@ export const AnalyticsReportsPage: FC = () => {
         const locationText = hasCoords
           ? resolveDisplayLocationLabel(r?.locationLabel || r?.location, lat, lng)
           : r?.locationLabel || r?.location || 'Katipunan, Zamboanga del Norte';
-        return `"${r?.id || i + 1}","${r?.referenceCode || ''}","${r?.title || 'Incident'}","${r?.category || 'General'}","${
-          r?.severity || 'Medium'
-        }","${r?.status || 'Active'}","${locationText}","${r?.createdAt || ''}","${
+        return [
+          r?.id || i + 1,
+          r?.referenceCode || '',
+          r?.title || 'Incident',
+          r?.category || 'General',
+          r?.severity || 'Medium',
+          r?.status || 'Active',
+          locationText,
+          r?.createdAt || '',
           r?.verifiedAt || ''
-        }"`;
+        ]
+          .map(sanitizeCsvCell)
+          .join(',');
       })
       .join('\n');
 
@@ -337,6 +370,7 @@ export const AnalyticsReportsPage: FC = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
     setExportNotice('Successfully generated Excel/CSV analytics data package.');
     setTimeout(() => setExportNotice(''), 4000);
   };
@@ -372,7 +406,7 @@ export const AnalyticsReportsPage: FC = () => {
               { value: '7d', label: 'Past 7 Days' },
               { value: '30d', label: 'Past 30 Days' },
               { value: 'quarter', label: 'Quarterly' },
-              { value: 'annual', label: 'Annual 2026' }
+              { value: 'annual', label: `Annual ${new Date().getFullYear()}` }
             ]}
             className="min-w-[150px]"
           />

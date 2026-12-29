@@ -393,12 +393,15 @@ export const CivilianProfile: React.FC = () => {
 
               {isEditing && (
                 <label
+                  htmlFor="civilian-avatar-overlay-upload"
                   className="absolute inset-0 bg-[#4A041A]/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-[#F7F1EA] text-xs font-mono font-bold"
                   title="Upload Photo"
                 >
                   <Camera className="w-5 h-5 mb-0.5 text-[#F7F1EA]" />
                   <span>Photo</span>
                   <input
+                    id="civilian-avatar-overlay-upload"
+                    name="avatarOverlayUpload"
                     type="file"
                     accept="image/*"
                     onChange={handleAvatarUpload}
@@ -430,10 +433,12 @@ export const CivilianProfile: React.FC = () => {
 
               {isEditing && (
                 <div className="flex items-center gap-4 mt-2">
-                  <label className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
+                  <label htmlFor="civilian-avatar-upload" className="text-xs font-mono font-bold text-[#670626] hover:text-[#4A041A] cursor-pointer flex items-center gap-1.5">
                     <Camera className="w-4 h-4" />
                     <span>Upload Photo</span>
                     <input
+                      id="civilian-avatar-upload"
+                      name="avatarUpload"
                       type="file"
                       accept="image/*"
                       onChange={handleAvatarUpload}
@@ -481,6 +486,9 @@ export const CivilianProfile: React.FC = () => {
             <span className="text-[#A83B4D] block text-xs font-bold">Barangay</span>
             {isEditing ? (
               <select
+                id="civilian-profile-barangay"
+                name="barangay"
+                aria-label="Barangay"
                 value={profile.barangay}
                 onChange={(e) => setProfile({ ...profile, barangay: e.target.value })}
                 className="mt-1.5 w-full px-3 py-2 bg-[#F7F1EA] border border-[#670626]/25 rounded-lg text-sm text-[#670626] font-mono font-bold focus:outline-none focus:border-[#670626]"
@@ -505,6 +513,9 @@ export const CivilianProfile: React.FC = () => {
             </span>
             {isEditing ? (
               <input
+                id="civilian-profile-contact-number"
+                name="reporterContactNumber"
+                aria-label="Contact Number"
                 type="text"
                 value={profile.reporterContactNumber}
                 onChange={(e) =>
@@ -534,9 +545,15 @@ export const CivilianProfile: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-mono font-bold text-[#670626]">Blood Type</label>
+              {isEditing ? (
+                <label htmlFor="civilian-profile-blood-type" className="text-sm font-mono font-bold text-[#670626]">Blood Type</label>
+              ) : (
+                <span className="text-sm font-mono font-bold text-[#670626]">Blood Type</span>
+              )}
               {isEditing ? (
                 <select
+                  id="civilian-profile-blood-type"
+                  name="bloodType"
                   value={profile.bloodType}
                   onChange={(e) => setProfile({ ...profile, bloodType: e.target.value })}
                   className="px-3.5 py-2.5 bg-[#E9D9D0] border border-[#670626]/25 rounded-xl text-sm text-[#670626] font-mono font-bold focus:outline-none focus:border-[#670626]"
@@ -557,9 +574,15 @@ export const CivilianProfile: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-mono font-bold text-[#670626]">Allergies</label>
+              {isEditing ? (
+                <label htmlFor="civilian-profile-allergies" className="text-sm font-mono font-bold text-[#670626]">Allergies</label>
+              ) : (
+                <span className="text-sm font-mono font-bold text-[#670626]">Allergies</span>
+              )}
               {isEditing ? (
                 <input
+                  id="civilian-profile-allergies"
+                  name="allergies"
                   type="text"
                   value={profile.allergies}
                   onChange={(e) => setProfile({ ...profile, allergies: e.target.value })}
@@ -576,11 +599,19 @@ export const CivilianProfile: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-mono font-bold text-[#670626]">
-                Medical Conditions
-              </label>
+              {isEditing ? (
+                <label htmlFor="civilian-profile-medical-conditions" className="text-sm font-mono font-bold text-[#670626]">
+                  Medical Conditions
+                </label>
+              ) : (
+                <span className="text-sm font-mono font-bold text-[#670626]">
+                  Medical Conditions
+                </span>
+              )}
               {isEditing ? (
                 <input
+                  id="civilian-profile-medical-conditions"
+                  name="medicalConditions"
                   type="text"
                   value={profile.medicalConditions}
                   onChange={(e) =>
@@ -602,8 +633,10 @@ export const CivilianProfile: React.FC = () => {
           <div className="p-3.5 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 flex items-center justify-between gap-3">
             <span className="text-sm font-mono font-bold text-[#670626]">Organ Donor Status</span>
             {isEditing ? (
-              <label className="inline-flex items-center gap-2 text-sm font-mono font-bold text-[#670626] cursor-pointer">
+              <label htmlFor="civilian-profile-organ-donor" className="inline-flex items-center gap-2 text-sm font-mono font-bold text-[#670626] cursor-pointer">
                 <input
+                  id="civilian-profile-organ-donor"
+                  name="isOrganDonor"
                   type="checkbox"
                   checked={profile.isOrganDonor}
                   onChange={(e) => setProfile({ ...profile, isOrganDonor: e.target.checked })}
@@ -634,6 +667,9 @@ export const CivilianProfile: React.FC = () => {
               {isEditing ? (
                 <div className="flex flex-col gap-2.5">
                   <input
+                    id="civilian-profile-emergency-contact-name"
+                    name="emergencyContactName"
+                    aria-label="Primary Emergency Contact Full Name"
                     type="text"
                     value={profile.emergencyContactName}
                     onChange={(e) =>
@@ -644,6 +680,9 @@ export const CivilianProfile: React.FC = () => {
                   />
                   <div className="grid grid-cols-2 gap-2.5">
                     <select
+                      id="civilian-profile-emergency-contact-relation"
+                      name="emergencyContactRelation"
+                      aria-label="Primary Emergency Contact Relation"
                       value={profile.emergencyContactRelation}
                       onChange={(e) =>
                         setProfile({ ...profile, emergencyContactRelation: e.target.value })
@@ -659,6 +698,9 @@ export const CivilianProfile: React.FC = () => {
                       )}
                     </select>
                     <input
+                      id="civilian-profile-emergency-contact-phone"
+                      name="emergencyContactPhone"
+                      aria-label="Primary Emergency Contact Number"
                       type="text"
                       value={profile.emergencyContactPhone}
                       onChange={(e) =>
@@ -697,6 +739,9 @@ export const CivilianProfile: React.FC = () => {
               {isEditing ? (
                 <div className="flex flex-col gap-2.5">
                   <input
+                    id="civilian-profile-secondary-contact-name"
+                    name="secondaryContactName"
+                    aria-label="Secondary Emergency Contact Full Name"
                     type="text"
                     value={profile.secondaryContactName}
                     onChange={(e) =>
@@ -706,6 +751,9 @@ export const CivilianProfile: React.FC = () => {
                     className="px-3.5 py-2.5 bg-[#F7F1EA] border border-[#670626]/20 rounded-lg text-sm text-[#670626] placeholder-[#A83B4D]/60 focus:outline-none focus:border-[#670626]"
                   />
                   <input
+                    id="civilian-profile-secondary-contact-phone"
+                    name="secondaryContactPhone"
+                    aria-label="Secondary Emergency Contact Number"
                     type="text"
                     value={profile.secondaryContactPhone}
                     onChange={(e) =>

@@ -903,7 +903,24 @@ public class AuthService(
                         failedLayer: 3));
             }
 
-            if (user.Status == AccountStatus.Pending)
+            if (user.Status == AccountStatus.Suspended)
+            {
+                const string suspendedError = "Your account has been suspended by LDRRMO Administration.";
+                return (
+                    false,
+                    suspendedError,
+                    null,
+                    null,
+                    BuildErrorFromLayers(
+                        strategyLayers,
+                        suspendedError,
+                        strategyUsedName,
+                        matchedCosineSimilarity,
+                        biometricSimilarityThreshold,
+                        failedLayer: 3));
+            }
+
+            if (user.Status != AccountStatus.Verified)
             {
                 const string pendingError = "Your account is pending administrative verification by LDRRMO Administration.";
                 return (
@@ -968,6 +985,46 @@ public class AuthService(
                         layer1Detail: $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).",
                         layer2Detail: "Live facial optical capture / 128-D descriptor payload validated.",
                         layer3Detail: mobileAdminError,
+                        strategyName: strategyUsedName));
+            }
+
+            if (user.Status == AccountStatus.Suspended)
+            {
+                const string suspendedError = "Your account has been suspended by LDRRMO Administration.";
+                return (
+                    false,
+                    suspendedError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: suspendedError,
+                        failedLayer: 3,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: true,
+                        layer2Passed: true,
+                        layer1Detail: $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).",
+                        layer2Detail: "Live facial optical capture / 128-D descriptor payload validated.",
+                        layer3Detail: suspendedError,
+                        strategyName: strategyUsedName));
+            }
+
+            if (user.Status != AccountStatus.Verified)
+            {
+                const string pendingError = "Your account is pending administrative verification by LDRRMO Administration.";
+                return (
+                    false,
+                    pendingError,
+                    null,
+                    null,
+                    BuildPreStrategyBiometricError(
+                        errorMessage: pendingError,
+                        failedLayer: 3,
+                        livenessScore: clampedLivenessScore,
+                        layer1Passed: true,
+                        layer2Passed: true,
+                        layer1Detail: $"Optical liveness gate passed (score: {clampedLivenessScore:F2} >= {MultiLayerBiometricLoginStrategy.MinimumLivenessThreshold:F2}).",
+                        layer2Detail: "Live facial optical capture / 128-D descriptor payload validated.",
+                        layer3Detail: pendingError,
                         strategyName: strategyUsedName));
             }
         }

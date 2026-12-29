@@ -128,7 +128,7 @@ export const CameraCaptureModal: FC<CameraCaptureModalProps> = ({
   isOpen,
   onClose,
   onCapture,
-  title = 'Reports Incident Camera',
+  title = 'Report Incident Camera',
   instructionText = 'Take a live scene photo for AI verification.',
   categoryHint,
   titleHint,

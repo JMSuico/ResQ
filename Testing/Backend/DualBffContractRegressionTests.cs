@@ -25,22 +25,25 @@ public class DualBffContractRegressionTests
     public void WebBffContracts_PreserveAllRichProperties_WithoutRegression()
     {
         HashSet<string> reportProps = GetPropertyNames<ReportResponse>();
-        Assert.Equal(56, reportProps.Count);
+        Assert.Equal(58, reportProps.Count);
         Assert.Contains("DispatchedUnits", reportProps);
         Assert.Contains("PoliceBlotters", reportProps);
         Assert.Contains("RoboflowModelId", reportProps);
         Assert.Contains("ClaudeSituationSummary", reportProps);
         Assert.Contains("SubmittedIpAddress", reportProps);
+        Assert.Contains("LastEditedAtUtc", reportProps);
+        Assert.Contains("EditCount", reportProps);
 
         HashSet<string> dispatchProps = GetPropertyNames<DispatchRequestResponse>();
-        // F1 Panelist Defense: appended DeclineReason, DeclinedAtUtc, IsAutoDeclined (22 -> 25)
-        Assert.Equal(25, dispatchProps.Count);
+        // F1 Panelist Defense + Dispatch Headcount: appended DeclineReason, DeclinedAtUtc, IsAutoDeclined, RequestedResponderCount (22 -> 26)
+        Assert.Equal(26, dispatchProps.Count);
         Assert.Contains("IpAddress", dispatchProps);
         Assert.Contains("RequestedByUserId", dispatchProps);
         Assert.Contains("EvidenceUrl", dispatchProps);
         Assert.Contains("DeclineReason", dispatchProps);
         Assert.Contains("DeclinedAtUtc", dispatchProps);
         Assert.Contains("IsAutoDeclined", dispatchProps);
+        Assert.Contains("RequestedResponderCount", dispatchProps);
 
         HashSet<string> userDetailProps = GetPropertyNames<UserDetailResponse>();
         Assert.Equal(69, userDetailProps.Count);

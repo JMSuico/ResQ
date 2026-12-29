@@ -21,23 +21,73 @@ public class DispatchRequestsController(
     private readonly IDispatchDeclinePolicyStrategy _declinePolicy = declinePolicy ?? new DispatchDeclinePolicyStrategy();
 
     [HttpGet]
-    public async Task<IActionResult> GetAllAsync(CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin()
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may view dispatch requests." })
-            : Ok(await dispatchService.GetAllAsync(ct));
+    public async Task<IActionResult> GetAllAsync(CancellationToken ct)
+    {
+        if (!IsAuthorizedResponderOrAdmin())
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may view dispatch requests." });
+
+        UserRole callerRole = HttpContext?.Items["UserRole"] is UserRole role
+            ? role
+            : UserRole.LDRRMO_Admin;
+        List<DispatchRequestResponse> visible = await dispatchService.GetVisibleForCallerAsync(callerRole, CurrentUserUnit, ct);
+        return Ok(visible);
+    }
 
     [HttpPost]
-    public async Task<IActionResult> CreateAsync([FromBody] CreateDispatchRequest request, CancellationToken ct) =>
-        !IsAuthorizedResponderOrAdmin()
-            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may create dispatch requests." })
-            : StatusCode(
-                StatusCodes.Status201Created,
-                await dispatchService.CreateAsync(
-                    request,
-                    CurrentUserId,
-                    CurrentUserName,
-                    ClientNetworkHelper.ResolveClientIpAddress(HttpContext),
-                    ct));
+    public async Task<IActionResult> CreateAsync([FromBody] CreateDispatchRequest request, CancellationToken ct)
+    {
+        if (!IsAuthorizedResponderOrAdmin())
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators and Responders may create dispatch requests." });
+
+        CreateDispatchRequest effectiveRequest = request;
+        if (HttpContext?.Items["UserRole"] is UserRole role && role == UserRole.Responder)
+        {
+            if (string.Equals(request.Direction?.Trim(), "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may issue ADMIN_ORDER dispatch requests." });
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.OriginUnit) &&
+                string.Equals(NormalizeAgencyToken(request.OriginUnit), "LDRRMO", StringComparison.Ordinal))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Responders cannot originate dispatch requests as LDRRMO." });
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Status) &&
+                !string.Equals(request.Status.Trim(), "PENDING", StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Responders may only create dispatch requests with PENDING status." });
+            }
+
+            string? callerUnit = CurrentUserUnit;
+            string forcedOriginUnit = !string.IsNullOrWhiteSpace(callerUnit) &&
+                !string.Equals(NormalizeAgencyToken(callerUnit), "LDRRMO", StringComparison.Ordinal)
+                    ? callerUnit
+                    : request.OriginUnit;
+
+            effectiveRequest = request with
+            {
+                Direction = string.IsNullOrWhiteSpace(request.Direction) ? "MEDIC_REQUEST" : request.Direction,
+                OriginUnit = forcedOriginUnit,
+                Status = "PENDING"
+            };
+        }
+
+        try
+        {
+            DispatchRequestResponse created = await dispatchService.CreateAsync(
+                effectiveRequest,
+                CurrentUserId,
+                CurrentUserName,
+                ClientNetworkHelper.ResolveClientIpAddress(HttpContext),
+                ct);
+            return StatusCode(StatusCodes.Status201Created, created);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
 
     [HttpPut("{idOrCode}/status")]
     public async Task<IActionResult> UpdateStatusAsync(string idOrCode, [FromBody] UpdateDispatchStatusRequest request, CancellationToken ct)
@@ -51,38 +101,40 @@ public class DispatchRequestsController(
 
         if (HttpContext?.Items["UserRole"] is UserRole role && role == UserRole.Responder)
         {
-            if (requestedStatus is "APPROVED" or "DEPLOY" or "TO BE DEPLOYED" or "ACCEPTED" or "DISPATCHED" or "CLOSED")
+            if (requestedStatus is "CLOSED" or "CANCELLED" or "CANCELED")
             {
-                DispatchRequestResponse? target = await dispatchService.GetByIdOrCodeAsync(safeIdOrCode, ct);
-                if (target is not null && !string.Equals(target.Direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase))
-                {
-                    return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may approve or deploy non-admin-order dispatch requests." });
-                }
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may cancel or close dispatch requests." });
             }
-            else if (requestedStatus == "DECLINED")
-            {
-                DispatchRequestResponse? target = await dispatchService.GetByIdOrCodeAsync(safeIdOrCode, ct);
-                if (target is not null)
-                {
-                    DispatchAgencyApplicabilityResult applicability = _declinePolicy.EvaluateApplicability(
-                        callerUnit,
-                        target.TargetUnit,
-                        target.Category);
-                    bool isSameUnit = !string.IsNullOrEmpty(applicability.NormalizedCallerUnit) &&
-                                      string.Equals(applicability.NormalizedCallerUnit, applicability.NormalizedTargetUnit, StringComparison.Ordinal);
 
-                    if (!string.Equals(target.Direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) && !isSameUnit)
+            DispatchRequestResponse? target = await dispatchService.GetByIdOrCodeAsync(safeIdOrCode, ct);
+            if (target is not null)
+            {
+                DispatchAgencyApplicabilityResult applicability = _declinePolicy.EvaluateApplicability(
+                    callerUnit,
+                    target.TargetUnit,
+                    target.Category);
+                bool isSameUnit = !string.IsNullOrEmpty(applicability.NormalizedCallerUnit) &&
+                                  string.Equals(applicability.NormalizedCallerUnit, applicability.NormalizedTargetUnit, StringComparison.Ordinal);
+                bool isAdminOrder = string.Equals(target.Direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase);
+
+                if (isAdminOrder)
+                {
+                    if (requestedStatus is "APPROVED" or "DEPLOY" or "TO BE DEPLOYED" or "ACCEPTED" or "DISPATCHED" or "RESPONDED" or "DECLINED" &&
+                        !isSameUnit)
                     {
-                        return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators or the targeted agency may decline non-admin-order dispatch requests." });
+                        return StatusCode(StatusCodes.Status403Forbidden, new { message = "Responders may only update dispatch orders assigned to their own agency." });
+                    }
+                }
+                else
+                {
+                    if (requestedStatus is "APPROVED" or "DEPLOY" or "TO BE DEPLOYED" or "ACCEPTED" or "DISPATCHED")
+                    {
+                        return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators may approve or deploy non-admin-order dispatch requests." });
                     }
 
-                    if (string.Equals(target.Direction, "ADMIN_ORDER", StringComparison.OrdinalIgnoreCase) &&
-                        !isSameUnit &&
-                        !string.IsNullOrEmpty(applicability.NormalizedCallerUnit) &&
-                        !string.IsNullOrEmpty(applicability.NormalizedTargetUnit) &&
-                        !request.IsAutoDeclined)
+                    if (requestedStatus == "DECLINED" && !isSameUnit)
                     {
-                        return StatusCode(StatusCodes.Status403Forbidden, new { message = "Responders cannot manually decline an admin dispatch order assigned to another agency." });
+                        return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only LDRRMO Administrators or the targeted agency may decline non-admin-order dispatch requests." });
                     }
                 }
             }
@@ -110,6 +162,39 @@ public class DispatchRequestsController(
                 message = ex.Message
             });
         }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+    }
+
+    private static string NormalizeAgencyToken(string? rawUnit)
+    {
+        string sanitized = InputSanitizer.Sanitize(rawUnit).ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(sanitized))
+            return string.Empty;
+
+        if (sanitized.Contains("FIRE", StringComparison.Ordinal) ||
+            sanitized.Contains("BFP", StringComparison.Ordinal))
+            return "FIRE";
+
+        if (sanitized.Contains("RHU", StringComparison.Ordinal) ||
+            sanitized.Contains("MEDIC", StringComparison.Ordinal) ||
+            sanitized.Contains("HEALTH", StringComparison.Ordinal) ||
+            sanitized.Contains("EMS", StringComparison.Ordinal))
+            return "RHU";
+
+        if (sanitized.Contains("PNP", StringComparison.Ordinal) ||
+            sanitized.Contains("POLICE", StringComparison.Ordinal) ||
+            sanitized.Contains("SECURITY", StringComparison.Ordinal))
+            return "PNP";
+
+        if (sanitized.Contains("LDRRMO", StringComparison.Ordinal) ||
+            sanitized.Contains("ADMIN", StringComparison.Ordinal) ||
+            sanitized.Contains("COMMAND", StringComparison.Ordinal))
+            return "LDRRMO";
+
+        return sanitized;
     }
 
     private bool IsAuthorizedResponderOrAdmin() =>

@@ -15,7 +15,9 @@ public class SettingsController(ISettingsService settingsService) : ControllerBa
 {
     [HttpGet]
     public async Task<IActionResult> GetSettingsAsync(CancellationToken ct) =>
-        Ok(await settingsService.GetAllSettingsAsync(ct));
+        HttpContext.Items["UserRole"] is not UserRole role || role != UserRole.LDRRMO_Admin
+            ? StatusCode(StatusCodes.Status403Forbidden, new { message = "LDRRMO Administrator access required." })
+            : Ok(await settingsService.GetAllSettingsAsync(ct));
 
     [HttpPut("{key}")]
     public async Task<IActionResult> UpdateSettingAsync(string key, [FromBody] UpdateSettingRequest request, CancellationToken ct) =>

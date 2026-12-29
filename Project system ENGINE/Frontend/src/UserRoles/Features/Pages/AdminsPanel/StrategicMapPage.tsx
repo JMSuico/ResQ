@@ -23,11 +23,12 @@ import {
   HeartPulse,
   Minimize2,
   User,
-  Phone
+  Phone,
+  X
 } from 'lucide-react';
 import { getAllReports, ReportItem } from '@/Endpoints/reportsApi';
 import { getDutyRoster, DutyUnit, getDispatchRequests, DispatchRequestRecord } from '@/Endpoints/responderOpsApi';
-import { getIncidentFixtures, IncidentFixture } from '@/Endpoints/adminGovernanceApi';
+import { IncidentFixture } from '@/Endpoints/adminGovernanceApi';
 import { getAnalyticsSummary, AnalyticsSummaryDto } from '@/Endpoints/analyticsApi';
 import { SatelliteCommandMap, MapMarker, IncidentPinData } from '@/Shared/SatelliteCommandMap';
 import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
@@ -173,14 +174,12 @@ const matchesReportAgencyFilter = (
   return recommendedUpper.includes(filterUpper);
 };
 
-const matchesRosterAgencyFilter = (unitAgency: string | undefined, filterAgency: string): boolean => {
-  if (filterAgency === 'ALL') return true;
-  const filterUpper = filterAgency.trim().toUpperCase();
-  const unitUpper = (unitAgency || '').trim().toUpperCase();
-  if (filterUpper === 'FIRE') {
-    return unitUpper === 'FIRE' || unitUpper === 'BFP';
-  }
-  return unitUpper === filterUpper;
+const resolveMapRoleFilter = (filterAgency: string): string => {
+  const upper = filterAgency.trim().toUpperCase();
+  if (upper === 'RHU') return 'RHU';
+  if (upper === 'FIRE' || upper === 'BFP') return 'FIRE';
+  if (upper === 'PNP' || upper === 'SECURITY') return 'PNP';
+  return 'LDRRMO';
 };
 
 const isNonIncidentReport = (r: {
@@ -219,10 +218,10 @@ export const StrategicMapPage: FC = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [roster, setRoster] = useState<DutyUnit[]>([]);
-  const [fixtures, setFixtures] = useState<IncidentFixture[]>([]);
   const [dispatchRequests, setDispatchRequests] = useState<DispatchRequestRecord[]>([]);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummaryDto | null>(null);
   const [filterAgency, setFilterAgency] = useState<string>('ALL');
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<SelectedMapTarget | null>(null);
   const selectedIncident = selectedTarget?.kind === 'incident' ? selectedTarget.report : null;
   const selectedFixture = selectedTarget?.kind === 'fixture' ? selectedTarget.fixture : null;
@@ -233,20 +232,48 @@ export const StrategicMapPage: FC = () => {
 
   const loadData = useCallback(async () => {
     try {
-      const [r, u, f, s, dr] = await Promise.all([
-        getAllReports().catch(() => [] as ReportItem[]),
-        getDutyRoster().catch(() => [] as DutyUnit[]),
-        getIncidentFixtures().catch(() => [] as IncidentFixture[]),
-        getAnalyticsSummary().catch(() => null as AnalyticsSummaryDto | null),
-        getDispatchRequests().catch(() => [] as DispatchRequestRecord[])
+      const [reportsRes, rosterRes, summaryRes, dispatchRes] = await Promise.allSettled([
+        getAllReports(),
+        getDutyRoster(),
+        getAnalyticsSummary(),
+        getDispatchRequests()
       ]);
-      setReports(Array.isArray(r) ? r : []);
-      setRoster(Array.isArray(u) ? u.filter((unit) => isFieldResponderAgencyCode(unit.agency)) : []);
-      setFixtures(Array.isArray(f) ? f : []);
-      setAnalyticsSummary(s || null);
-      setDispatchRequests(Array.isArray(dr) ? dr : []);
+
+      const failures: string[] = [];
+      if (reportsRes.status === 'fulfilled') {
+        setReports(Array.isArray(reportsRes.value) ? reportsRes.value : []);
+      } else {
+        failures.push('reports');
+      }
+
+      if (rosterRes.status === 'fulfilled') {
+        setRoster(
+          Array.isArray(rosterRes.value)
+            ? rosterRes.value.filter((unit) => isFieldResponderAgencyCode(unit.agency))
+            : []
+        );
+      } else {
+        failures.push('duty roster');
+      }
+
+      if (summaryRes.status === 'fulfilled') {
+        setAnalyticsSummary(summaryRes.value || null);
+      }
+
+      if (dispatchRes.status === 'fulfilled') {
+        setDispatchRequests(Array.isArray(dispatchRes.value) ? dispatchRes.value : []);
+      } else {
+        failures.push('dispatch telemetry');
+      }
+
+      if (failures.length > 0) {
+        setSyncError(`Failed to sync ${failures.join(', ')}. Showing last known map telemetry.`);
+      } else {
+        setSyncError(null);
+      }
     } catch (err) {
       console.error('[StrategicMapPage] Telemetry sync error:', err);
+      setSyncError(err instanceof Error ? err.message : 'Failed to load map telemetry.');
     }
   }, []);
 
@@ -260,19 +287,14 @@ export const StrategicMapPage: FC = () => {
     void loadData();
   });
 
+  const filteredReports = useMemo(
+    () => reports.filter((r) => matchesReportAgencyFilter(r, filterAgency, roster)),
+    [reports, filterAgency, roster]
+  );
+
+  // Plot ONLY real submitted incident reports on the strategic map (zero hardcoded static fixture or base-coordinate unit pins)
   const markers: MapMarker[] = useMemo(() => [
-    ...fixtures.map((fix) => ({
-      id: fix.id,
-      lat: Number(fix.latitude),
-      lng: Number(fix.longitude),
-      title: fix.title,
-      type: 'fixture' as const,
-      category: fix.category,
-      agency: fix.assignedUnitType,
-      locationLabel: resolveDisplayLocationLabel(undefined, Number(fix.latitude), Number(fix.longitude))
-    })),
-    ...reports
-      .filter((r) => matchesReportAgencyFilter(r, filterAgency, roster))
+    ...filteredReports
       .map((rep) => ({
         id: rep.id,
         lat: Number(rep.currentLatitude ?? rep.latitude),
@@ -307,26 +329,8 @@ export const StrategicMapPage: FC = () => {
         allocatedUnitId: rep.allocatedUnitId,
         allocatedUnitCode: rep.allocatedUnitCode,
         dispatchedUnits: rep.dispatchedUnits
-      })),
-    ...roster
-      .filter((u) => {
-        if (!isFieldResponderAgencyCode(u.agency)) return false;
-        const lat = Number(u.baseLatitude);
-        const lng = Number(u.baseLongitude);
-        if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return false;
-        return matchesRosterAgencyFilter(u.agency, filterAgency);
-      })
-      .map((u) => ({
-        id: `unit-${u.id}`,
-        lat: Number(u.baseLatitude),
-        lng: Number(u.baseLongitude),
-        title: `${u.unitCode} (${u.agency}) - ${u.status}`,
-        type: 'gps' as const,
-        agency: u.agency,
-        status: u.status,
-        locationLabel: resolveDisplayLocationLabel(undefined, Number(u.baseLatitude), Number(u.baseLongitude))
       }))
-  ], [fixtures, reports, roster, filterAgency]);
+  ], [filteredReports]);
 
   const criticalQueue = useMemo(
     () => reports.filter((r) => (r.severity || '').toLowerCase() === 'critical'),
@@ -375,23 +379,14 @@ export const StrategicMapPage: FC = () => {
     ? `${((resolvedCount / reports.length) * 100).toFixed(1)}%`
     : '0.0%';
 
-  const mappedResponders = useMemo(
-    () =>
-      roster
-        .filter((u) => isFieldResponderAgencyCode(u.agency))
-        .map((u) => ({
-          ...u,
-          name: u.unitName || u.unitCode,
-          lat: Number(u.baseLatitude),
-          lng: Number(u.baseLongitude)
-        })),
-    [roster]
-  );
+  const mappedResponders = useMemo(() => [], []);
 
   const handleSelectIncident = useCallback((r: ReportItem) => {
     setSelectedTarget({ kind: 'incident', report: r });
-    if (typeof r.latitude === 'number' && typeof r.longitude === 'number') {
-      setActiveCenter({ lat: r.currentLatitude ?? r.latitude, lng: r.currentLongitude ?? r.longitude });
+    const nextLat = Number(r.currentLatitude ?? r.latitude);
+    const nextLng = Number(r.currentLongitude ?? r.longitude);
+    if (Number.isFinite(nextLat) && Number.isFinite(nextLng)) {
+      setActiveCenter({ lat: nextLat, lng: nextLng });
     }
   }, []);
 
@@ -402,12 +397,6 @@ export const StrategicMapPage: FC = () => {
   const handleMapSelectIncident = useCallback(
     (inc: IncidentPinData) => {
       if (inc.isFixture || inc.type === 'fixture') {
-        const matchedFixture = fixtures.find((f) => f.id === inc.id);
-        if (matchedFixture) {
-          setSelectedTarget({ kind: 'fixture', fixture: matchedFixture });
-          setActiveCenter({ lat: Number(matchedFixture.latitude), lng: Number(matchedFixture.longitude) });
-          return;
-        }
         setSelectedTarget({
           kind: 'fixture',
           fixture: {
@@ -434,7 +423,7 @@ export const StrategicMapPage: FC = () => {
         setActiveCenter({ lat: inc.lat, lng: inc.lng });
       }
     },
-    [fixtures, reports, handleSelectIncident]
+    [reports, handleSelectIncident]
   );
 
   const handleExpandMap = useCallback(() => {
@@ -517,6 +506,26 @@ export const StrategicMapPage: FC = () => {
           </AdminButton>
         </div>
       </div>
+
+      {syncError && (
+        <div
+          role="alert"
+          className="p-3 rounded-2xl bg-rose-50 border-2 border-rose-700 text-rose-900 text-xs sm:text-sm font-mono font-bold flex items-center justify-between gap-3 shadow-sm"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncError(null)}
+            className="p-1 rounded-lg hover:bg-rose-200/70 text-rose-900 cursor-pointer"
+            aria-label="Dismiss map error banner"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Main Grid: Enlarged Map + 4-Pane Live Command Deck */}
       <div className="grid grid-cols-1 lg:grid-cols-3 xl:grid-cols-4 gap-4 flex-1 min-h-0 w-full">
@@ -660,7 +669,7 @@ export const StrategicMapPage: FC = () => {
               responders={mappedResponders}
               dispatchRequests={dispatchRequests}
               selectedIncidentId={selectedIncident?.id ?? selectedFixture?.id}
-              roleFilter={filterAgency === 'RHU' ? 'RHU' : 'LDRRMO'}
+              roleFilter={resolveMapRoleFilter(filterAgency)}
               isAdminViewer={true}
               onCloseCallout={handleCloseCallout}
               onSelectIncident={handleMapSelectIncident}
@@ -682,12 +691,16 @@ export const StrategicMapPage: FC = () => {
                 Live Incidents
               </span>
               <span className="text-xs px-2 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] font-mono font-bold">
-                {reports.length} Total
+                {filteredReports.length} Total
               </span>
             </div>
             <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-sm">
-              {reports.map((r) => {
-                const nearest = findNearestResponderUnit(r.latitude, r.longitude, roster);
+              {filteredReports.map((r) => {
+                const nearest = findNearestResponderUnit(
+                  Number(r.currentLatitude ?? r.latitude),
+                  Number(r.currentLongitude ?? r.longitude),
+                  roster
+                );
                 const isSelected = selectedIncident?.id === r.id;
                 const isNonIncident = isNonIncidentReport(r);
                 const agencyTokens = getAgencyVisibilityTokens(r);
@@ -758,7 +771,7 @@ export const StrategicMapPage: FC = () => {
                   </div>
                 );
               })}
-              {reports.length === 0 && <p className="text-xs text-[#A83B4D] py-2">No active incidents.</p>}
+              {filteredReports.length === 0 && <p className="text-xs text-[#A83B4D] py-2">No active incidents.</p>}
             </div>
           </div>
 

@@ -19,6 +19,7 @@ import {
 } from '@/Shared';
 import { getDutyRoster, updateUnitDutyStatus, DutyUnit } from '@/Endpoints/responderOpsApi';
 import { getAgencyReports, ReportItem } from '@/Endpoints/reportsApi';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import { formatGpsCoord } from '@/Libs/Assets/formatters';
 import { ResponderButton } from './Shared/ResponderButton';
 import { ResponderModalCard } from './Shared/ResponderModalCard';
@@ -154,7 +155,7 @@ const mapUnitsToRosterEntries = (
     unitReports.forEach((r) => {
       const endIso = r.resolvedAt || r.verifiedAt;
       if (!endIso || !r.createdAt) return;
-      const startMs = new Date(r.createdAt).getTime();
+      const startMs = parseUtcTimestamp(r.createdAt)?.getTime() ?? new Date(r.createdAt).getTime();
       const endMs = new Date(endIso).getTime();
       if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs) {
         responseDurationsSec.push(Math.round((endMs - startMs) / 1000));
@@ -646,7 +647,9 @@ export const DutyRosterView: React.FC = () => {
           <div className="px-3.5 py-2 rounded-xl bg-[#E9D9D0] border border-[#670626]/15 font-mono text-xs font-bold text-[#670626] flex items-center gap-2">
             <Users className="w-4 h-4 text-[#A83B4D]" />
             <span>
-              {activeLeaderboard.length} Active {agencyMeta.personnelNoun}
+              {activeLeaderboard.length === 1
+                ? '1 Active Unit'
+                : `${activeLeaderboard.length} Active Units`}
             </span>
           </div>
         </div>
@@ -690,7 +693,9 @@ export const DutyRosterView: React.FC = () => {
                 <span>
                   Unit Roster:{' '}
                   <strong className="text-[#670626]">
-                    {agencyScopedColleagues.length} {agencyMeta.personnelNoun}
+                    {agencyScopedColleagues.length === 1
+                      ? '1 Unit'
+                      : `${agencyScopedColleagues.length} Units`}
                   </strong>
                 </span>
               </div>

@@ -132,6 +132,8 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'InvestigationStatus') IS NULL ALTER TABLE [dbo].[Reports] ADD [InvestigationStatus] INT NOT NULL CONSTRAINT [DF_Reports_InvestigationStatus] DEFAULT 0;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('Reports', 'InvestigationStatusUpdatedAt') IS NULL ALTER TABLE [dbo].[Reports] ADD [InvestigationStatusUpdatedAt] DATETIME2 NULL;",
             "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'ClientRequestId') IS NULL ALTER TABLE [dbo].[Reports] ADD [ClientRequestId] UNIQUEIDENTIFIER NULL;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'LastEditedAtUtc') IS NULL ALTER TABLE [dbo].[Reports] ADD [LastEditedAtUtc] DATETIME2 NULL;",
+            "IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL AND COL_LENGTH('dbo.Reports', 'EditCount') IS NULL ALTER TABLE [dbo].[Reports] ADD [EditCount] INT NOT NULL CONSTRAINT [DF_Reports_EditCount] DEFAULT 0;",
             """
             IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL
                AND COL_LENGTH('dbo.Reports', 'ClientRequestId') IS NOT NULL
@@ -247,6 +249,7 @@ public static class StartupSchemaReconciler
                     [Category] NVARCHAR(64) NULL,
                     [EvidenceUrl] NVARCHAR(500) NULL,
                     [AllocatedUnitId] UNIQUEIDENTIFIER NULL,
+                    [RequestedResponderCount] INT NOT NULL CONSTRAINT [DF_DispatchRequests_RequestedResponderCount] DEFAULT 1,
                     [CreatedAtUtc] DATETIME2 NOT NULL,
                     [UpdatedAtUtc] DATETIME2 NOT NULL
                 );
@@ -264,6 +267,7 @@ public static class StartupSchemaReconciler
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'DeclineReason') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [DeclineReason] NVARCHAR(500) NULL;",
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'DeclinedAtUtc') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [DeclinedAtUtc] DATETIME2 NULL;",
             "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'IsAutoDeclined') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [IsAutoDeclined] BIT NOT NULL CONSTRAINT [DF_DispatchRequests_IsAutoDeclined] DEFAULT 0;",
+            "IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL AND COL_LENGTH('dbo.DispatchRequests', 'RequestedResponderCount') IS NULL ALTER TABLE [dbo].[DispatchRequests] ADD [RequestedResponderCount] INT NOT NULL CONSTRAINT [DF_DispatchRequests_RequestedResponderCount] DEFAULT 1;",
             """
             IF OBJECT_ID(N'dbo.ResponderMessages', N'U') IS NULL
             BEGIN
@@ -408,7 +412,15 @@ public static class StartupSchemaReconciler
             BEGIN
                 UPDATE [dbo].[IncidentFixtures] SET [Latitude] = 8.5145, [Longitude] = 123.2850 WHERE [Latitude] > 13.0;
                 UPDATE [dbo].[IncidentFixtures] SET [Category] = 3 WHERE [FixtureCode] LIKE N'HYD-%' OR [Category] < 1 OR [Category] > 4;
-                UPDATE [dbo].[IncidentFixtures] SET [IsActive] = 0 WHERE [FixtureCode] IN (N'EVAC-001', N'FLOOD-ZONE-A');
+                UPDATE [dbo].[IncidentFixtures] SET [IsActive] = 0 WHERE [FixtureCode] IN (N'EVAC-001', N'FLOOD-ZONE-A', N'HYD-001');
+            END;
+            IF OBJECT_ID(N'dbo.Reports', N'U') IS NOT NULL
+            BEGIN
+                DELETE FROM [dbo].[Reports] WHERE [ReferenceCode] = N'RESQ-20261020-001';
+            END;
+            IF OBJECT_ID(N'dbo.DispatchRequests', N'U') IS NOT NULL
+            BEGIN
+                DELETE FROM [dbo].[DispatchRequests] WHERE [RequestCode] IN (N'DRQ-20261122-001', N'DRQ-20261122-002');
             END;
             IF OBJECT_ID(N'dbo.Users', N'U') IS NOT NULL
             BEGIN
@@ -677,6 +689,9 @@ public static class StartupSchemaReconciler
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"DeclineReason\" character varying(500);",
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"DeclinedAtUtc\" timestamp with time zone;",
             "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"IsAutoDeclined\" boolean NOT NULL DEFAULT false;",
+            "ALTER TABLE IF EXISTS \"DispatchRequests\" ADD COLUMN IF NOT EXISTS \"RequestedResponderCount\" integer NOT NULL DEFAULT 1;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"LastEditedAtUtc\" timestamp with time zone;",
+            "ALTER TABLE IF EXISTS \"Reports\" ADD COLUMN IF NOT EXISTS \"EditCount\" integer NOT NULL DEFAULT 0;",
             """
             CREATE TABLE IF NOT EXISTS "ResponderMessages" (
                 "Id" uuid PRIMARY KEY,
@@ -771,7 +786,9 @@ public static class StartupSchemaReconciler
             "UPDATE \"DutyUnits\" SET \"ContactHotline\" = '' WHERE \"ContactHotline\" <> '';",
             "UPDATE \"IncidentFixtures\" SET \"Latitude\" = 8.5145, \"Longitude\" = 123.2850 WHERE \"Latitude\" > 13.0;",
             "UPDATE \"IncidentFixtures\" SET \"Category\" = 3 WHERE \"FixtureCode\" LIKE 'HYD-%' OR \"Category\" < 1 OR \"Category\" > 4;",
-            "UPDATE \"IncidentFixtures\" SET \"IsActive\" = false WHERE \"FixtureCode\" IN ('EVAC-001', 'FLOOD-ZONE-A');",
+            "UPDATE \"IncidentFixtures\" SET \"IsActive\" = false WHERE \"FixtureCode\" IN ('EVAC-001', 'FLOOD-ZONE-A', 'HYD-001');",
+            "DELETE FROM \"Reports\" WHERE \"ReferenceCode\" = 'RESQ-20261020-001';",
+            "DELETE FROM \"DispatchRequests\" WHERE \"RequestCode\" IN ('DRQ-20261122-001', 'DRQ-20261122-002');",
             "UPDATE \"Users\" SET \"CityOrMunicipality\" = 'Katipunan' WHERE \"CityOrMunicipality\" = 'Dipolog City';",
             "DROP TABLE IF EXISTS \"FireAlarmStatuses\";"
         ];

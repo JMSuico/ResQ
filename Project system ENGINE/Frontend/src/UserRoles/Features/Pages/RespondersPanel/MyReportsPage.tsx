@@ -17,6 +17,7 @@ import {
   ClosureEvidenceSubmissionResult
 } from '@/Endpoints/reportsApi';
 import { ColleagueResponderItem } from '@/Endpoints/responderOpsApi';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import {
   isRawCoordinateLabel,
   isStaleOrGenericAddressForCoords,
@@ -46,6 +47,7 @@ import {
   NON_INCIDENT_POINTER_META,
   resolvePointerCategory
 } from '@/Shared';
+import { EditReportModal } from '@/Shared/EditReportModal';
 import { formatGpsCoord, formatRelativeTime } from '@/Libs/Assets/formatters';
 import {
   Camera,
@@ -68,7 +70,8 @@ import {
   XCircle,
   Timer,
   User,
-  Phone
+  Phone,
+  Pencil
 } from 'lucide-react';
 
 const MAX_EVIDENCE_PHOTOS = 40;
@@ -113,6 +116,9 @@ export interface IncidentLogEntry {
   closureSummary?: string | null;
   closureApprovalMode?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
+  lastEditedAtUtc?: string | null;
+  editCount?: number;
+  isOwnReport?: boolean;
   rawReport?: ReportItem;
 }
 
@@ -157,50 +163,6 @@ const renderNonIncidentBadge = (log: IncidentLogEntry): React.ReactNode => {
   );
 };
 
-const getLogStatusMeta = (log: IncidentLogEntry): {
-  label: string;
-  pillClass: string;
-} => {
-  const s = (log.status || 'Submitted').trim().toLowerCase();
-  if (s === 'rejected' || s === 'declined') {
-    return {
-      label: 'Rejected',
-      pillClass: 'bg-[#670626] text-[#F7F1EA] border-[#670626]'
-    };
-  }
-  if (s === 'resolved' || s === 'closed' || s === 'completed' || log.isClosed) {
-    return {
-      label: 'Done',
-      pillClass: 'bg-emerald-100 border-emerald-700/30 text-emerald-900'
-    };
-  }
-  if (s === 'inprogress' || s === 'in_progress' || s === 'working progress') {
-    return {
-      label: 'Working Progress',
-      pillClass: 'bg-amber-100 border-amber-700/30 text-amber-900'
-    };
-  }
-  if (s === 'dispatched' || s === 'allocated' || s === 'enroute' || s === 'onscene') {
-    return {
-      label: 'Dispatched',
-      pillClass: 'bg-[#A83B4D] border-[#A83B4D] text-[#F7F1EA]'
-    };
-  }
-  if (s === 'verified' || s === 'responded' || log.isVerified) {
-    const isAi =
-      Boolean(log.aiAutoApproved) ||
-      String(log.aiVerificationStatus || '').trim().toLowerCase() === 'autoapproved';
-    return {
-      label: isAi ? 'AI Auto-Approved' : 'Manual Approved',
-      pillClass: 'bg-sky-100 border-sky-700/30 text-sky-900'
-    };
-  }
-  return {
-    label: 'Submitted',
-    pillClass: 'bg-[#E9D9D0] border-[#A83B4D]/45 text-[#670626]'
-  };
-};
-
 const getClaySeverityBadge = (severity: string): string => {
   const s = (severity || '').toLowerCase();
   if (s === 'critical') return 'bg-rose-100 text-rose-900 border-rose-700/35';
@@ -213,7 +175,7 @@ const getAgencyHeaderMeta = (unit: string): { eyebrow: string; title: string; ba
   if (unit === 'FIRE') {
     return {
       eyebrow: 'BFP Fire Protection',
-      title: 'Reports',
+      title: 'Incident Logs',
       badgeClass: 'bg-orange-100 text-orange-900 border-orange-700/35'
     };
   }
@@ -276,6 +238,13 @@ const isAwaitingVerificationStatus = (status: string): boolean => {
   );
 };
 
+const canEditResponderLog = (log: IncidentLogEntry): boolean => {
+  if (!log.rawReport || !log.isOwnReport) return false;
+  if ((log.rawReport.status || '').trim().toLowerCase() !== 'reported') return false;
+  if (log.isClosed || log.isVerified || Boolean(log.closedAt || log.resolvedAt)) return false;
+  return true;
+};
+
 export const MyReportsPage: React.FC = () => {
   const { session } = useSession();
   const { coords, isHardwareGeolocated, resolvedAddress } = useGpsLocation();
@@ -292,11 +261,15 @@ export const MyReportsPage: React.FC = () => {
     return resolveStreetAddressSync(coords.latitude, coords.longitude);
   }, [resolvedAddress, coords.latitude, coords.longitude]);
 
-  const activeAgencyUnit = (
-    session?.unit && session.unit !== 'None'
-      ? session.unit
-      : (typeof window !== 'undefined' ? sessionStorage.getItem('resqtrack_unit') : null) || 'RHU'
-  ).toUpperCase();
+  const resolvedUnit = (() => {
+    if (session?.unit && session.unit !== 'None') return session.unit.toUpperCase();
+    if (typeof window !== 'undefined') {
+      const tabUnit = (sessionStorage.getItem('resqtrack_unit') || '').trim();
+      if (tabUnit && tabUnit.toLowerCase() !== 'none') return tabUnit.toUpperCase();
+    }
+    return null;
+  })();
+  const activeAgencyUnit = resolvedUnit || 'RHU';
   const agencyHeaderMeta = getAgencyHeaderMeta(activeAgencyUnit);
 
   const defaultCategoryForUnit =
@@ -316,6 +289,7 @@ export const MyReportsPage: React.FC = () => {
 
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
   const [closureTargetReport, setClosureTargetReport] = useState<ReportItem | null>(null);
+  const [editingReport, setEditingReport] = useState<ReportItem | null>(null);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [isCameraOpen, setIsCameraOpen] = useState<boolean>(false);
   const [cameraTargetLogId, setCameraTargetLogId] = useState<string | null>(null);
@@ -385,7 +359,7 @@ export const MyReportsPage: React.FC = () => {
     try {
       const [myReportsRes, agencyReportsRes] = await Promise.allSettled([
         getMyReports(),
-        getAgencyReports(session?.unit && session.unit !== 'None' ? session.unit : 'RHU')
+        resolvedUnit ? getAgencyReports(resolvedUnit) : Promise.resolve([] as ReportItem[])
       ]);
 
       const rawReports: ReportItem[] = [];
@@ -445,23 +419,26 @@ export const MyReportsPage: React.FC = () => {
       uniqueReports.forEach((r) => {
         const normalizedReportId = r.id.trim().toLowerCase();
         const rawStatusLower = (r.status || '').trim().toLowerCase();
+        const isRejected = rawStatusLower === 'rejected' || rawStatusLower === 'declined';
         const backendVerified =
-          rawStatusLower === 'verified' ||
-          rawStatusLower === 'responded' ||
-          isWorkingProgressStatus(r.status) ||
-          rawStatusLower === 'allocated' ||
-          rawStatusLower === 'dispatched' ||
-          rawStatusLower === 'enroute' ||
-          rawStatusLower === 'onscene' ||
-          rawStatusLower === 'resolved' ||
-          rawStatusLower === 'closed' ||
-          rawStatusLower === 'completed';
+          !isRejected &&
+          (rawStatusLower === 'verified' ||
+            rawStatusLower === 'responded' ||
+            isWorkingProgressStatus(r.status) ||
+            rawStatusLower === 'allocated' ||
+            rawStatusLower === 'dispatched' ||
+            rawStatusLower === 'enroute' ||
+            rawStatusLower === 'onscene' ||
+            rawStatusLower === 'resolved' ||
+            rawStatusLower === 'closed' ||
+            rawStatusLower === 'completed');
         const verifiedAt = r.verifiedAt || null;
         const backendClosed = Boolean(
-          rawStatusLower === 'resolved' ||
-            rawStatusLower === 'closed' ||
-            rawStatusLower === 'completed' ||
-            Boolean(r.resolvedAt || r.closedAt)
+          !isRejected &&
+            (rawStatusLower === 'resolved' ||
+              rawStatusLower === 'closed' ||
+              rawStatusLower === 'completed' ||
+              Boolean(r.resolvedAt || r.closedAt))
         );
 
         const dbEvidences = evidencesByReportId.get(normalizedReportId) || [];
@@ -524,6 +501,11 @@ export const MyReportsPage: React.FC = () => {
           closureSummary: r.closureSummary,
           closureApprovalMode: r.closureApprovalMode,
           taggedColleagues: r.taggedColleagues,
+          lastEditedAtUtc: r.lastEditedAtUtc ?? null,
+          editCount: r.editCount ?? 0,
+          isOwnReport:
+            myReportIds.has(normalizedReportId) ||
+            Boolean(session?.userId && r.reporterId && r.reporterId === session.userId),
           rawReport: r
         });
       });
@@ -534,7 +516,7 @@ export const MyReportsPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [session, activeAgencyUnit]);
+  }, [session, activeAgencyUnit, resolvedUnit]);
 
   useValueRefreshAuto(loadAllIncidentLogs, {
     intervalMs: 8000,
@@ -570,8 +552,10 @@ export const MyReportsPage: React.FC = () => {
 
     safeLogs.forEach((l) => {
       const lowerStatus = (l.status || '').toLowerCase();
+      const isRejected = lowerStatus === 'rejected' || lowerStatus === 'declined';
       const effectivelyClosed = Boolean(
-        l.isClosed || lowerStatus === 'resolved' || lowerStatus === 'closed' || Boolean(l.resolvedAt || l.closedAt)
+        !isRejected &&
+          (l.isClosed || lowerStatus === 'resolved' || lowerStatus === 'closed' || Boolean(l.resolvedAt || l.closedAt))
       );
 
       if ((activeStatuses.has(l.status) || isWorkingProgressStatus(l.status)) && !effectivelyClosed) {
@@ -603,8 +587,10 @@ export const MyReportsPage: React.FC = () => {
 
     const filtered = logs.filter((l) => {
       const lowerStatus = (l.status || '').toLowerCase();
+      const isRejected = lowerStatus === 'rejected' || lowerStatus === 'declined';
       const effectivelyClosed = Boolean(
-        l.isClosed || lowerStatus === 'resolved' || lowerStatus === 'closed' || Boolean(l.resolvedAt || l.closedAt)
+        !isRejected &&
+          (l.isClosed || lowerStatus === 'resolved' || lowerStatus === 'closed' || Boolean(l.resolvedAt || l.closedAt))
       );
 
       if (activeTab === 'ACTIVE_IN_ACTION') {
@@ -642,12 +628,18 @@ export const MyReportsPage: React.FC = () => {
 
     return [...filtered].sort((a, b) => {
       if (sortMode === 'OLDEST') {
-        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        return (
+          (parseUtcTimestamp(a.createdAt)?.getTime() ?? new Date(a.createdAt).getTime()) -
+          (parseUtcTimestamp(b.createdAt)?.getTime() ?? new Date(b.createdAt).getTime())
+        );
       }
       if (sortMode === 'SEVERITY') {
         return (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0);
       }
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      return (
+        (parseUtcTimestamp(b.createdAt)?.getTime() ?? new Date(b.createdAt).getTime()) -
+        (parseUtcTimestamp(a.createdAt)?.getTime() ?? new Date(a.createdAt).getTime())
+      );
     });
   }, [logs, activeTab, debouncedSearch, sortMode]);
 
@@ -745,7 +737,7 @@ export const MyReportsPage: React.FC = () => {
       const finalRefCode = res?.report?.referenceCode || 'NEW';
 
       if (createdReportId) {
-        for (let idx = 0; idx < capturedPhotos.length; idx += 1) {
+        for (let idx = 1; idx < capturedPhotos.length; idx += 1) {
           const photo = capturedPhotos[idx];
           await uploadReportEvidence(
             createdReportId,
@@ -965,6 +957,8 @@ export const MyReportsPage: React.FC = () => {
           <div className="flex items-center gap-1.5 bg-[#FFFBF7] border border-[#D8C1B5] rounded-xl px-3 py-2 text-sm font-mono text-[#670626]">
             <ArrowUpDown className="w-4 h-4 text-[#A83B4D]" />
             <select
+              id="my-reports-sort-mode"
+              name="sortMode"
               value={sortMode}
               onChange={(e) => setSortMode(e.target.value as LogSortMode)}
               aria-label="Sort incident logs"
@@ -1039,6 +1033,18 @@ export const MyReportsPage: React.FC = () => {
                       <span className="px-2.5 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-xs font-mono font-bold text-[#670626]">
                         {log.unitCode}
                       </span>
+                      {(log.editCount ?? log.rawReport?.editCount ?? 0) > 0 && (
+                        <span
+                          title={
+                            log.lastEditedAtUtc
+                              ? `Edited ${formatEvidenceTimestampExact(log.lastEditedAtUtc)}`
+                              : 'Edited'
+                          }
+                          className="px-2 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/20 text-[11px] font-mono font-bold text-[#670626]"
+                        >
+                          Edited
+                        </span>
+                      )}
                       {renderNonIncidentBadge(log)}
                     </div>
 
@@ -1134,6 +1140,19 @@ export const MyReportsPage: React.FC = () => {
                           {awaitingVerification ? 'Pending Admin Review' : 'Pending Review'}
                         </span>
                         <div className="flex flex-wrap items-center gap-2">
+                          {canEditResponderLog(log) && log.rawReport && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingReport(log.rawReport ?? null);
+                              }}
+                              className="px-3 py-1 rounded-lg bg-[#F7F1EA] hover:bg-[#670626] text-[#670626] hover:text-[#F7F1EA] border border-[#670626]/25 font-mono text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                          )}
                           {!awaitingVerification && log.rawReport && !isNonIncident && (
                             <button
                               type="button"
@@ -1225,6 +1244,11 @@ export const MyReportsPage: React.FC = () => {
                       <div className="text-[#2B010E] font-sans font-bold line-clamp-1">{log.title}</div>
                       <div className="text-xs text-[#A83B4D] mt-0.5 flex flex-wrap items-center gap-1.5">
                         <span>{log.unitCode}</span>
+                        {(log.editCount ?? log.rawReport?.editCount ?? 0) > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/20 text-[10px] font-bold text-[#670626]">
+                            Edited
+                          </span>
+                        )}
                         {log.reporterContactNumber && (
                           <span className="inline-flex items-center gap-1 text-[#670626] font-bold">
                             <Phone className="w-3 h-3 text-[#A83B4D]" />
@@ -1276,7 +1300,21 @@ export const MyReportsPage: React.FC = () => {
                       ) : effectivelyClosed ? (
                         <span className="text-xs text-emerald-800 font-bold">Done</span>
                       ) : awaitingVerification ? (
-                        <span className="text-xs text-amber-900 font-bold">Pending Admin Review</span>
+                        canEditResponderLog(log) && log.rawReport ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingReport(log.rawReport ?? null);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#E9D9D0] hover:bg-[#670626] text-[#670626] hover:text-[#F7F1EA] border border-[#670626]/25 font-bold text-xs inline-flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        ) : (
+                          <span className="text-xs text-amber-900 font-bold">Pending Admin Review</span>
+                        )
                       ) : isNonIncident ? (
                         <span className="text-xs text-slate-600 font-bold">Non-Incident</span>
                       ) : (
@@ -1313,6 +1351,8 @@ export const MyReportsPage: React.FC = () => {
             <strong className="text-[#670626]">{totalItems}</strong>
           </span>
           <select
+            id="my-reports-page-size"
+            name="pageSize"
             value={pageSize}
             onChange={(e) => setPageSize(Number(e.target.value))}
             aria-label="Rows per page"
@@ -1383,6 +1423,11 @@ export const MyReportsPage: React.FC = () => {
                     <span className="px-2.5 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/15 text-[#670626] text-xs font-bold">
                       {selectedLog.category}
                     </span>
+                    {(selectedLog.editCount ?? selectedLog.rawReport?.editCount ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] text-xs font-bold">
+                        Edited
+                      </span>
+                    )}
                     {renderNonIncidentBadge(selectedLog)}
                   </div>
                   <h3 className="text-xl font-black text-[#2B010E] font-sans mt-1.5">{selectedLog.title}</h3>
@@ -1522,7 +1567,9 @@ export const MyReportsPage: React.FC = () => {
                     </span>
                   </span>
 
-                  {selectedLog.evidencePhotos.length < MAX_EVIDENCE_PHOTOS && (
+                  {!modalClosed &&
+                    !modalRejected &&
+                    selectedLog.evidencePhotos.length < MAX_EVIDENCE_PHOTOS && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1572,6 +1619,16 @@ export const MyReportsPage: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#670626]/15">
+                {canEditResponderLog(selectedLog) && selectedLog.rawReport && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setEditingReport(selectedLog.rawReport ?? null)}
+                  >
+                    <Pencil className="w-4 h-4 inline mr-1.5" />
+                    <span>Edit</span>
+                  </Button>
+                )}
                 {!modalClosed &&
                   !modalRejected &&
                   !modalIsNonIncident &&
@@ -1649,8 +1706,10 @@ export const MyReportsPage: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-[#670626] font-bold">Title *</label>
+              <label htmlFor="my-reports-new-title" className="text-[#670626] font-bold">Title *</label>
               <input
+                id="my-reports-new-title"
+                name="title"
                 type="text"
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
@@ -1662,8 +1721,10 @@ export const MyReportsPage: React.FC = () => {
 
             <div className="grid grid-cols-2 gap-3.5">
               <div className="flex flex-col gap-1.5">
-                <label className="text-[#670626] font-bold">Category</label>
+                <label htmlFor="my-reports-new-category" className="text-[#670626] font-bold">Category</label>
                 <select
+                  id="my-reports-new-category"
+                  name="category"
                   value={newCategory}
                   onChange={(e) => setNewCategory(e.target.value)}
                   className="px-3.5 py-2.5 rounded-xl bg-[#FFFBF7] border border-[#D8C1B5] text-[#2B010E] focus:outline-none focus:border-[#670626]"
@@ -1676,8 +1737,10 @@ export const MyReportsPage: React.FC = () => {
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-[#670626] font-bold">Severity</label>
+                <label htmlFor="my-reports-new-severity" className="text-[#670626] font-bold">Severity</label>
                 <select
+                  id="my-reports-new-severity"
+                  name="severity"
                   value={newSeverity}
                   onChange={(e) => setNewSeverity(e.target.value)}
                   className="px-3.5 py-2.5 rounded-xl bg-[#FFFBF7] border border-[#D8C1B5] text-[#2B010E] focus:outline-none focus:border-[#670626]"
@@ -1692,7 +1755,7 @@ export const MyReportsPage: React.FC = () => {
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-[#670626] font-bold">Plus Code Address</label>
+                <label htmlFor="my-reports-new-location" className="text-[#670626] font-bold">Plus Code Address</label>
                 {hasEditedLocation && (
                   <button
                     type="button"
@@ -1707,6 +1770,8 @@ export const MyReportsPage: React.FC = () => {
                 )}
               </div>
               <input
+                id="my-reports-new-location"
+                name="locationLabel"
                 type="text"
                 value={newLocationLabel}
                 onChange={(e) => {
@@ -1726,8 +1791,10 @@ export const MyReportsPage: React.FC = () => {
             />
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-[#670626] font-bold">Field Notes</label>
+              <label htmlFor="my-reports-new-notes" className="text-[#670626] font-bold">Field Notes</label>
               <textarea
+                id="my-reports-new-notes"
+                name="fieldNotes"
                 value={newNote}
                 onChange={(e) => setNewNote(e.target.value)}
                 rows={3}
@@ -1785,6 +1852,40 @@ export const MyReportsPage: React.FC = () => {
           }
           setClosureTargetReport(null);
           void loadAllIncidentLogs();
+        }}
+      />
+
+      <EditReportModal
+        isOpen={editingReport !== null}
+        onClose={() => setEditingReport(null)}
+        report={editingReport}
+        onSaved={(updated: ReportItem) => {
+          const updatedId = updated.id.trim().toLowerCase();
+          const resolvedStreet = resolveDisplayLocationLabel(
+            updated.locationLabel,
+            updated.latitude,
+            updated.longitude
+          );
+          setLogs((prev) =>
+            prev.map((entry) => {
+              if (entry.id.trim().toLowerCase() !== updatedId) return entry;
+              return {
+                ...entry,
+                title: updated.title || entry.title,
+                note: updated.note ?? entry.note,
+                category: updated.category || entry.category,
+                severity: updated.severity || entry.severity,
+                latitude: updated.latitude ?? entry.latitude,
+                longitude: updated.longitude ?? entry.longitude,
+                locationLabel: resolvedStreet,
+                editCount: updated.editCount ?? (entry.editCount ?? 0) + 1,
+                lastEditedAtUtc: updated.lastEditedAtUtc ?? new Date().toISOString(),
+                rawReport: entry.rawReport ? { ...entry.rawReport, ...updated } : updated
+              };
+            })
+          );
+          setEditingReport(null);
+          showToast(`Updated report ${updated.referenceCode}.`);
         }}
       />
     </div>

@@ -31,11 +31,13 @@ import {
   ShieldCheck,
   Sliders,
   AlertTriangle,
-  Phone
+  Phone,
+  Pencil
 } from 'lucide-react';
 import { getAllReports, updateReportSeverity, sendNonIncidentWarning, ReportItem, DispatchedUnitSummary } from '@/Endpoints/reportsApi';
 import { AuthenticatedImage } from '@/Shared';
 import { DeployRespondersModal } from '@/Shared/DeployRespondersModal';
+import { EditReportModal } from '@/Shared/EditReportModal';
 import { IncidentPinData } from '@/Shared/SatelliteCommandMap';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 import {
@@ -43,7 +45,7 @@ import {
   DutyUnit,
   getDispatchRequests,
   approveMedicRequestByAdmin,
-  respondToAdminDeployOrder,
+  updateDispatchRequestStatus,
   DispatchRequestRecord
 } from '@/Endpoints/responderOpsApi';
 import { verifyReport, allocateReportUnit } from '@/Endpoints/adminGovernanceApi';
@@ -60,7 +62,7 @@ import {
   ViewMode,
   isIncidentAlreadyDispatched
 } from '@/Shared';
-import { isFieldResponderAgencyCode } from '@/Shared/dispatchStateHelpers';
+import { isFieldResponderAgencyCode, isTerminalDispatchStatus } from '@/Shared/dispatchStateHelpers';
 import { usePagination, useTableDraggable, useDebounce, useValueRefreshAuto } from '@/Hooks';
 import {
   calculateHaversineDistanceKm,
@@ -103,6 +105,21 @@ const isNonIncidentReport = (r: {
   r.pointerIconType === 'non-incident' ||
   (r.category || '').replace(/[\s_-]+/g, '').toLowerCase() === 'nonincident' ||
   (r.aiVerificationStatus || '').toUpperCase() === 'AI_NON_INCIDENT_FLAGGED';
+
+const isTerminalReport = (inc: ExtendedReportItem, statusLabel: string): boolean => {
+  if (statusLabel === 'Done' || statusLabel === 'Rejected') return true;
+  const st = (inc.status || '').trim().toLowerCase();
+  return (
+    st === 'done' ||
+    st === 'closed' ||
+    st === 'resolved' ||
+    st === 'completed' ||
+    st === 'rejected' ||
+    st === 'declined' ||
+    Boolean(inc.resolvedAt) ||
+    Boolean(inc.closedAt)
+  );
+};
 
 const AGENCY_PILL_CLASSES: Record<string, string> = {
   PNP: 'bg-blue-100 text-blue-900 border border-blue-700/30',
@@ -191,6 +208,7 @@ export const IncidentsPage: FC = () => {
   // Dispatch modal state
   const [activeDispatchIncident, setActiveDispatchIncident] = useState<ExtendedReportItem | null>(null);
   const [modifyDeployIncident, setModifyDeployIncident] = useState<IncidentPinData | null>(null);
+  const [editingReport, setEditingReport] = useState<ReportItem | null>(null);
   const [selectedResponderId, setSelectedResponderId] = useState<string>('');
   const [responderSearch, setResponderSearch] = useState<string>('');
   const [isSubmittingDispatch, setIsSubmittingDispatch] = useState<boolean>(false);
@@ -214,6 +232,27 @@ export const IncidentsPage: FC = () => {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
+  const handleReportEdited = (updated: ReportItem): void => {
+    setReports((prev) =>
+      prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r))
+    );
+    setEditingReport(null);
+    showToast(`Report ${updated.referenceCode || updated.title} updated.`);
+    window.dispatchEvent(
+      new CustomEvent('resqtrack:report', {
+        detail: {
+          id: updated.id,
+          reportId: updated.id,
+          referenceCode: updated.referenceCode,
+          title: updated.title,
+          category: updated.category,
+          status: updated.status
+        }
+      })
+    );
+    void loadData();
+  };
+
   const loadData = async (): Promise<void> => {
     try {
       const [r, u, reqs] = await Promise.all([
@@ -225,9 +264,7 @@ export const IncidentsPage: FC = () => {
       setReports(Array.isArray(r) ? (r as ExtendedReportItem[]) : []);
       setRoster(
         Array.isArray(u)
-          ? (u as ExtendedDutyUnit[]).filter(
-              (unit) => isFieldResponderAgencyCode(unit.agency) && unit.status !== 'OffDuty'
-            )
+          ? (u as ExtendedDutyUnit[]).filter((unit) => isFieldResponderAgencyCode(unit.agency))
           : []
       );
       setDispatchRequests(Array.isArray(reqs) ? reqs : []);
@@ -620,8 +657,8 @@ export const IncidentsPage: FC = () => {
         return target.includes(debouncedSearch.toLowerCase());
       })
       .sort((a, b) => {
-        const timeA = parseUtcTimestamp(a.createdAt || a.timestamp)?.getTime() ?? new Date(a.createdAt || a.timestamp || 0).getTime();
-        const timeB = parseUtcTimestamp(b.createdAt || b.timestamp)?.getTime() ?? new Date(b.createdAt || b.timestamp || 0).getTime();
+        const timeA = parseUtcTimestamp(a.createdAt || a.timestamp)?.getTime() ?? 0;
+        const timeB = parseUtcTimestamp(b.createdAt || b.timestamp)?.getTime() ?? 0;
         if (sortOrder === 'asc_date') return timeA - timeB;
         if (sortOrder === 'asc_name') return (a.title || '').localeCompare(b.title || '');
         if (sortOrder === 'desc_name') return (b.title || '').localeCompare(a.title || '');
@@ -642,7 +679,21 @@ export const IncidentsPage: FC = () => {
   } = usePagination(filteredReports, { initialPageSize: 10 });
 
   const activeRespondersCount = useMemo(() => roster.filter((u) => u.status === 'OnDuty' || u.status === 'Standby').length, [roster]);
-  const countToday = reports.length;
+  const countToday = useMemo(() => {
+    const now = new Date();
+    const todayYear = now.getFullYear();
+    const todayMonth = now.getMonth();
+    const todayDate = now.getDate();
+    return reports.filter((r) => {
+      const parsed = parseUtcTimestamp(r.createdAt || r.timestamp);
+      if (!parsed) return false;
+      return (
+        parsed.getFullYear() === todayYear &&
+        parsed.getMonth() === todayMonth &&
+        parsed.getDate() === todayDate
+      );
+    }).length;
+  }, [reports]);
   const unassignedCount = useMemo(
     () =>
       reports.filter((r) => {
@@ -660,7 +711,7 @@ export const IncidentsPage: FC = () => {
     if (reports.length === 0) return '0.0 Mins';
     const now = Date.now();
     const totalMinutes = reports.reduce((acc, r) => {
-      const time = parseUtcTimestamp(r.createdAt || r.timestamp)?.getTime() ?? new Date(r.createdAt || r.timestamp || now).getTime();
+      const time = parseUtcTimestamp(r.createdAt || r.timestamp)?.getTime() ?? now;
       return acc + Math.max(0.5, (now - time) / 60000);
     }, 0);
     return `${(totalMinutes / reports.length).toFixed(1)} Mins`;
@@ -709,13 +760,30 @@ export const IncidentsPage: FC = () => {
     try {
       setIsProcessingRequestId(declineTargetRequest.id);
       setDeclineModalError(null);
-      const updated = await respondToAdminDeployOrder(
+      const trimmedReason = declineReason.trim();
+      const notes =
+        trimmedReason || 'Declined by LDRRMO Command Admin — Request returned for review.';
+      const updated = await updateDispatchRequestStatus(
         declineTargetRequest.id,
-        'DECLINE',
-        declineReason,
-        isAutoDeclined
+        'DECLINED',
+        notes,
+        {
+          declineReason: trimmedReason,
+          isAutoDeclined: Boolean(isAutoDeclined)
+        }
       );
       if (updated) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('resqtrack:report', {
+              detail: {
+                type: 'ADMIN_DECLINED_REQUEST',
+                decision: 'DECLINE',
+                request: updated
+              }
+            })
+          );
+        }
         setErrorBanner(null);
         setDispatchRequests((prev) =>
           prev.map((item) => (item.id === declineTargetRequest.id ? updated : item))
@@ -849,8 +917,8 @@ export const IncidentsPage: FC = () => {
             <p className="text-xs font-mono uppercase text-[#A83B4D] font-bold">Incidents Ingested</p>
             <Activity className="w-4 h-4 text-emerald-700" />
           </div>
-          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{countToday} Total</h3>
-          <span className="text-xs text-emerald-800 font-mono font-bold mt-0.5">Live telemetry</span>
+          <h3 className="text-2xl sm:text-3xl font-black text-[#670626] mt-1.5">{countToday} Today</h3>
+          <span className="text-xs text-emerald-800 font-mono font-bold mt-0.5">{reports.length} Total</span>
         </div>
 
         <div className={`tactical-card ${CLAY_SURFACE} p-4 border-l-4 border-l-amber-600 flex flex-col justify-between`}>
@@ -897,6 +965,9 @@ export const IncidentsPage: FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             {focusedIncident && (
               <select
+                id="incidents-focused-incident"
+                name="focusedIncidentId"
+                aria-label="Select Focused Incident"
                 value={focusedIncident.id}
                 onChange={(e) => setFocusedIncidentId(e.target.value)}
                 className="bg-[#E9D9D0] border border-[#670626]/20 rounded-xl px-3 py-1.5 text-xs font-bold text-[#670626] focus:outline-none focus:border-[#670626] max-w-[260px]"
@@ -1121,10 +1192,14 @@ export const IncidentsPage: FC = () => {
                   const investigationBadge = formatInvestigationStatusBadge(inc.investigationStatus);
                   const canTriageVerify = canVerifyOrReject(inc);
                   const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
+                  const isTerminal = isTerminalReport(inc, statusBadge.label);
                   const isAlreadyDispatched = isIncidentAlreadyDispatched(inc, dispatchRequests);
                   const isNonIncident = isNonIncidentReport(inc);
                   const agencyTokens = getAgencyVisibilityTokens(inc);
                   const isResponder = isResponderSubmitted(inc);
+                  const activeDispatchedUnits = (inc.dispatchedUnits || []).filter(
+                    (u) => !isTerminalDispatchStatus(u.dispatchStatus)
+                  );
 
                   return (
                     <tr key={inc.id || i} className="hover:bg-[#F7F1EA]/70 transition-colors">
@@ -1167,6 +1242,19 @@ export const IncidentsPage: FC = () => {
                               {tok}
                             </span>
                           ))}
+                          {(inc.editCount ?? 0) > 0 && (
+                            <span
+                              title={
+                                inc.lastEditedAtUtc
+                                  ? `Last edited ${formatDateTimeWithSecondsAmPm(inc.lastEditedAtUtc)}`
+                                  : 'Report edited'
+                              }
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/25 text-[#670626] text-[10px] font-mono font-bold"
+                            >
+                              <Pencil className="w-2.5 h-2.5 text-[#A83B4D]" />
+                              Edited ({inc.editCount})
+                            </span>
+                          )}
                         </div>
                         <span className="font-bold text-[#670626] text-sm truncate max-w-[210px] block mt-0.5">
                           {inc.title || 'Emergency Telemetry'}
@@ -1235,7 +1323,7 @@ export const IncidentsPage: FC = () => {
                           >
                             {normalizeIncidentSeverity(inc.severity)}
                           </span>
-                          {normalizeIncidentSeverity(inc.severity) !== 'Critical' && (
+                          {!isTerminal && normalizeIncidentSeverity(inc.severity) !== 'Critical' && (
                             <button
                               type="button"
                               onClick={() => void handleEscalateSeverity(inc.id)}
@@ -1266,6 +1354,21 @@ export const IncidentsPage: FC = () => {
                               {investigationBadge.shortLabel}
                             </span>
                           )}
+                          {activeDispatchedUnits.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {activeDispatchedUnits.map((u) => (
+                                <span
+                                  key={u.unitId || u.unitCode}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/20 text-[10px] font-mono font-bold text-[#670626]"
+                                >
+                                  {u.unitCode}
+                                  {u.requestedResponderCount && u.requestedResponderCount > 0
+                                    ? ` (${u.requestedResponderCount} resp.)`
+                                    : null}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       </td>
 
@@ -1279,15 +1382,17 @@ export const IncidentsPage: FC = () => {
                           )}
                           {canTriageVerify && (
                             <>
-                              <AdminButton
-                                variant="success"
-                                size="xs"
-                                onClick={() => void handleVerifyIncident(inc, 'Verified')}
-                                className="text-xs font-mono font-bold"
-                                icon={<UserCheck className="w-3.5 h-3.5" />}
-                              >
-                                Verify
-                              </AdminButton>
+                              {!isNonIncident && (
+                                <AdminButton
+                                  variant="success"
+                                  size="xs"
+                                  onClick={() => void handleVerifyIncident(inc, 'Verified')}
+                                  className="text-xs font-mono font-bold"
+                                  icon={<UserCheck className="w-3.5 h-3.5" />}
+                                >
+                                  Verify
+                                </AdminButton>
+                              )}
                               <AdminButton
                                 variant="danger"
                                 size="xs"
@@ -1360,6 +1465,17 @@ export const IncidentsPage: FC = () => {
                               </>
                             )
                           )}
+                          {!isTerminal && (
+                            <AdminButton
+                              variant="outline"
+                              size="xs"
+                              onClick={() => setEditingReport(inc)}
+                              className="text-xs font-mono font-bold"
+                              icon={<Pencil className="w-3.5 h-3.5" />}
+                            >
+                              Edit
+                            </AdminButton>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1391,10 +1507,14 @@ export const IncidentsPage: FC = () => {
             const investigationBadge = formatInvestigationStatusBadge(inc.investigationStatus);
             const canTriageVerify = canVerifyOrReject(inc);
             const isClosedOrRejected = statusBadge.label === 'Done' || statusBadge.label === 'Rejected';
+            const isTerminal = isTerminalReport(inc, statusBadge.label);
             const isAlreadyDispatched = isIncidentAlreadyDispatched(inc, dispatchRequests);
             const isNonIncident = isNonIncidentReport(inc);
             const agencyTokens = getAgencyVisibilityTokens(inc);
             const isResponder = isResponderSubmitted(inc);
+            const activeDispatchedUnits = (inc.dispatchedUnits || []).filter(
+              (u) => !isTerminalDispatchStatus(u.dispatchStatus)
+            );
 
             return (
               <div
@@ -1417,6 +1537,19 @@ export const IncidentsPage: FC = () => {
                           {tok}
                         </span>
                       ))}
+                      {(inc.editCount ?? 0) > 0 && (
+                        <span
+                          title={
+                            inc.lastEditedAtUtc
+                              ? `Last edited ${formatDateTimeWithSecondsAmPm(inc.lastEditedAtUtc)}`
+                              : 'Report edited'
+                          }
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/25 text-[#670626] text-[10px] font-mono font-bold"
+                        >
+                          <Pencil className="w-2.5 h-2.5 text-[#A83B4D]" />
+                          Edited ({inc.editCount})
+                        </span>
+                      )}
                     </div>
                     <h3 className="font-bold text-[#670626] text-base mt-0.5">{inc.title || 'Incident Event'}</h3>
                   </div>
@@ -1428,7 +1561,7 @@ export const IncidentsPage: FC = () => {
                     >
                       {normalizeIncidentSeverity(inc.severity)}
                     </span>
-                    {normalizeIncidentSeverity(inc.severity) !== 'Critical' && (
+                    {!isTerminal && normalizeIncidentSeverity(inc.severity) !== 'Critical' && (
                       <button
                         type="button"
                         onClick={() => void handleEscalateSeverity(inc.id)}
@@ -1517,6 +1650,17 @@ export const IncidentsPage: FC = () => {
                         {investigationBadge.shortLabel}
                       </span>
                     )}
+                    {activeDispatchedUnits.map((u) => (
+                      <span
+                        key={u.unitId || u.unitCode}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E9D9D0] border border-[#670626]/20 text-[11px] font-mono font-bold text-[#670626]"
+                      >
+                        {u.unitCode}
+                        {u.requestedResponderCount && u.requestedResponderCount > 0
+                          ? ` (${u.requestedResponderCount} resp.)`
+                          : null}
+                      </span>
+                    ))}
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {canTriageVerify && isResponder && (
@@ -1527,13 +1671,15 @@ export const IncidentsPage: FC = () => {
                     )}
                     {canTriageVerify && (
                       <>
-                        <AdminButton
-                          variant="success"
-                          size="xs"
-                          onClick={() => void handleVerifyIncident(inc, 'Verified')}
-                        >
-                          Verify
-                        </AdminButton>
+                        {!isNonIncident && (
+                          <AdminButton
+                            variant="success"
+                            size="xs"
+                            onClick={() => void handleVerifyIncident(inc, 'Verified')}
+                          >
+                            Verify
+                          </AdminButton>
+                        )}
                         <AdminButton
                           variant="danger"
                           size="xs"
@@ -1600,6 +1746,17 @@ export const IncidentsPage: FC = () => {
                         </>
                       )
                     )}
+                    {!isTerminal && (
+                      <AdminButton
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setEditingReport(inc)}
+                        className="text-xs font-mono font-bold"
+                        icon={<Pencil className="w-3 h-3" />}
+                      >
+                        Edit
+                      </AdminButton>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1613,6 +1770,9 @@ export const IncidentsPage: FC = () => {
         <div className="flex items-center gap-2">
           <span>Show</span>
           <select
+            id="incidents-page-size"
+            name="pageSize"
+            aria-label="Incidents per page"
             value={pageSize}
             onChange={(e) => setPageSize(Number(e.target.value))}
             className="bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] font-bold text-sm rounded-lg px-2.5 py-1"
@@ -1999,6 +2159,13 @@ export const IncidentsPage: FC = () => {
           setDeclineModalError(null);
         }}
         onConfirm={handleConfirmDeclineDispatchRequest}
+      />
+
+      <EditReportModal
+        isOpen={Boolean(editingReport)}
+        report={editingReport}
+        onClose={() => setEditingReport(null)}
+        onSaved={handleReportEdited}
       />
     </div>
   );

@@ -171,6 +171,7 @@ export interface DispatchedUnitSummary {
   dispatchStatus: string;
   isPrimary: boolean;
   dispatchedAtUtc?: string | null;
+  requestedResponderCount?: number;
 }
 
 export interface ReportItem {
@@ -226,12 +227,26 @@ export interface ReportItem {
   pointerIconType?: string | null;
   aiAutoApproved?: boolean;
   aiVerificationStatus?: string | null;
+  feedbackRating?: number | null;
+  feedbackComment?: string | null;
   closedAt?: string | null;
   closureSummary?: string | null;
   closureApprovalMode?: string | null;
   investigationStatus?: InvestigationStatus;
   investigationStatusUpdatedAt?: string | null;
   taggedColleagues?: TaggedColleagueItem[];
+  lastEditedAtUtc?: string | null;
+  editCount?: number;
+}
+
+export interface UpdateReportPayload {
+  title: string;
+  note?: string;
+  category?: string;
+  severity?: string;
+  locationLabel?: string;
+  reporterContactNumber?: string;
+  editReason?: string;
 }
 
 export interface SubmitClosureEvidencePayload {
@@ -274,6 +289,7 @@ export interface ModifyDeployPayload {
   addUnitIds?: string[];
   cancelUnitIds?: string[];
   reason?: string;
+  unitResponderCounts?: Record<string, number>;
 }
 
 export interface ModifyDeployResponse {
@@ -355,6 +371,15 @@ export const createReport = (
 ): Promise<{ message: string; report: ReportItem; event: string }> =>
   requestJson<{ message: string; report: ReportItem; event: string }>('/api/reports', {
     method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+export const updateReport = (
+  reportId: string,
+  payload: UpdateReportPayload
+): Promise<{ message: string; report: ReportItem; event?: string }> =>
+  requestJson<{ message: string; report: ReportItem; event?: string }>(`/api/reports/${encodeURIComponent(reportId)}`, {
+    method: 'PUT',
     body: JSON.stringify(payload)
   });
 
@@ -511,13 +536,22 @@ export const modifyReportDeploy = (
 export const allocateReportUnits = async (
   reportId: string,
   unitIds: string[],
-  append = true
+  append = true,
+  unitResponderCounts?: Record<string, number>
 ): Promise<{ message: string; reportId: string; unitIds: string[] }> => {
+  const firstUnitId = unitIds[0];
+  const requestedResponderCount = firstUnitId && unitResponderCounts ? unitResponderCounts[firstUnitId] : undefined;
   const res = await requestJson<{ message: string; reportId?: string; unitIds?: string[] }>(
     `/api/reports/${encodeURIComponent(reportId)}/allocate`,
     {
       method: 'POST',
-      body: JSON.stringify({ unitId: unitIds[0], unitIds, append })
+      body: JSON.stringify({
+        unitId: firstUnitId,
+        unitIds,
+        append,
+        ...(unitResponderCounts ? { unitResponderCounts } : {}),
+        ...(typeof requestedResponderCount === 'number' ? { requestedResponderCount } : {})
+      })
     }
   );
   return {

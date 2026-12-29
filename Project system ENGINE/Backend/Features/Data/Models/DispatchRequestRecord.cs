@@ -63,6 +63,8 @@ public class DispatchRequestRecord
 
     public Guid? AllocatedUnitId { get; set; }
 
+    public int RequestedResponderCount { get; set; } = 1;
+
     [MaxLength(500)]
     public string? DeclineReason { get; set; }
 

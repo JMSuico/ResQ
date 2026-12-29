@@ -338,37 +338,37 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
             {activeTab === 'info' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className={labelClass}>First Name *</label>
-                  <input type="text" required value={formData.firstName} onChange={(e) => handleChange('firstName', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-firstName" className={labelClass}>First Name *</label>
+                  <input id="edit-user-firstName" name="firstName" type="text" required value={formData.firstName} onChange={(e) => handleChange('firstName', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Middle Name</label>
-                  <input type="text" value={formData.middleName} onChange={(e) => handleChange('middleName', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-middleName" className={labelClass}>Middle Name</label>
+                  <input id="edit-user-middleName" name="middleName" type="text" value={formData.middleName} onChange={(e) => handleChange('middleName', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Surname *</label>
-                  <input type="text" required value={formData.surname} onChange={(e) => handleChange('surname', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-surname" className={labelClass}>Surname *</label>
+                  <input id="edit-user-surname" name="surname" type="text" required value={formData.surname} onChange={(e) => handleChange('surname', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Suffix</label>
-                  <input type="text" value={formData.suffix} onChange={(e) => handleChange('suffix', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-suffix" className={labelClass}>Suffix</label>
+                  <input id="edit-user-suffix" name="suffix" type="text" value={formData.suffix} onChange={(e) => handleChange('suffix', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Date of Birth</label>
-                  <input type="date" value={formData.dateOfBirth} onChange={(e) => handleChange('dateOfBirth', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-dateOfBirth" className={labelClass}>Date of Birth</label>
+                  <input id="edit-user-dateOfBirth" name="dateOfBirth" type="date" value={formData.dateOfBirth} onChange={(e) => handleChange('dateOfBirth', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className={labelClass}>Sex</label>
-                    <select value={formData.sex} onChange={(e) => handleChange('sex', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="edit-user-sex" className={labelClass}>Sex</label>
+                    <select id="edit-user-sex" name="sex" value={formData.sex} onChange={(e) => handleChange('sex', e.target.value)} className={CLAY_SELECT}>
                       <option value="Male">Male</option>
                       <option value="Female">Female</option>
                       <option value="Other">Other</option>
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>Blood Type</label>
-                    <select value={formData.bloodType} onChange={(e) => handleChange('bloodType', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="edit-user-bloodType" className={labelClass}>Blood Type</label>
+                    <select id="edit-user-bloodType" name="bloodType" value={formData.bloodType} onChange={(e) => handleChange('bloodType', e.target.value)} className={CLAY_SELECT}>
                       {['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'].map((b) => (
                         <option key={b} value={b}>{b}</option>
                       ))}
@@ -376,12 +376,12 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                   </div>
                 </div>
                 <div>
-                  <label className={labelClass}>Phone Number</label>
-                  <input type="text" value={formData.phoneNumber} onChange={(e) => handleChange('phoneNumber', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-phoneNumber" className={labelClass}>Phone Number</label>
+                  <input id="edit-user-phoneNumber" name="phoneNumber" type="text" value={formData.phoneNumber} onChange={(e) => handleChange('phoneNumber', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Resident / Employee ID</label>
-                  <input type="text" value={formData.employeeOrResidentId} onChange={(e) => handleChange('employeeOrResidentId', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-employeeOrResidentId" className={labelClass}>Resident / Employee ID</label>
+                  <input id="edit-user-employeeOrResidentId" name="employeeOrResidentId" type="text" value={formData.employeeOrResidentId} onChange={(e) => handleChange('employeeOrResidentId', e.target.value)} className={CLAY_INPUT} />
                 </div>
               </div>
             )}
@@ -389,24 +389,24 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
             {activeTab === 'address' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className={labelClass}>Province *</label>
-                  <input type="text" required value={formData.province} onChange={(e) => handleChange('province', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-province" className={labelClass}>Province *</label>
+                  <input id="edit-user-province" name="province" type="text" required value={formData.province} onChange={(e) => handleChange('province', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Municipality *</label>
-                  <input type="text" required value={formData.cityOrMunicipality} onChange={(e) => handleChange('cityOrMunicipality', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-cityOrMunicipality" className={labelClass}>Municipality *</label>
+                  <input id="edit-user-cityOrMunicipality" name="cityOrMunicipality" type="text" required value={formData.cityOrMunicipality} onChange={(e) => handleChange('cityOrMunicipality', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Barangay Sector (Katipunan 7109) *</label>
-                  <select value={formData.barangay} onChange={(e) => handleChange('barangay', e.target.value)} className={CLAY_SELECT}>
+                  <label htmlFor="edit-user-barangay" className={labelClass}>Barangay Sector (Katipunan 7109) *</label>
+                  <select id="edit-user-barangay" name="barangay" value={formData.barangay} onChange={(e) => handleChange('barangay', e.target.value)} className={CLAY_SELECT}>
                     {KATIPUNAN_BARANGAYS_LIST.map((brgy) => (
                       <option key={brgy} value={brgy}>{brgy}</option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className={labelClass}>Street / Purok</label>
-                  <input type="text" value={formData.streetOrPurok} onChange={(e) => handleChange('streetOrPurok', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-streetOrPurok" className={labelClass}>Street / Purok</label>
+                  <input id="edit-user-streetOrPurok" name="streetOrPurok" type="text" value={formData.streetOrPurok} onChange={(e) => handleChange('streetOrPurok', e.target.value)} className={CLAY_INPUT} />
                 </div>
 
                 <div className={`${CLAY_WELL} md:col-span-2 p-4`}>
@@ -416,16 +416,16 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                   </h4>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     <div>
-                      <label className={labelClass}>Contact Person</label>
-                      <input type="text" value={formData.emergencyContactName} onChange={(e) => handleChange('emergencyContactName', e.target.value)} className={CLAY_INPUT} />
+                      <label htmlFor="edit-user-emergencyContactName" className={labelClass}>Contact Person</label>
+                      <input id="edit-user-emergencyContactName" name="emergencyContactName" type="text" value={formData.emergencyContactName} onChange={(e) => handleChange('emergencyContactName', e.target.value)} className={CLAY_INPUT} />
                     </div>
                     <div>
-                      <label className={labelClass}>Contact Phone</label>
-                      <input type="text" value={formData.emergencyContactPhone} onChange={(e) => handleChange('emergencyContactPhone', e.target.value)} className={CLAY_INPUT} />
+                      <label htmlFor="edit-user-emergencyContactPhone" className={labelClass}>Contact Phone</label>
+                      <input id="edit-user-emergencyContactPhone" name="emergencyContactPhone" type="text" value={formData.emergencyContactPhone} onChange={(e) => handleChange('emergencyContactPhone', e.target.value)} className={CLAY_INPUT} />
                     </div>
                     <div>
-                      <label className={labelClass}>Relationship</label>
-                      <select value={formData.emergencyContactRelationship} onChange={(e) => handleChange('emergencyContactRelationship', e.target.value)} className={CLAY_SELECT}>
+                      <label htmlFor="edit-user-emergencyContactRelationship" className={labelClass}>Relationship</label>
+                      <select id="edit-user-emergencyContactRelationship" name="emergencyContactRelationship" value={formData.emergencyContactRelationship} onChange={(e) => handleChange('emergencyContactRelationship', e.target.value)} className={CLAY_SELECT}>
                         {['Spouse', 'Parent', 'Sibling', 'Child', 'Relative', 'Colleague', 'Friend', 'Guardian'].map((r) => (
                           <option key={r} value={r}>{r}</option>
                         ))}
@@ -439,16 +439,16 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
             {activeTab === 'role' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className={labelClass}>Account Status *</label>
-                  <select value={formData.status} onChange={(e) => handleChange('status', e.target.value)} className={CLAY_SELECT}>
+                  <label htmlFor="edit-user-status" className={labelClass}>Account Status *</label>
+                  <select id="edit-user-status" name="status" value={formData.status} onChange={(e) => handleChange('status', e.target.value)} className={CLAY_SELECT}>
                     <option value="Verified">Verified (Active)</option>
                     <option value="Pending">Pending Approval</option>
                     <option value="Suspended">Suspended</option>
                   </select>
                 </div>
                 <div>
-                  <label className={labelClass}>System Access Role *</label>
-                  <select value={formData.role} onChange={(e) => handleChange('role', e.target.value)} className={CLAY_SELECT}>
+                  <label htmlFor="edit-user-role" className={labelClass}>System Access Role *</label>
+                  <select id="edit-user-role" name="role" value={formData.role} onChange={(e) => handleChange('role', e.target.value)} className={CLAY_SELECT}>
                     <option value="Civilian">Civilian</option>
                     <option value="Responder">Responder</option>
                     <option value="LDRRMO_Admin">LDRRMO Admin</option>
@@ -456,8 +456,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                 </div>
                 {formData.role === 'Responder' && (
                   <div>
-                    <label className={labelClass}>Tactical Unit Agency</label>
-                    <select value={formData.unit} onChange={(e) => handleChange('unit', e.target.value)} className={CLAY_SELECT}>
+                    <label htmlFor="edit-user-unit" className={labelClass}>Tactical Unit Agency</label>
+                    <select id="edit-user-unit" name="unit" value={formData.unit} onChange={(e) => handleChange('unit', e.target.value)} className={CLAY_SELECT}>
                       <option value="RHU">RHU (Rural Health Unit / Medical)</option>
                       <option value="FIRE">FIRE (Bureau of Fire Protection)</option>
                       <option value="PNP">PNP (Philippine National Police)</option>
@@ -465,12 +465,12 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                   </div>
                 )}
                 <div>
-                  <label className={labelClass}>Station / Barangay</label>
-                  <input type="text" value={formData.departmentOrBarangay} onChange={(e) => handleChange('departmentOrBarangay', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-departmentOrBarangay" className={labelClass}>Station / Barangay</label>
+                  <input id="edit-user-departmentOrBarangay" name="departmentOrBarangay" type="text" value={formData.departmentOrBarangay} onChange={(e) => handleChange('departmentOrBarangay', e.target.value)} className={CLAY_INPUT} />
                 </div>
                 <div>
-                  <label className={labelClass}>Rank / Operational Title</label>
-                  <input type="text" value={formData.rankOrTitle} onChange={(e) => handleChange('rankOrTitle', e.target.value)} className={CLAY_INPUT} />
+                  <label htmlFor="edit-user-rankOrTitle" className={labelClass}>Rank / Operational Title</label>
+                  <input id="edit-user-rankOrTitle" name="rankOrTitle" type="text" value={formData.rankOrTitle} onChange={(e) => handleChange('rankOrTitle', e.target.value)} className={CLAY_INPUT} />
                 </div>
               </div>
             )}
@@ -482,8 +482,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                     <div className="font-mono font-bold text-xs uppercase tracking-wider">Civilian Resident Credentials</div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       <div>
-                        <label className={labelClass}>Government ID Type</label>
-                        <select value={formData.governmentIdType} onChange={(e) => handleChange('governmentIdType', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-governmentIdType" className={labelClass}>Government ID Type</label>
+                        <select id="edit-user-governmentIdType" name="governmentIdType" value={formData.governmentIdType} onChange={(e) => handleChange('governmentIdType', e.target.value)} className={CLAY_SELECT}>
                           <option value="PhilSys National ID">PhilSys National ID</option>
                           <option value="UMID">UMID</option>
                           <option value="Driver's License">Driver's License</option>
@@ -495,12 +495,12 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                         </select>
                       </div>
                       <div>
-                        <label className={labelClass}>ID Card Number</label>
-                        <input type="text" value={formData.governmentIdNumber} onChange={(e) => handleChange('governmentIdNumber', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-governmentIdNumber" className={labelClass}>ID Card Number</label>
+                        <input id="edit-user-governmentIdNumber" name="governmentIdNumber" type="text" value={formData.governmentIdNumber} onChange={(e) => handleChange('governmentIdNumber', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Residency Category</label>
-                        <select value={formData.residencyCategory} onChange={(e) => handleChange('residencyCategory', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-residencyCategory" className={labelClass}>Residency Category</label>
+                        <select id="edit-user-residencyCategory" name="residencyCategory" value={formData.residencyCategory} onChange={(e) => handleChange('residencyCategory', e.target.value)} className={CLAY_SELECT}>
                           <option value="Permanent">Permanent Resident</option>
                           <option value="Transient">Transient / Temporary</option>
                           <option value="Student">Student / Boarder</option>
@@ -508,8 +508,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                         </select>
                       </div>
                       <div>
-                        <label className={labelClass}>Vulnerability Flags</label>
-                        <select value={formData.vulnerabilityFlags} onChange={(e) => handleChange('vulnerabilityFlags', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-vulnerabilityFlags" className={labelClass}>Vulnerability Flags</label>
+                        <select id="edit-user-vulnerabilityFlags" name="vulnerabilityFlags" value={formData.vulnerabilityFlags} onChange={(e) => handleChange('vulnerabilityFlags', e.target.value)} className={CLAY_SELECT}>
                           <option value="None">None</option>
                           <option value="Senior Citizen">Senior Citizen (60+)</option>
                           <option value="PWD">Persons with Disability (PWD)</option>
@@ -530,12 +530,12 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       <div>
-                        <label className={labelClass}>PRC License Number</label>
-                        <input type="text" value={formData.medicalLicenseNumber} onChange={(e) => handleChange('medicalLicenseNumber', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-medicalLicenseNumber" className={labelClass}>PRC License Number</label>
+                        <input id="edit-user-medicalLicenseNumber" name="medicalLicenseNumber" type="text" value={formData.medicalLicenseNumber} onChange={(e) => handleChange('medicalLicenseNumber', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Medical Cadre</label>
-                        <select value={formData.medicalCadre} onChange={(e) => handleChange('medicalCadre', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-medicalCadre" className={labelClass}>Medical Cadre</label>
+                        <select id="edit-user-medicalCadre" name="medicalCadre" value={formData.medicalCadre} onChange={(e) => handleChange('medicalCadre', e.target.value)} className={CLAY_SELECT}>
                           <option value="Physician">Physician</option>
                           <option value="Registered Nurse">Registered Nurse</option>
                           <option value="Paramedic">Paramedic</option>
@@ -543,16 +543,16 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                         </select>
                       </div>
                       <div>
-                        <label className={labelClass}>Health Station</label>
-                        <input type="text" value={formData.stationHealthCenter} onChange={(e) => handleChange('stationHealthCenter', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-stationHealthCenter" className={labelClass}>Health Station</label>
+                        <input id="edit-user-stationHealthCenter" name="stationHealthCenter" type="text" value={formData.stationHealthCenter} onChange={(e) => handleChange('stationHealthCenter', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Ambulance Call Sign</label>
-                        <input type="text" value={formData.ambulanceCallSign} onChange={(e) => handleChange('ambulanceCallSign', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-ambulanceCallSign" className={labelClass}>Ambulance Call Sign</label>
+                        <input id="edit-user-ambulanceCallSign" name="ambulanceCallSign" type="text" value={formData.ambulanceCallSign} onChange={(e) => handleChange('ambulanceCallSign', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div className="md:col-span-2">
-                        <label className={labelClass}>Medical Certifications</label>
-                        <input type="text" value={formData.medicalCertifications} onChange={(e) => handleChange('medicalCertifications', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-medicalCertifications" className={labelClass}>Medical Certifications</label>
+                        <input id="edit-user-medicalCertifications" name="medicalCertifications" type="text" value={formData.medicalCertifications} onChange={(e) => handleChange('medicalCertifications', e.target.value)} className={CLAY_INPUT} />
                       </div>
                     </div>
                   </div>
@@ -566,8 +566,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       <div>
-                        <label className={labelClass}>BFP Rank</label>
-                        <select value={formData.firefighterRank} onChange={(e) => handleChange('firefighterRank', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-firefighterRank" className={labelClass}>BFP Rank</label>
+                        <select id="edit-user-firefighterRank" name="firefighterRank" value={formData.firefighterRank} onChange={(e) => handleChange('firefighterRank', e.target.value)} className={CLAY_SELECT}>
                           <option value="Fire Officer 1 (FO1)">FO1</option>
                           <option value="Fire Officer 2 (FO2)">FO2</option>
                           <option value="Fire Officer 3 (FO3)">FO3</option>
@@ -576,20 +576,20 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                         </select>
                       </div>
                       <div>
-                        <label className={labelClass}>BFP Badge Number</label>
-                        <input type="text" value={formData.bfpBadgeNumber} onChange={(e) => handleChange('bfpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-bfpBadgeNumber" className={labelClass}>BFP Badge Number</label>
+                        <input id="edit-user-bfpBadgeNumber" name="bfpBadgeNumber" type="text" value={formData.bfpBadgeNumber} onChange={(e) => handleChange('bfpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Fire Station</label>
-                        <input type="text" value={formData.fireStation} onChange={(e) => handleChange('fireStation', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-fireStation" className={labelClass}>Fire Station</label>
+                        <input id="edit-user-fireStation" name="fireStation" type="text" value={formData.fireStation} onChange={(e) => handleChange('fireStation', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Apparatus Call Sign</label>
-                        <input type="text" value={formData.apparatusCallSign} onChange={(e) => handleChange('apparatusCallSign', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-apparatusCallSign" className={labelClass}>Apparatus Call Sign</label>
+                        <input id="edit-user-apparatusCallSign" name="apparatusCallSign" type="text" value={formData.apparatusCallSign} onChange={(e) => handleChange('apparatusCallSign', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div className="md:col-span-2">
-                        <label className={labelClass}>Fire Specialization</label>
-                        <input type="text" value={formData.fireSpecialization} onChange={(e) => handleChange('fireSpecialization', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-fireSpecialization" className={labelClass}>Fire Specialization</label>
+                        <input id="edit-user-fireSpecialization" name="fireSpecialization" type="text" value={formData.fireSpecialization} onChange={(e) => handleChange('fireSpecialization', e.target.value)} className={CLAY_INPUT} />
                       </div>
                     </div>
                   </div>
@@ -603,8 +603,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       <div>
-                        <label className={labelClass}>PNP Police Rank</label>
-                        <select value={formData.policeRank} onChange={(e) => handleChange('policeRank', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-policeRank" className={labelClass}>PNP Police Rank</label>
+                        <select id="edit-user-policeRank" name="policeRank" value={formData.policeRank} onChange={(e) => handleChange('policeRank', e.target.value)} className={CLAY_SELECT}>
                           <option value="Patrolman">Patrolman / Patrolwoman</option>
                           <option value="Police Corporal (PCpl)">PCpl</option>
                           <option value="Police Staff Sergeant (PSSg)">PSSg</option>
@@ -613,20 +613,20 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                         </select>
                       </div>
                       <div>
-                        <label className={labelClass}>PNP Badge Number</label>
-                        <input type="text" value={formData.pnpBadgeNumber} onChange={(e) => handleChange('pnpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-pnpBadgeNumber" className={labelClass}>PNP Badge Number</label>
+                        <input id="edit-user-pnpBadgeNumber" name="pnpBadgeNumber" type="text" value={formData.pnpBadgeNumber} onChange={(e) => handleChange('pnpBadgeNumber', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Police Station</label>
-                        <input type="text" value={formData.precinctOrStation} onChange={(e) => handleChange('precinctOrStation', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-precinctOrStation" className={labelClass}>Police Station</label>
+                        <input id="edit-user-precinctOrStation" name="precinctOrStation" type="text" value={formData.precinctOrStation} onChange={(e) => handleChange('precinctOrStation', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Assignment / Sector</label>
-                        <input type="text" value={formData.policeAssignment} onChange={(e) => handleChange('policeAssignment', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-policeAssignment" className={labelClass}>Assignment / Sector</label>
+                        <input id="edit-user-policeAssignment" name="policeAssignment" type="text" value={formData.policeAssignment} onChange={(e) => handleChange('policeAssignment', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div className="md:col-span-2">
-                        <label className={labelClass}>Sidearm Serial</label>
-                        <input type="text" value={formData.sidearmSerial} onChange={(e) => handleChange('sidearmSerial', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-sidearmSerial" className={labelClass}>Sidearm Serial</label>
+                        <input id="edit-user-sidearmSerial" name="sidearmSerial" type="text" value={formData.sidearmSerial} onChange={(e) => handleChange('sidearmSerial', e.target.value)} className={CLAY_INPUT} />
                       </div>
                     </div>
                   </div>
@@ -640,16 +640,16 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       <div>
-                        <label className={labelClass}>LGU Plantilla Number</label>
-                        <input type="text" value={formData.plantillaNumber} onChange={(e) => handleChange('plantillaNumber', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-plantillaNumber" className={labelClass}>LGU Plantilla Number</label>
+                        <input id="edit-user-plantillaNumber" name="plantillaNumber" type="text" value={formData.plantillaNumber} onChange={(e) => handleChange('plantillaNumber', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div>
-                        <label className={labelClass}>Executive Designation</label>
-                        <input type="text" value={formData.executiveDesignation} onChange={(e) => handleChange('executiveDesignation', e.target.value)} className={CLAY_INPUT} />
+                        <label htmlFor="edit-user-executiveDesignation" className={labelClass}>Executive Designation</label>
+                        <input id="edit-user-executiveDesignation" name="executiveDesignation" type="text" value={formData.executiveDesignation} onChange={(e) => handleChange('executiveDesignation', e.target.value)} className={CLAY_INPUT} />
                       </div>
                       <div className="md:col-span-2">
-                        <label className={labelClass}>Clearance Level</label>
-                        <select value={formData.clearanceLevel} onChange={(e) => handleChange('clearanceLevel', e.target.value)} className={CLAY_SELECT}>
+                        <label htmlFor="edit-user-clearanceLevel" className={labelClass}>Clearance Level</label>
+                        <select id="edit-user-clearanceLevel" name="clearanceLevel" value={formData.clearanceLevel} onChange={(e) => handleChange('clearanceLevel', e.target.value)} className={CLAY_SELECT}>
                           <option value="Level 1 - Tactical Support">Level 1 - Tactical Support</option>
                           <option value="Level 2 - Tactical Operations">Level 2 - Tactical Operations</option>
                           <option value="Level 3 - Executive Command">Level 3 - Executive Command</option>

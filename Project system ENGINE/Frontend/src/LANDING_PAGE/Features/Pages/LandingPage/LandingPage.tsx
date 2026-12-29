@@ -387,7 +387,7 @@ export const LandingPage: React.FC = () => {
                 <div className="mt-6 space-y-3 text-sm">
                   <div className="clay-well p-3.5 flex items-center gap-3">
                     <Camera className="w-4 h-4 text-[#670626] flex-shrink-0" />
-                    <strong className="text-[#2B010E] font-sans">Reports Incident Camera</strong>
+                    <strong className="text-[#2B010E] font-sans">Report Incident Camera</strong>
                     <span className="text-xs sm:text-sm text-[#A83B4D] font-medium ml-auto hidden sm:inline">Blur filter &amp; auto-GPS</span>
                   </div>
 

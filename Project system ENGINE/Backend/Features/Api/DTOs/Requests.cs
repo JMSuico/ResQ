@@ -168,7 +168,9 @@ public record AllocateReportRequest(
     Guid? UnitId = null,
     Guid? ResponderId = null,
     List<Guid>? UnitIds = null,
-    bool Append = false
+    bool Append = false,
+    Dictionary<Guid, int>? UnitResponderCounts = null,
+    int? RequestedResponderCount = null
 )
 {
     public Guid? ResolveUnitId() => UnitId ?? ResponderId;
@@ -178,7 +180,18 @@ public record ModifyDeployRequest(
     List<Guid>? KeepUnitIds = null,
     List<Guid>? AddUnitIds = null,
     List<Guid>? CancelUnitIds = null,
-    string? Reason = null
+    string? Reason = null,
+    Dictionary<Guid, int>? UnitResponderCounts = null
+);
+
+public record UpdateReportRequest(
+    [Required] string Title,
+    string? Note = null,
+    IncidentCategory? Category = null,
+    IncidentSeverity? Severity = null,
+    string? LocationLabel = null,
+    string? ReporterContactNumber = null,
+    string? EditReason = null
 );
 
 public record VerifyReportRequest(

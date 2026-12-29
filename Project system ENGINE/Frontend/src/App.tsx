@@ -2,7 +2,7 @@
 // Responsibility: Master router and role portal provider for ResQTrack system.
 // Connects 100% pixel-faithful converted RISKQTRAK pages, nested role portals, and universal HTML compatibility redirects.
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 
 // Layout Wrappers
@@ -36,11 +36,37 @@ import { MyReportsHistory } from '@/UserRoles/Features/Pages/CiviliansPanel/MyRe
 import { CivilianProfile } from '@/UserRoles/Features/Pages/CiviliansPanel/CivilianProfile';
 import { CivilianLiveMapPage } from '@/UserRoles/Features/Pages/CiviliansPanel/CivilianLiveMapPage';
 
+// Portal Hosting Mode & Cloud Origin Helpers
+const getPortalMode = (): string =>
+  ((import.meta.env.VITE_PORTAL_MODE as string | undefined) || 'all').trim().toLowerCase();
+
+const getConfiguredAdminOrigin = (): string =>
+  ((import.meta.env.VITE_ADMIN_PORTAL_URL as string | undefined) || '').trim().replace(/\/+$/, '');
+
+const isAdminPortalContext = (port: string): boolean => {
+  const portalMode = getPortalMode();
+  return portalMode === 'admin' || port === '1996';
+};
+
+const isLocalHostWithPort = (hostname: string, port: string): boolean => {
+  const normalized = hostname.trim().toLowerCase();
+  if (normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1') {
+    return true;
+  }
+  const isPrivateIpv4 =
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized) ||
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(normalized) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(normalized);
+  return isPrivateIpv4 && port.trim() !== '';
+};
+
 // Smart Dynamic Role Routers for Universal Compatibility
 const getStoredSessionData = (): { role?: string; unit?: string } | null => {
   if (typeof window === 'undefined') return null;
   try {
-    const port = window.location.port || '1997';
+    const rawPort = window.location.port || '';
+    const port = rawPort || '1997';
+    const isAdminPortal = isAdminPortalContext(rawPort);
     // 1. Tab-isolated session storage has top priority
     const tabRaw = sessionStorage.getItem('resqtrack_session') || sessionStorage.getItem('resqtrack_user');
     if (tabRaw) return JSON.parse(tabRaw) as { role?: string; unit?: string };
@@ -52,7 +78,7 @@ const getStoredSessionData = (): { role?: string; unit?: string } | null => {
       if (unitRaw) return JSON.parse(unitRaw) as { role?: string; unit?: string };
     }
 
-    if (port === '1996') {
+    if (isAdminPortal) {
       const adminRaw = localStorage.getItem('resqtrack_session_1996') || localStorage.getItem('resqtrack_user_1996');
       if (adminRaw) return JSON.parse(adminRaw) as { role?: string; unit?: string };
     } else {
@@ -81,34 +107,58 @@ const resolveStoredToken = (): string | null => {
   if (typeof window === 'undefined') return null;
   return (
     sessionStorage.getItem('resqtrack_token') ||
+    localStorage.getItem('resqtrack_token_1996') ||
     localStorage.getItem('resqtrack_token_1997') ||
     localStorage.getItem('resqtrack_token_1998') ||
     localStorage.getItem('resqtrack_token')
   );
 };
 
+const CrossPortAdminRedirect: React.FC<{ adminPath: string }> = ({ adminPath }) => {
+  const configuredAdminOrigin = getConfiguredAdminOrigin();
+  const isBrowser = typeof window !== 'undefined';
+  const protocol = isBrowser ? window.location.protocol || 'http:' : 'http:';
+  const host = isBrowser ? window.location.hostname || '127.0.0.1' : '127.0.0.1';
+  const currentPort = isBrowser ? window.location.port || '' : '';
+  const canRedirectToLocalAdminPort = isLocalHostWithPort(host, currentPort);
+  const shouldFallbackToSameOriginAdminLogin = !configuredAdminOrigin && !canRedirectToLocalAdminPort;
+
+  useEffect(() => {
+    if (!isBrowser || shouldFallbackToSameOriginAdminLogin) return;
+    const token = resolveStoredToken();
+    const query = token ? `?session_token=${encodeURIComponent(token)}` : '';
+    const targetUrl = configuredAdminOrigin
+      ? `${configuredAdminOrigin}${adminPath}${query}`
+      : `${protocol}//${host}:1996${adminPath}${query}`;
+    window.location.href = targetUrl;
+  }, [adminPath, configuredAdminOrigin, host, isBrowser, protocol, shouldFallbackToSameOriginAdminLogin]);
+
+  if (shouldFallbackToSameOriginAdminLogin) {
+    return <Navigate to="/admin/login" replace />;
+  }
+
+  return (
+    <div className="flex h-screen w-screen items-center justify-center bg-[#4A041A] font-mono text-sm text-[#FFD9DD]">
+      {configuredAdminOrigin
+        ? 'Admin account detected. Redirecting to Executive Command...'
+        : 'Admin account detected. Redirecting to Executive Command (1996)...'}
+    </div>
+  );
+};
+
 const SmartDashboardRouter: React.FC = () => {
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
-  const host = typeof window !== 'undefined' ? (window.location.hostname || '127.0.0.1') : '127.0.0.1';
+  const isAdminPortal = isAdminPortalContext(currentPort);
   const role = (getStoredRole() || '').toLowerCase();
   const isAdmin = role.includes('admin') || role.includes('ldrrmo') || role === '1';
 
-  if (currentPort === '1996') {
+  if (isAdminPortal) {
     if (!isAdmin) return <Navigate to="/admin/login" replace />;
     return <Navigate to="/admin/dashboard" replace />;
   }
 
   if (isAdmin) {
-    const token = resolveStoredToken();
-    const targetUrl = token
-      ? `http://${host}:1996/admin/dashboard?session_token=${encodeURIComponent(token)}`
-      : `http://${host}:1996/admin/dashboard`;
-    window.location.href = targetUrl;
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#4A041A] font-mono text-sm text-[#FFD9DD]">
-        Admin account detected. Redirecting to Executive Command (1996)...
-      </div>
-    );
+    return <CrossPortAdminRedirect adminPath="/admin/dashboard" />;
   }
 
   if (role === 'responder' || role === '2') return <Navigate to="/responder/dashboard" replace />;
@@ -118,26 +168,17 @@ const SmartDashboardRouter: React.FC = () => {
 
 const SmartIncidentsRouter: React.FC = () => {
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
-  const host = typeof window !== 'undefined' ? (window.location.hostname || '127.0.0.1') : '127.0.0.1';
+  const isAdminPortal = isAdminPortalContext(currentPort);
   const role = (getStoredRole() || '').toLowerCase();
   const isAdmin = role.includes('admin') || role.includes('ldrrmo') || role === '1';
 
-  if (currentPort === '1996') {
+  if (isAdminPortal) {
     if (!isAdmin) return <Navigate to="/admin/login" replace />;
     return <Navigate to="/admin/incidents" replace />;
   }
 
   if (isAdmin) {
-    const token = resolveStoredToken();
-    const targetUrl = token
-      ? `http://${host}:1996/admin/incidents?session_token=${encodeURIComponent(token)}`
-      : `http://${host}:1996/admin/incidents`;
-    window.location.href = targetUrl;
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#4A041A] font-mono text-sm text-[#FFD9DD]">
-        Admin account detected. Redirecting to Executive Command (1996)...
-      </div>
-    );
+    return <CrossPortAdminRedirect adminPath="/admin/incidents" />;
   }
 
   if (role === 'responder' || role === '2') return <Navigate to="/responder/incidents" replace />;
@@ -146,26 +187,17 @@ const SmartIncidentsRouter: React.FC = () => {
 
 const SmartRosterRouter: React.FC = () => {
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
-  const host = typeof window !== 'undefined' ? (window.location.hostname || '127.0.0.1') : '127.0.0.1';
+  const isAdminPortal = isAdminPortalContext(currentPort);
   const role = (getStoredRole() || '').toLowerCase();
   const isAdmin = role.includes('admin') || role.includes('ldrrmo') || role === '1';
 
-  if (currentPort === '1996') {
+  if (isAdminPortal) {
     if (!isAdmin) return <Navigate to="/admin/login" replace />;
     return <Navigate to="/admin/responders" replace />;
   }
 
   if (isAdmin) {
-    const token = resolveStoredToken();
-    const targetUrl = token
-      ? `http://${host}:1996/admin/responders?session_token=${encodeURIComponent(token)}`
-      : `http://${host}:1996/admin/responders`;
-    window.location.href = targetUrl;
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#4A041A] font-mono text-sm text-[#FFD9DD]">
-        Admin account detected. Redirecting to Executive Command (1996)...
-      </div>
-    );
+    return <CrossPortAdminRedirect adminPath="/admin/responders" />;
   }
 
   if (role === 'responder' || role === '2') return <Navigate to="/responder/duty-roster" replace />;
@@ -174,31 +206,32 @@ const SmartRosterRouter: React.FC = () => {
 
 export const App: React.FC = () => {
   const currentPort = typeof window !== 'undefined' ? window.location.port : '';
-  const isAdminPort = currentPort === '1996';
-  const isNonAdminDedicatedPort = currentPort === '1997' || currentPort === '1998';
+  const portalMode = getPortalMode();
+  const isAdminPortal = portalMode === 'admin' || currentPort === '1996';
+  const isNonAdminDedicatedPort = portalMode === 'public' || currentPort === '1997' || currentPort === '1998';
 
   return (
     <BrowserRouter>
       <Routes>
         {/* Public Landing & Authentication */}
         <Route element={<LandingLayout />}>
-          <Route path="/" element={isAdminPort ? <AdminLoginPage /> : <LandingPage />} />
-          <Route path="/home" element={isAdminPort ? <AdminLoginPage /> : <LandingPage />} />
-          <Route path="/landing" element={isAdminPort ? <AdminLoginPage /> : <LandingPage />} />
-          <Route path="/login" element={isAdminPort ? <AdminLoginPage /> : <LoginPage />} />
+          <Route path="/" element={isAdminPortal ? <AdminLoginPage /> : <LandingPage />} />
+          <Route path="/home" element={isAdminPortal ? <AdminLoginPage /> : <LandingPage />} />
+          <Route path="/landing" element={isAdminPortal ? <AdminLoginPage /> : <LandingPage />} />
+          <Route path="/login" element={isAdminPortal ? <AdminLoginPage /> : <LoginPage />} />
           <Route path="/admin/login" element={isNonAdminDedicatedPort ? <Navigate to="/login" replace /> : <AdminLoginPage />} />
-          <Route path="/responder/login" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <LoginPage />} />
-          <Route path="/civilian/login" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <LoginPage />} />
-          <Route path="/register" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <RegisterPage />} />
+          <Route path="/responder/login" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <LoginPage />} />
+          <Route path="/civilian/login" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <LoginPage />} />
+          <Route path="/register" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <RegisterPage />} />
         </Route>
 
         {/* Top-Level Tactical Routes with Smart Role Navigation */}
         <Route path="/dashboard" element={<SmartDashboardRouter />} />
         <Route path="/incidents" element={<SmartIncidentsRouter />} />
         <Route path="/responders" element={<SmartRosterRouter />} />
-        <Route path="/settings" element={isAdminPort ? <Navigate to="/admin/settings" replace /> : <SmartDashboardRouter />} />
-        <Route path="/analytics" element={isAdminPort ? <Navigate to="/admin/analytics" replace /> : <SmartDashboardRouter />} />
-        <Route path="/submitted-reports" element={isAdminPort ? <Navigate to="/admin/submitted-reports" replace /> : <SmartDashboardRouter />} />
+        <Route path="/settings" element={isAdminPortal ? <Navigate to="/admin/settings" replace /> : <SmartDashboardRouter />} />
+        <Route path="/analytics" element={isAdminPortal ? <Navigate to="/admin/analytics" replace /> : <SmartDashboardRouter />} />
+        <Route path="/submitted-reports" element={isAdminPortal ? <Navigate to="/admin/submitted-reports" replace /> : <SmartDashboardRouter />} />
 
         {/* LDRRMO Admin Executive Command Portal (/admin/*) */}
         <Route path="/admin" element={isNonAdminDedicatedPort ? <Navigate to="/login" replace /> : <AdminLayout />}>
@@ -217,7 +250,7 @@ export const App: React.FC = () => {
         </Route>
 
         {/* Responders Portal (/responder/*) */}
-        <Route path="/responder" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <ResponderLayout />}>
+        <Route path="/responder" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <ResponderLayout />}>
           <Route index element={<ResponderDashboard />} />
           <Route path="dashboard" element={<ResponderDashboard />} />
           <Route path="incidents" element={<UnitIncidentsFeed />} />
@@ -231,7 +264,7 @@ export const App: React.FC = () => {
         </Route>
 
         {/* Residents & Civilians Portal (/civilian/*) */}
-        <Route path="/civilian" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <CivilianLayout />}>
+        <Route path="/civilian" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <CivilianLayout />}>
           <Route index element={<CivilianDashboard />} />
           <Route path="dashboard" element={<CivilianDashboard />} />
           <Route path="live-map" element={<CivilianLiveMapPage />} />
@@ -243,25 +276,25 @@ export const App: React.FC = () => {
         </Route>
 
         {/* Canonical / Alias Portal Routing */}
-        <Route path="/civilian-portal" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/civilian/dashboard" replace />} />
-        <Route path="/civilian-portal/*" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/civilian" replace />} />
-        <Route path="/responder-portal" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/responder/dashboard" replace />} />
-        <Route path="/responder-portal/*" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/responder" replace />} />
+        <Route path="/civilian-portal" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/civilian/dashboard" replace />} />
+        <Route path="/civilian-portal/*" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/civilian" replace />} />
+        <Route path="/responder-portal" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/responder/dashboard" replace />} />
+        <Route path="/responder-portal/*" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/responder" replace />} />
         <Route path="/admin-portal" element={<Navigate to="/admin/dashboard" replace />} />
         <Route path="/admin-portal/*" element={<Navigate to="/admin" replace />} />
 
         {/* Static HTML Compatibility Redirects */}
         <Route path="/index.html" element={<Navigate to="/login" replace />} />
-        <Route path="/register.html" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/register" replace />} />
+        <Route path="/register.html" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/register" replace />} />
         <Route path="/dashboard.html" element={<Navigate to="/dashboard" replace />} />
         <Route path="/incidents.html" element={<Navigate to="/incidents" replace />} />
         <Route path="/responders.html" element={<Navigate to="/responders" replace />} />
         <Route path="/admin.html" element={<Navigate to="/admin/users" replace />} />
-        <Route path="/responder.html" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/responder" replace />} />
-        <Route path="/settings.html" element={isAdminPort ? <Navigate to="/admin/settings" replace /> : <Navigate to="/login" replace />} />
+        <Route path="/responder.html" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/responder" replace />} />
+        <Route path="/settings.html" element={isAdminPortal ? <Navigate to="/admin/settings" replace /> : <Navigate to="/login" replace />} />
 
         {/* Fallback */}
-        <Route path="*" element={isAdminPort ? <Navigate to="/admin/login" replace /> : <Navigate to="/login" replace />} />
+        <Route path="*" element={isAdminPortal ? <Navigate to="/admin/login" replace /> : <Navigate to="/login" replace />} />
       </Routes>
     </BrowserRouter>
   );

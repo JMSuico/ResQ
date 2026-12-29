@@ -83,12 +83,12 @@ public sealed class MessagingService(
             .AsNoTracking()
             .Where(u =>
                 u.Id != caller.Id &&
-                u.Status != AccountStatus.Suspended &&
+                u.Status == AccountStatus.Verified &&
                 (u.Role == UserRole.Responder || u.Role == UserRole.LDRRMO_Admin))
             .OrderBy(u => u.Role)
             .ThenBy(u => u.FullName)
             .Take(100)
-            .Select(u => new ColleagueChannelProjection(u.Id, u.Role, u.Unit, u.DisplayName, u.FullName, u.Email))
+            .Select(u => new ColleagueChannelProjection(u.Id, u.Role, u.Unit, u.DisplayName, u.FullName, u.Email, u.EmployeeOrResidentId))
             .ToListAsync(ct);
 
         Dictionary<Guid, ColleagueChannelProjection> colleagueLookup = colleagues.ToDictionary(u => u.Id);
@@ -118,9 +118,9 @@ public sealed class MessagingService(
             List<ColleagueChannelProjection> extraPartners = await db.Users
                 .AsNoTracking()
                 .Where(u => missingPartnerIds.Contains(u.Id) &&
-                            u.Status != AccountStatus.Suspended &&
+                            u.Status == AccountStatus.Verified &&
                             (u.Role == UserRole.Responder || u.Role == UserRole.LDRRMO_Admin))
-                .Select(u => new ColleagueChannelProjection(u.Id, u.Role, u.Unit, u.DisplayName, u.FullName, u.Email))
+                .Select(u => new ColleagueChannelProjection(u.Id, u.Role, u.Unit, u.DisplayName, u.FullName, u.Email, u.EmployeeOrResidentId))
                 .Take(100)
                 .ToListAsync(ct);
 
@@ -128,18 +128,29 @@ public sealed class MessagingService(
                 colleagueLookup[partner.Id] = partner;
         }
 
+        Dictionary<string, int> titleBadgeCounts = colleagueLookup.Values
+            .Where(c => !string.IsNullOrWhiteSpace(c.EmployeeOrResidentId))
+            .GroupBy(c => $"{ResolveProjectionDisplayName(c).ToLowerInvariant()}|{c.EmployeeOrResidentId.Trim().ToLowerInvariant()}")
+            .ToDictionary(g => g.Key, g => g.Count());
+
         foreach (ColleagueChannelProjection colleague in colleagueLookup.Values)
         {
             string dmKey = MessageChannelKeyHelper.BuildDirectChannelKey(caller.Id, colleague.Id);
+            string displayTitle = ResolveProjectionDisplayName(colleague);
             string unitLabel = colleague.Role == UserRole.LDRRMO_Admin
                 ? "LDRRMO Command"
                 : $"{ResolveResponderUnitLabel(colleague.Unit)} Responder";
+            bool hasDuplicateBadge = !string.IsNullOrWhiteSpace(colleague.EmployeeOrResidentId) &&
+                titleBadgeCounts.TryGetValue(
+                    $"{displayTitle.ToLowerInvariant()}|{colleague.EmployeeOrResidentId.Trim().ToLowerInvariant()}",
+                    out int badgeCount) &&
+                badgeCount > 1;
 
             descriptors[dmKey] = new ChannelDescriptor(
                 ChannelKey: dmKey,
                 ChannelType: MessageChannelType.Direct,
-                Title: ResolveProjectionDisplayName(colleague),
-                Subtitle: unitLabel,
+                Title: displayTitle,
+                Subtitle: FormatDirectChannelSubtitle(unitLabel, colleague, hasDuplicateBadge),
                 ParticipantUserId: colleague.Id,
                 IncidentId: null,
                 SortGroup: 3);
@@ -294,6 +305,7 @@ public sealed class MessagingService(
             .OrderBy(s => descriptors[s.ChannelKey].SortGroup)
             .ThenByDescending(s => s.LastMessageAtUtc ?? DateTime.MinValue)
             .ThenBy(s => s.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(s => s.Subtitle, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         return summaries;
@@ -315,7 +327,10 @@ public sealed class MessagingService(
             .Where(m => m.ChannelKey == resolution.NormalizedChannelKey);
 
         if (beforeUtc.HasValue)
-            query = query.Where(m => m.CreatedAtUtc < beforeUtc.Value);
+        {
+            DateTime normalizedBeforeUtc = NormalizeToUtc(beforeUtc.Value);
+            query = query.Where(m => m.CreatedAtUtc < normalizedBeforeUtc);
+        }
 
         List<ResponderMessage> fetched = await query
             .OrderByDescending(m => m.CreatedAtUtc)
@@ -384,7 +399,29 @@ public sealed class MessagingService(
                 safeReplyToId = replyId;
         }
 
-        string? taggedUserIdsJson = SerializeTaggedUserIds(request.TaggedUserIds);
+        List<Guid> validatedTaggedUserIds = [];
+        if (request.TaggedUserIds is { Count: > 0 })
+        {
+            List<Guid> candidateTagIds = request.TaggedUserIds
+                .Where(id => id != Guid.Empty)
+                .Distinct()
+                .Take(MaxTaggedUsers)
+                .ToList();
+
+            if (candidateTagIds.Count > 0)
+            {
+                validatedTaggedUserIds = await db.Users
+                    .AsNoTracking()
+                    .Where(u =>
+                        candidateTagIds.Contains(u.Id) &&
+                        u.Status == AccountStatus.Verified &&
+                        (u.Role == UserRole.Responder || u.Role == UserRole.LDRRMO_Admin))
+                    .Select(u => u.Id)
+                    .ToListAsync(ct);
+            }
+        }
+
+        string? taggedUserIdsJson = SerializeTaggedUserIds(validatedTaggedUserIds);
         DateTime nowUtc = DateTime.UtcNow;
 
         ResponderMessage message = new()
@@ -453,6 +490,9 @@ public sealed class MessagingService(
 
         if (caller.Status == AccountStatus.Suspended)
             throw new UnauthorizedAccessException("Account has been suspended by LDRRMO Administration.");
+
+        if (caller.Status != AccountStatus.Verified)
+            throw new UnauthorizedAccessException("Responder messaging is restricted to verified Responders and LDRRMO Administrators.");
 
         return caller;
     }
@@ -558,6 +598,26 @@ public sealed class MessagingService(
             ? code
             : "Field";
 
+    private static string FormatDirectChannelSubtitle(
+        string unitLabel,
+        ColleagueChannelProjection colleague,
+        bool disambiguateWithEmail)
+    {
+        string badge = colleague.EmployeeOrResidentId?.Trim() ?? string.Empty;
+        string email = colleague.Email?.Trim() ?? string.Empty;
+
+        if (badge.Length > 0)
+        {
+            return disambiguateWithEmail && email.Length > 0 && !string.Equals(badge, email, StringComparison.OrdinalIgnoreCase)
+                ? $"{unitLabel} · {badge} · {email}"
+                : $"{unitLabel} · {badge}";
+        }
+
+        return email.Length > 0
+            ? $"{unitLabel} · {email}"
+            : unitLabel;
+    }
+
     private static string SanitizeMessageBody(string? rawBody)
     {
         if (string.IsNullOrWhiteSpace(rawBody))
@@ -618,6 +678,14 @@ public sealed class MessagingService(
         }
     }
 
+    private static DateTime NormalizeToUtc(DateTime value) =>
+        value.Kind switch
+        {
+            DateTimeKind.Utc => value,
+            DateTimeKind.Local => value.ToUniversalTime(),
+            _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
+        };
+
     private static string BuildPreview(string body) =>
         body.Length <= MaxPreviewLength
             ? body
@@ -657,7 +725,8 @@ public sealed class MessagingService(
         ResponderUnitType Unit,
         string DisplayName,
         string FullName,
-        string Email);
+        string Email,
+        string EmployeeOrResidentId);
 
     private sealed record IncidentChannelProjection(
         Guid Id,

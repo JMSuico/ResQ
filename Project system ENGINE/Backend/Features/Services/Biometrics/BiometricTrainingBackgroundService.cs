@@ -581,7 +581,9 @@ public sealed class BiometricTrainingBackgroundService(
         User? user,
         CancellationToken ct)
     {
-        if (user == null || string.IsNullOrWhiteSpace(user.IdCapturePath) || !File.Exists(user.IdCapturePath))
+        if (user == null ||
+            string.IsNullOrWhiteSpace(user.IdCapturePath) ||
+            !await CaptureStorageHelper.CaptureExistsAsync(user.IdCapturePath, ct))
         {
             return null;
         }

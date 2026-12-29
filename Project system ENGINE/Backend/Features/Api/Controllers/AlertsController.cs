@@ -5,6 +5,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Backend.Features.Api.DTOs;
 using Backend.Features.Data.Enums;
+using Backend.Features.Services.Implementations;
 using Backend.Features.Services.Interfaces;
 
 namespace Backend.Features.Api.Controllers;
@@ -32,7 +33,20 @@ public class AlertsController(IAlertService alertService) : ControllerBase
     {
         if (HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty)
             return Unauthorized(new { message = "Authentication required to mark alerts as read." });
-        await alertService.MarkReadAsync(uid, reportId, ct);
+
+        if (!Guid.TryParse(reportId, out Guid parsedId) || parsedId == Guid.Empty)
+            return NotFound(new { message = "Alert report not found." });
+
+        if (alertService is AlertService concreteAlertService)
+        {
+            if (!await concreteAlertService.TryMarkReadAsync(uid, reportId, ct))
+                return NotFound(new { message = "Alert report not found." });
+        }
+        else
+        {
+            await alertService.MarkReadAsync(uid, reportId, ct);
+        }
+
         return Ok(new { message = "Alert marked as read." });
     }
 
@@ -47,10 +61,14 @@ public class AlertsController(IAlertService alertService) : ControllerBase
             });
 
     [HttpPost("non-incident-warning")]
-    public async Task<IActionResult> SendNonIncidentWarningAsync([FromBody] CivilianNonIncidentWarningRequest request, CancellationToken ct) =>
-        HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty || HttpContext.Items["UserRole"] is not UserRole role
-            ? Unauthorized(new { message = "Authentication required to issue a non-incident warning." })
-            : await alertService.SendNonIncidentWarningAsync(uid, role, request, ct) switch
+    public async Task<IActionResult> SendNonIncidentWarningAsync([FromBody] CivilianNonIncidentWarningRequest request, CancellationToken ct)
+    {
+        if (HttpContext.Items["UserId"] is not Guid uid || uid == Guid.Empty || HttpContext.Items["UserRole"] is not UserRole role)
+            return Unauthorized(new { message = "Authentication required to issue a non-incident warning." });
+
+        try
+        {
+            return await alertService.SendNonIncidentWarningAsync(uid, role, request, ct) switch
             {
                 { Forbidden: true, Error: var err } => StatusCode(StatusCodes.Status403Forbidden, new { message = err }),
                 { NotFound: true, Error: var err } => NotFound(new { message = err }),
@@ -61,4 +79,10 @@ public class AlertsController(IAlertService alertService) : ControllerBase
                     alertId = alertId?.ToString()
                 })
             };
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
 }

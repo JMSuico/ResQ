@@ -37,7 +37,10 @@ namespace ResQTrack.Backend.Features.Services.Standby
         bool ApplyDispatch = false,
         Guid? TargetReportId = null,
         IReadOnlyList<string>? RequestedAgencies = null,
-        IReadOnlyList<Guid>? RequestedUnitIds = null);
+        IReadOnlyList<Guid>? RequestedUnitIds = null,
+        IReadOnlyDictionary<string, int>? AgencyUnitCounts = null,
+        int? TotalUnitsToDispatch = null,
+        int? RequestedResponderCount = null);
 
     public record StandbyCandidateScoreDto(
         int ResponderUnitId,

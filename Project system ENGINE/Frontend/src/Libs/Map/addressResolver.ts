@@ -38,16 +38,18 @@ const GEOCODE_STORAGE_KEY = 'resqtrack_pluscode_address_cache_v3';
 const GEOCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
 const MAX_LOCAL_CACHE_ENTRIES = 200;
-const NOMINATIM_TIMEOUT_MS = 4500;
-const NOMINATIM_MIN_INTERVAL_MS = 1100;
+const NOMINATIM_TIMEOUT_MS = 4000;
+const NOMINATIM_COOLDOWN_MS = 1500;
+const NOMINATIM_RATE_LIMIT_BACKOFF_MS = 15000;
 const NEW_TAMBO_MAX_MISMATCH_KM = 0.75;
 const KATIPUNAN_NEAREST_FALLBACK_KM = 4.5;
 
 const inMemoryAddressCache = new Map<string, CachedAddressEntry>();
 const inFlightRequests = new Map<string, Promise<string>>();
 const negativeCacheTimestamps = new Map<string, number>();
-let nominatimQueueTail: Promise<void> = Promise.resolve();
+let activeNominatimFetchCount = 0;
 let lastNominatimRequestAt = 0;
+let nominatimCooldownUntil = 0;
 let legacyCacheCleaned = false;
 
 const RAW_COORDINATE_PATTERN =
@@ -263,6 +265,9 @@ interface NominatimResponse {
 const buildCoordCacheKey = (lat: number, lng: number): string =>
   encodePlusCode(lat, lng, 11) || `${lat.toFixed(5)},${lng.toFixed(5)}`;
 
+const buildRoundedNominatimKey = (lat: number, lng: number): string =>
+  `${lat.toFixed(4)},${lng.toFixed(4)}`;
+
 const clearLegacyGeocodeCache = (): void => {
   if (legacyCacheCleaned || typeof window === 'undefined') return;
   legacyCacheCleaned = true;
@@ -439,15 +444,6 @@ export const formatNominatimAddress = (
   return formatted;
 };
 
-const waitMs = (ms: number): Promise<void> =>
-  new Promise((resolve) => {
-    if (typeof window !== 'undefined') {
-      window.setTimeout(resolve, ms);
-    } else {
-      globalThis.setTimeout(resolve, ms);
-    }
-  });
-
 const isNegativelyCached = (key: string): boolean => {
   const failedAt = negativeCacheTimestamps.get(key);
   if (failedAt === undefined) return false;
@@ -458,24 +454,10 @@ const isNegativelyCached = (key: string): boolean => {
   return false;
 };
 
-const enqueueNominatimRequest = <T>(task: () => Promise<T>): Promise<T> => {
-  const run = async (): Promise<T> => {
-    const now = Date.now();
-    const elapsed = now - lastNominatimRequestAt;
-    if (lastNominatimRequestAt > 0 && elapsed < NOMINATIM_MIN_INTERVAL_MS) {
-      await waitMs(NOMINATIM_MIN_INTERVAL_MS - elapsed);
-    }
-    lastNominatimRequestAt = Date.now();
-    return task();
-  };
-
-  const resultPromise = nominatimQueueTail.then(run, run);
-  nominatimQueueTail = resultPromise.then(
-    () => undefined,
-    () => undefined
-  );
-  return resultPromise;
-};
+const isNominatimInCooldown = (now: number): boolean =>
+  activeNominatimFetchCount > 0 ||
+  now < nominatimCooldownUntil ||
+  (lastNominatimRequestAt > 0 && now - lastNominatimRequestAt < NOMINATIM_COOLDOWN_MS);
 
 export const resolveStreetAddressAsync = async (lat: number, lng: number): Promise<string> => {
   const syncFallback = resolveStreetAddressSync(lat, lng);
@@ -487,22 +469,28 @@ export const resolveStreetAddressAsync = async (lat: number, lng: number): Promi
   const cached = readFromCaches(key, lat, lng);
   if (cached) return cached;
 
-  if (isNegativelyCached(key)) {
+  const roundedKey = buildRoundedNominatimKey(lat, lng);
+  if (isNegativelyCached(key) || isNegativelyCached(roundedKey)) {
     return syncFallback;
   }
 
-  const existingRequest = inFlightRequests.get(key);
+  const existingRequest = inFlightRequests.get(roundedKey);
   if (existingRequest) return existingRequest;
 
-  const fetchPromise = enqueueNominatimRequest(async (): Promise<string> => {
-    const cachedWhileQueued = readFromCaches(key, lat, lng);
-    if (cachedWhileQueued) return cachedWhileQueued;
-    if (isNegativelyCached(key)) return syncFallback;
+  const now = Date.now();
+  if (isNominatimInCooldown(now)) {
+    return syncFallback;
+  }
 
+  lastNominatimRequestAt = now;
+  nominatimCooldownUntil = now + NOMINATIM_COOLDOWN_MS;
+  activeNominatimFetchCount += 1;
+
+  const fetchPromise = (async (): Promise<string> => {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId =
-      controller && typeof window !== 'undefined'
-        ? window.setTimeout(() => controller.abort(), NOMINATIM_TIMEOUT_MS)
+      controller !== null
+        ? globalThis.setTimeout(() => controller.abort(), NOMINATIM_TIMEOUT_MS)
         : null;
 
     try {
@@ -519,9 +507,11 @@ export const resolveStreetAddressAsync = async (lat: number, lng: number): Promi
       });
 
       if (!response.ok) {
-        negativeCacheTimestamps.set(key, Date.now());
+        const failedAt = Date.now();
+        negativeCacheTimestamps.set(key, failedAt);
+        negativeCacheTimestamps.set(roundedKey, failedAt);
         if (response.status === 429) {
-          lastNominatimRequestAt = Date.now() + NOMINATIM_MIN_INTERVAL_MS;
+          nominatimCooldownUntil = failedAt + NOMINATIM_RATE_LIMIT_BACKOFF_MS;
         }
         return syncFallback;
       }
@@ -542,24 +532,35 @@ export const resolveStreetAddressAsync = async (lat: number, lng: number): Promi
       const formatted = formatNominatimAddress(data, lat, lng);
       if (hasNominatimLocality && !isStaleOrGenericAddressForCoords(formatted, lat, lng)) {
         negativeCacheTimestamps.delete(key);
+        negativeCacheTimestamps.delete(roundedKey);
         writeToCaches(key, formatted);
       } else {
-        negativeCacheTimestamps.set(key, Date.now());
+        const failedAt = Date.now();
+        negativeCacheTimestamps.set(key, failedAt);
+        negativeCacheTimestamps.set(roundedKey, failedAt);
       }
       return formatted;
     } catch {
-      negativeCacheTimestamps.set(key, Date.now());
+      const failedAt = Date.now();
+      negativeCacheTimestamps.set(key, failedAt);
+      negativeCacheTimestamps.set(roundedKey, failedAt);
       return syncFallback;
     } finally {
-      if (timeoutId !== null && typeof window !== 'undefined') {
-        window.clearTimeout(timeoutId);
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+      activeNominatimFetchCount = Math.max(0, activeNominatimFetchCount - 1);
+      const finishedAt = Date.now();
+      lastNominatimRequestAt = finishedAt;
+      if (nominatimCooldownUntil < finishedAt + NOMINATIM_COOLDOWN_MS) {
+        nominatimCooldownUntil = finishedAt + NOMINATIM_COOLDOWN_MS;
       }
     }
-  }).finally(() => {
-    inFlightRequests.delete(key);
+  })().finally(() => {
+    inFlightRequests.delete(roundedKey);
   });
 
-  inFlightRequests.set(key, fetchPromise);
+  inFlightRequests.set(roundedKey, fetchPromise);
   return fetchPromise;
 };
 

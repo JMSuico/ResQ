@@ -26,15 +26,18 @@ import {
   RefreshCw,
   Clock,
   Wrench,
-  User
+  User,
+  Pencil
 } from 'lucide-react';
 import { getMyReports, submitReportFeedback, ReportItem } from '@/Endpoints/reportsApi';
 import {
   getRoleAnalyticsDashboard,
+  parseUtcTimestamp,
   toManilaParts,
   RoleAnalyticsDashboardDto
 } from '@/Endpoints/analyticsApi';
 import { ImageLightboxModal } from '@/Shared/ImageLightboxModal';
+import { EditReportModal } from '@/Shared/EditReportModal';
 import { AuthenticatedImage } from '@/Shared';
 import { SearchBar } from '@/Shared/SearchBar';
 import { TableCardToggle, useTableCardView } from '@/Shared/TableCardToggle';
@@ -161,6 +164,22 @@ const computeHeatmapFallbackFromReports = (list: ExtendedReportItem[]): number[]
   return matrix;
 };
 
+const isTerminalReportStatus = (report: Pick<ReportItem, 'status' | 'closedAt' | 'resolvedAt'>): boolean => {
+  const st = (report.status || '').trim().toLowerCase();
+  return (
+    st === 'closed' ||
+    st === 'resolved' ||
+    st === 'completed' ||
+    st === 'rejected' ||
+    st === 'declined' ||
+    Boolean(report.closedAt || report.resolvedAt)
+  );
+};
+
+const isPendingReportedStatus = (
+  report: Pick<ReportItem, 'status' | 'closedAt' | 'resolvedAt'>
+): boolean => (report.status || '').trim().toLowerCase() === 'reported' && !isTerminalReportStatus(report);
+
 export const MyReportsHistory: React.FC = () => {
   const { session } = useSession();
   const [reports, setReports] = useState<ExtendedReportItem[]>([]);
@@ -171,6 +190,7 @@ export const MyReportsHistory: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedFeedbackReport, setSelectedFeedbackReport] = useState<ExtendedReportItem | null>(null);
+  const [editingReport, setEditingReport] = useState<ReportItem | null>(null);
   const [feedbackRating, setFeedbackRating] = useState<number>(5);
   const [feedbackComment, setFeedbackComment] = useState<string>('');
   const [isSubmittingFeedback, setIsSubmittingFeedback] = useState<boolean>(false);
@@ -182,16 +202,21 @@ export const MyReportsHistory: React.FC = () => {
   const activeDistressIncidentId = useMemo(() => {
     try {
       const stored = localStorage.getItem('resqtrack_active_distress_incident_id');
-      if (stored) return stored;
+      if (stored) {
+        const matched = reports.find((r) => r.id === stored);
+        if (matched && !isTerminalReportStatus(matched)) {
+          return stored;
+        }
+        if (!matched && isLoadingReports) {
+          return stored;
+        }
+      }
     } catch {
       // Storage guard
     }
-    const activeOne = reports.find((r) => {
-      const st = (r.status || '').toLowerCase();
-      return st !== 'resolved' && st !== 'closed' && st !== 'rejected';
-    });
+    const activeOne = reports.find((r) => !isTerminalReportStatus(r));
     return activeOne?.id || null;
-  }, [reports]);
+  }, [reports, isLoadingReports]);
 
   useDistressBeacon({
     activeIncidentId: activeDistressIncidentId,
@@ -210,6 +235,17 @@ export const MyReportsHistory: React.FC = () => {
         ]);
 
         const safeList = Array.isArray(data) ? (data as ExtendedReportItem[]) : [];
+        try {
+          const storedDistressId = localStorage.getItem('resqtrack_active_distress_incident_id');
+          if (storedDistressId) {
+            const matchedDistress = safeList.find((r) => r && r.id === storedDistressId);
+            if (!matchedDistress || isTerminalReportStatus(matchedDistress)) {
+              localStorage.removeItem('resqtrack_active_distress_incident_id');
+            }
+          }
+        } catch {
+          // Storage guard
+        }
         const ownReports = safeList
           .filter((r) => {
             if (!r || !r.id) return false;
@@ -220,8 +256,10 @@ export const MyReportsHistory: React.FC = () => {
           })
           .map((r) => enrichReportWithAiCache(r));
         ownReports.sort((a, b) => {
-          const timeA = new Date(a.createdAt || a.submittedAt || 0).getTime();
-          const timeB = new Date(b.createdAt || b.submittedAt || 0).getTime();
+          const rawA = a.createdAt || a.submittedAt;
+          const rawB = b.createdAt || b.submittedAt;
+          const timeA = parseUtcTimestamp(rawA)?.getTime() ?? new Date(rawA || 0).getTime();
+          const timeB = parseUtcTimestamp(rawB)?.getTime() ?? new Date(rawB || 0).getTime();
           return timeB - timeA;
         });
         setReports(ownReports);
@@ -244,6 +282,20 @@ export const MyReportsHistory: React.FC = () => {
   useEffect(() => {
     void loadReports(false);
   }, [loadReports]);
+
+  useEffect(() => {
+    if (isLoadingReports) return;
+    try {
+      const stored = localStorage.getItem('resqtrack_active_distress_incident_id');
+      if (!stored) return;
+      const matched = reports.find((r) => r.id === stored);
+      if (!matched || isTerminalReportStatus(matched)) {
+        localStorage.removeItem('resqtrack_active_distress_incident_id');
+      }
+    } catch {
+      // Storage guard
+    }
+  }, [reports, isLoadingReports]);
 
   useReportEventBus(() => {
     void loadReports(false);
@@ -349,8 +401,14 @@ export const MyReportsHistory: React.FC = () => {
 
   const handleOpenFeedbackModal = (report: ExtendedReportItem) => {
     setFeedbackError(null);
-    setFeedbackRating(5);
-    setFeedbackComment('');
+    setFeedbackRating(
+      typeof report.feedbackRating === 'number' &&
+        report.feedbackRating >= 1 &&
+        report.feedbackRating <= 5
+        ? report.feedbackRating
+        : 5
+    );
+    setFeedbackComment(report.feedbackComment || '');
     setSelectedFeedbackReport(report);
   };
 
@@ -406,7 +464,7 @@ export const MyReportsHistory: React.FC = () => {
           </CivilianButton>
           <Link to="/civilian/report">
             <CivilianButton variant="danger" size="sm" className="min-h-[40px] text-sm">
-              + Reports Incident
+              + Report Incident
             </CivilianButton>
           </Link>
         </div>
@@ -664,7 +722,7 @@ export const MyReportsHistory: React.FC = () => {
           </p>
           <Link to="/civilian/report" className="mt-2">
             <CivilianButton variant="danger" size="sm" className="text-sm">
-              Submit Reports Incident
+              Submit Report Incident
             </CivilianButton>
           </Link>
         </div>
@@ -712,6 +770,18 @@ export const MyReportsHistory: React.FC = () => {
                           ? 'Non-Incident'
                           : r.category || 'VehicularAccident'}
                       </span>
+                      {(r.editCount ?? 0) > 0 && (
+                        <span
+                          title={
+                            r.lastEditedAtUtc
+                              ? `Edited ${formatRelativeTime(r.lastEditedAtUtc)}`
+                              : 'Edited'
+                          }
+                          className="px-2 py-0.5 rounded-md bg-[#E9D9D0] border border-[#670626]/20 text-[11px] font-mono font-bold text-[#670626]"
+                        >
+                          Edited
+                        </span>
+                      )}
                     </div>
 
                     <h2 className="text-lg font-black text-[#670626] mt-1">{r.title}</h2>
@@ -755,6 +825,17 @@ export const MyReportsHistory: React.FC = () => {
                           <strong>{r.allocatedUnitCode}</strong>
                         </span>
                       )}
+
+                    {isPendingReportedStatus(r) && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingReport(r)}
+                        className="mt-1 px-3 py-1 rounded-lg bg-[#E9D9D0] hover:bg-[#670626] text-[#670626] hover:text-[#F7F1EA] border border-[#670626]/25 text-xs font-mono font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Edit Report</span>
+                      </button>
+                    )}
 
                     {normalizedStatus === 'Done' && (
                       <button
@@ -1017,9 +1098,16 @@ export const MyReportsHistory: React.FC = () => {
                         #{r.referenceCode}
                       </td>
                       <td className="p-4 max-w-xs">
-                        <span className="font-sans font-bold text-[#670626] block truncate">
-                          {r.title}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-sans font-bold text-[#670626] truncate">
+                            {r.title}
+                          </span>
+                          {(r.editCount ?? 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#E9D9D0] border border-[#670626]/20 text-[10px] font-mono font-bold text-[#670626] shrink-0">
+                              Edited
+                            </span>
+                          )}
+                        </div>
                         <span className="text-xs text-[#A83B4D] truncate block">
                           {resolvedStreet}
                         </span>
@@ -1053,6 +1141,16 @@ export const MyReportsHistory: React.FC = () => {
                       </td>
                       <td className="p-4 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-2">
+                          {isPendingReportedStatus(r) && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingReport(r)}
+                              className="px-3 py-1.5 rounded-lg bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] hover:bg-[#670626] hover:text-[#F7F1EA] text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Edit Report</span>
+                            </button>
+                          )}
                           {r.imageUrl && (
                             <button
                               type="button"
@@ -1062,7 +1160,18 @@ export const MyReportsHistory: React.FC = () => {
                               Photo
                             </button>
                           )}
-                          {normalizedStatus === 'Done' && (
+                          {isPendingReportedStatus(r) && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingReport(r)}
+                        className="mt-1 px-3 py-1 rounded-lg bg-[#E9D9D0] hover:bg-[#670626] text-[#670626] hover:text-[#F7F1EA] border border-[#670626]/25 text-xs font-mono font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Edit Report</span>
+                      </button>
+                    )}
+
+                    {normalizedStatus === 'Done' && (
                             <button
                               type="button"
                               onClick={() => handleOpenFeedbackModal(r)}
@@ -1103,7 +1212,7 @@ export const MyReportsHistory: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-2">
-              <label className="text-sm font-bold text-[#670626]">Rating</label>
+              <span className="text-sm font-bold text-[#670626]">Rating</span>
               <div className="flex items-center gap-2">
                 {[1, 2, 3, 4, 5].map((star) => (
                   <button
@@ -1129,10 +1238,12 @@ export const MyReportsHistory: React.FC = () => {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-bold text-[#670626]">
+              <label htmlFor="report-feedback-comments" className="text-sm font-bold text-[#670626]">
                 Comments <span className="text-[#A83B4D] font-normal">(Optional)</span>
               </label>
               <textarea
+                id="report-feedback-comments"
+                name="report-feedback-comments"
                 value={feedbackComment}
                 onChange={(e) => setFeedbackComment(e.target.value)}
                 rows={3}
@@ -1179,6 +1290,22 @@ export const MyReportsHistory: React.FC = () => {
         imageUrl={lightboxImageUrl}
         onClose={() => setLightboxImageUrl(null)}
         title="Incident Evidence"
+      />
+
+      {/* Edit Pending Report Modal */}
+      <EditReportModal
+        isOpen={Boolean(editingReport)}
+        onClose={() => setEditingReport(null)}
+        report={editingReport}
+        onSaved={(updated: ReportItem) => {
+          const enriched = enrichReportWithAiCache(updated as ExtendedReportItem);
+          setReports((prev) =>
+            prev.map((item) => (item.id === enriched.id ? { ...item, ...enriched } : item))
+          );
+          setEditingReport(null);
+          setFeedbackSuccessToast(`Report #${updated.referenceCode} updated.`);
+          window.setTimeout(() => setFeedbackSuccessToast(null), 5000);
+        }}
       />
     </div>
   );

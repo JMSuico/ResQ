@@ -181,10 +181,12 @@ export const BackupOptionsModal: FC<BackupOptionsModalProps> = ({
 
         {/* Optional Situational Note */}
         <div>
-          <label className="block text-sm font-bold text-[#670626] mb-1">
+          <label htmlFor="backup-tactical-note" className="block text-sm font-bold text-[#670626] mb-1">
             Note (Optional)
           </label>
           <input
+            id="backup-tactical-note"
+            name="tacticalNote"
             type="text"
             value={tacticalNote}
             onChange={(e) => setTacticalNote(e.target.value)}
@@ -305,10 +307,12 @@ export const BackupOptionsModal: FC<BackupOptionsModalProps> = ({
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5 pt-2 border-t border-[#D8C1B5]">
               <div className="flex-1 space-y-1">
-                <label className="block text-xs font-mono font-bold text-[#670626]">
+                <label htmlFor="backup-dispatch-channel" className="block text-xs font-mono font-bold text-[#670626]">
                   Radio / Digital Dispatch Channel
                 </label>
                 <input
+                  id="backup-dispatch-channel"
+                  name="dispatchChannel"
                   type="text"
                   value={dispatchChannel}
                   onChange={(e) => setDispatchChannel(e.target.value)}

@@ -9,6 +9,7 @@ using Backend.Features.Api.Middleware;
 using Backend.Features.Data;
 using Backend.Features.Data.Enums;
 using Backend.Features.Data.Models;
+using Backend.Features.Services.Implementations;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -114,7 +115,7 @@ public class BackendTelemetryAndHealthTests
         await db.SaveChangesAsync();
 
         var controller = new HealthController();
-        IActionResult result = await controller.CheckDeepHealth(db, CancellationToken.None);
+        IActionResult result = await controller.CheckDeepHealth(new HealthProbeService(db), CancellationToken.None);
 
         var ok = Assert.IsType<OkObjectResult>(result);
         Assert.Equal(StatusCodes.Status200OK, ok.StatusCode);
@@ -136,7 +137,7 @@ public class BackendTelemetryAndHealthTests
         await db.DisposeAsync();
 
         var controller = new HealthController();
-        IActionResult result = await controller.CheckDeepHealth(db, CancellationToken.None);
+        IActionResult result = await controller.CheckDeepHealth(new HealthProbeService(db), CancellationToken.None);
 
         var obj = Assert.IsType<ObjectResult>(result);
         Assert.Equal(StatusCodes.Status503ServiceUnavailable, obj.StatusCode);

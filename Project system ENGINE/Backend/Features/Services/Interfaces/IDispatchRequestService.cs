@@ -3,12 +3,18 @@
 // Universal lambda expressions (=>). Zero emojis.
 
 using Backend.Features.Api.DTOs;
+using Backend.Features.Data.Enums;
 
 namespace Backend.Features.Services.Interfaces;
 
 public interface IDispatchRequestService
 {
     Task<List<DispatchRequestResponse>> GetAllAsync(CancellationToken ct = default);
+    async Task<List<DispatchRequestResponse>> GetVisibleForCallerAsync(
+        UserRole callerRole,
+        string? callerUnit,
+        CancellationToken ct = default) =>
+        await GetAllAsync(ct);
     async Task<DispatchRequestResponse?> GetByIdOrCodeAsync(string idOrCode, CancellationToken ct = default)
     {
         string trimmed = (idOrCode ?? string.Empty).Trim();

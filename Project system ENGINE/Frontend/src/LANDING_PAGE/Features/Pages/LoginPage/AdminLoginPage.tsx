@@ -16,6 +16,11 @@ export const AdminLoginPage: FC = () => {
   const { isMobile } = useFluidResposiveness();
   const navigate = useNavigate();
   const location = useLocation();
+  const currentProtocol =
+    typeof window !== 'undefined' && window.location.protocol ? window.location.protocol : 'http:';
+  const currentHost =
+    typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+  const responderGatewayHref = `${currentProtocol}//${currentHost}:1997/login`;
 
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
@@ -287,7 +292,7 @@ export const AdminLoginPage: FC = () => {
             {/* Port 1997 Redirect Link if Responder/Civilian */}
             <div className="font-mono text-xs sm:text-sm text-center text-[#7D2B3D] border border-[#D5BEB3] bg-[#EFE4DD] py-2.5 px-3 rounded-xl">
               <a
-                href="http://127.0.0.1:1997/login"
+                href={responderGatewayHref}
                 className="text-[#670626] hover:text-[#A83B4D] underline font-bold tracking-wide"
               >
                 Port 1997 Gateway -&gt;

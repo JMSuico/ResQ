@@ -44,6 +44,14 @@ public class TriageService(
         var report = await reportRepo.GetByIdAsync(reportId, ct);
         if (report == null) return (false, "Report not found.");
 
+        if (ReportRepository.IsWarningRecord(report.ReferenceCode) ||
+            (string.Equals(report.PointerIconType?.Trim(), "non-incident", StringComparison.OrdinalIgnoreCase) &&
+             report.Status == ReportStatus.Rejected))
+        {
+            return (false, "Non-incident warning reports cannot be verified or reopened.");
+        }
+
+        ReportStatus previousStatus = report.Status;
         DateTime utcNow = DateTime.UtcNow;
         report.Status = request.Status;
         if (request.Status == ReportStatus.Verified)
@@ -62,7 +70,15 @@ public class TriageService(
                 ? request.AdminNote.Trim()
                 : $"{report.Note} | Note: {request.AdminNote.Trim()}";
 
+        if (previousStatus is ReportStatus.Closed or ReportStatus.Resolved &&
+            request.Status is not (ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected))
+        {
+            report.ClosedAt = null;
+            report.ResolvedAt = null;
+        }
+
         var unitsToRelease = new HashSet<Guid>();
+        var updatedDispatches = new List<DispatchRequestRecord>();
         if (request.Status is ReportStatus.Responded or ReportStatus.Resolved or ReportStatus.Closed or ReportStatus.Rejected)
         {
             if (request.Status != ReportStatus.Rejected)
@@ -89,6 +105,7 @@ public class TriageService(
                             dispatch.Status = request.Status == ReportStatus.Rejected ? "CANCELLED" : "CLOSED";
                             dispatch.UpdatedAtUtc = utcNow;
                             anyDispatchUpdated = true;
+                            updatedDispatches.Add(dispatch);
                         }
 
                         if (dispatch.AllocatedUnitId.HasValue && dispatch.AllocatedUnitId.Value != Guid.Empty)
@@ -103,12 +120,17 @@ public class TriageService(
 
         await reportRepo.UpdateAsync(report, ct);
 
+        var releasedUnits = new List<DutyUnit>();
         foreach (Guid unitId in unitsToRelease)
         {
             bool activeElsewhere = db is not null &&
                 await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, unitId, report.Id, ct);
             if (!activeElsewhere)
-                await unitRepo.UpdateStatusAsync(unitId, DutyStatus.OnDuty, ct);
+            {
+                DutyUnit? released = await ReleaseDutyUnitIfDispatchedAsync(unitId, ct);
+                if (released is not null)
+                    releasedUnits.Add(released);
+            }
         }
 
         await ResetAlertReadStatesAsync(reportId, ct);
@@ -126,6 +148,7 @@ public class TriageService(
         }
 
         await PublishReportUpdatedAsync(report, ct: ct);
+        await PublishTacticalChangesAsync(releasedUnits, updatedDispatches, ct);
         return (true, null);
     }
 
@@ -169,10 +192,31 @@ public class TriageService(
     }
 
     public Task<(bool Success, string? Error)> AllocateUnitAsync(Guid reportId, Guid adminId, Guid unitId, CancellationToken ct = default) =>
-        AllocateUnitsCoreAsync(reportId, adminId, [unitId], append: false, singleUnitLegacyMode: true, ct);
+        AllocateUnitsCoreAsync(reportId, adminId, [unitId], append: false, singleUnitLegacyMode: true, unitResponderCounts: null, ct);
+
+    public Task<(bool Success, string? Error)> AllocateUnitWithHeadcountAsync(Guid reportId, Guid adminId, Guid unitId, int? requestedResponderCount, CancellationToken ct = default) =>
+        AllocateUnitsCoreAsync(
+            reportId,
+            adminId,
+            [unitId],
+            append: false,
+            singleUnitLegacyMode: true,
+            unitResponderCounts: requestedResponderCount.HasValue && unitId != Guid.Empty
+                ? new Dictionary<Guid, int> { [unitId] = requestedResponderCount.Value }
+                : null,
+            ct);
 
     public Task<(bool Success, string? Error)> AllocateUnitsAsync(Guid reportId, Guid adminId, IReadOnlyList<Guid> unitIds, bool append = true, CancellationToken ct = default) =>
-        AllocateUnitsCoreAsync(reportId, adminId, unitIds, append, singleUnitLegacyMode: false, ct);
+        AllocateUnitsCoreAsync(reportId, adminId, unitIds, append, singleUnitLegacyMode: false, unitResponderCounts: null, ct);
+
+    public Task<(bool Success, string? Error)> AllocateUnitsWithHeadcountAsync(
+        Guid reportId,
+        Guid adminId,
+        IReadOnlyList<Guid> unitIds,
+        bool append = true,
+        IReadOnlyDictionary<Guid, int>? unitResponderCounts = null,
+        CancellationToken ct = default) =>
+        AllocateUnitsCoreAsync(reportId, adminId, unitIds, append, singleUnitLegacyMode: false, unitResponderCounts, ct);
 
     private async Task<(bool Success, string? Error)> AllocateUnitsCoreAsync(
         Guid reportId,
@@ -180,6 +224,7 @@ public class TriageService(
         IReadOnlyList<Guid> unitIds,
         bool append,
         bool singleUnitLegacyMode,
+        IReadOnlyDictionary<Guid, int>? unitResponderCounts,
         CancellationToken ct)
     {
         if (unitIds is null || unitIds.Count == 0)
@@ -200,6 +245,7 @@ public class TriageService(
         List<DutyUnit>? cachedUnits = null;
         var resolvedUnits = new List<DutyUnit>();
         var seenResolvedUnitIds = new HashSet<Guid>();
+        var resolvedCountsByUnitId = new Dictionary<Guid, int>();
         foreach (Guid inputId in distinctInputIds)
         {
             var (unit, resolveError, isNotFound, updatedCache) = await TryResolveDeployableUnitAsync(inputId, cachedUnits, ct);
@@ -208,6 +254,18 @@ public class TriageService(
             {
                 if (isNotFound) throw new KeyNotFoundException(resolveError ?? "Duty unit not found.");
                 throw new InvalidOperationException(resolveError ?? "Duty unit is currently OffDuty.");
+            }
+
+            if (unitResponderCounts is not null)
+            {
+                if (unitResponderCounts.TryGetValue(unit.Id, out int countByUnitId) && countByUnitId > 0)
+                {
+                    resolvedCountsByUnitId[unit.Id] = Math.Clamp(countByUnitId, 1, 50);
+                }
+                else if (unitResponderCounts.TryGetValue(inputId, out int countByInputId) && countByInputId > 0)
+                {
+                    resolvedCountsByUnitId[unit.Id] = Math.Clamp(countByInputId, 1, 50);
+                }
             }
 
             if (seenResolvedUnitIds.Add(unit.Id))
@@ -222,9 +280,19 @@ public class TriageService(
         DateTime utcNow = DateTime.UtcNow;
         string adminName = await ResolveAdminDisplayNameAsync(adminId, ct);
 
+        await using IDbContextTransaction? tx = db is not null && db.Database.IsRelational()
+            ? await db.Database.BeginTransactionAsync(ct)
+            : null;
+
+        var changedUnits = new List<DutyUnit>();
+        var changedDispatches = new List<DispatchRequestRecord>();
+
         foreach (DutyUnit unit in resolvedUnits)
         {
             await unitRepo.UpdateStatusAsync(unit.Id, DutyStatus.Dispatched, ct);
+            unit.Status = DutyStatus.Dispatched;
+            unit.UpdatedAt = utcNow;
+            changedUnits.Add(unit);
         }
 
         List<DispatchRequestRecord> reportDispatches = db is not null
@@ -234,24 +302,39 @@ public class TriageService(
         if (!effectiveAppend)
         {
             DutyUnit primaryUnit = resolvedUnits[0];
+            var unitsToRelease = new HashSet<Guid>();
             if (previousUnitId.HasValue && previousUnitId.Value != primaryUnit.Id)
             {
-                if (db is not null)
-                {
-                    foreach (DispatchRequestRecord existing in reportDispatches.Where(d =>
-                        d.AllocatedUnitId == previousUnitId.Value &&
-                        !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status)))
-                    {
-                        existing.Status = "CANCELLED";
-                        existing.RespondedByName = Truncate(adminName, 150);
-                        existing.UpdatedAtUtc = utcNow;
-                    }
-                }
+                unitsToRelease.Add(previousUnitId.Value);
+            }
 
+            if (db is not null)
+            {
+                foreach (DispatchRequestRecord existing in reportDispatches.Where(d =>
+                    !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status) &&
+                    (singleUnitLegacyMode
+                        ? d.AllocatedUnitId != primaryUnit.Id
+                        : (previousUnitId.HasValue && previousUnitId.Value != primaryUnit.Id && d.AllocatedUnitId == previousUnitId.Value))))
+                {
+                    existing.Status = "CANCELLED";
+                    existing.RespondedByName = Truncate(adminName, 150);
+                    existing.UpdatedAtUtc = utcNow;
+                    changedDispatches.Add(existing);
+                    if (existing.AllocatedUnitId is { } priorUnitId && priorUnitId != Guid.Empty && priorUnitId != primaryUnit.Id)
+                        unitsToRelease.Add(priorUnitId);
+                }
+            }
+
+            foreach (Guid releaseUnitId in unitsToRelease)
+            {
                 bool activeElsewhere = db is not null &&
-                    await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, previousUnitId.Value, report.Id, ct);
+                    await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, releaseUnitId, report.Id, ct);
                 if (!activeElsewhere)
-                    await unitRepo.UpdateStatusAsync(previousUnitId.Value, DutyStatus.OnDuty, ct);
+                {
+                    DutyUnit? released = await ReleaseDutyUnitIfDispatchedAsync(releaseUnitId, ct);
+                    if (released is not null)
+                        changedUnits.Add(released);
+                }
             }
 
             report.AllocatedUnitId = primaryUnit.Id;
@@ -284,20 +367,30 @@ public class TriageService(
                     DispatchRequestRecord legacyAnchorRecord = CreateAdminOrderDispatchRecord(report, previousUnit, adminId, adminName, utcNow);
                     await db.DispatchRequests.AddAsync(legacyAnchorRecord, ct);
                     reportDispatches.Add(legacyAnchorRecord);
+                    changedDispatches.Add(legacyAnchorRecord);
                 }
             }
 
             foreach (DutyUnit unit in resolvedUnits)
             {
-                bool alreadyActive = reportDispatches.Any(d =>
+                int desiredCount = ResolveResponderCount(resolvedCountsByUnitId, unit.Id);
+                DispatchRequestRecord? activeDispatch = reportDispatches.FirstOrDefault(d =>
                     d.AllocatedUnitId == unit.Id &&
                     !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status));
 
-                if (!alreadyActive)
+                if (activeDispatch is null)
                 {
-                    DispatchRequestRecord newRecord = CreateAdminOrderDispatchRecord(report, unit, adminId, adminName, utcNow);
+                    DispatchRequestRecord newRecord = CreateAdminOrderDispatchRecord(report, unit, adminId, adminName, utcNow, desiredCount);
                     await db.DispatchRequests.AddAsync(newRecord, ct);
                     reportDispatches.Add(newRecord);
+                    changedDispatches.Add(newRecord);
+                }
+                else if (resolvedCountsByUnitId.TryGetValue(unit.Id, out int updatedCount) &&
+                         activeDispatch.RequestedResponderCount != updatedCount)
+                {
+                    activeDispatch.RequestedResponderCount = updatedCount;
+                    activeDispatch.UpdatedAtUtc = utcNow;
+                    changedDispatches.Add(activeDispatch);
                 }
             }
 
@@ -362,15 +455,21 @@ public class TriageService(
         await reportRepo.UpdateAsync(report, ct);
         await ResetAlertReadStatesAsync(reportId, ct);
 
+        int primaryCount = ResolveResponderCount(resolvedCountsByUnitId, resolvedUnits[0].Id);
         string auditAction = singleUnitLegacyMode || (!effectiveAppend && resolvedUnits.Count == 1)
             ? "UNIT_ALLOCATED"
             : "UNITS_ALLOCATED";
         string auditPayload = singleUnitLegacyMode
-            ? $"ReportId: {reportId}, AllocatedTo: {resolvedUnits[0].UnitCode} ({resolvedUnits[0].Agency}), AdminId: {adminId}"
-            : $"ReportId: {reportId}, Append: {effectiveAppend}, AllocatedUnits: {string.Join(", ", resolvedUnits.Select(u => $"{u.UnitCode} ({u.Agency})"))}, AdminId: {adminId}";
+            ? $"ReportId: {reportId}, AllocatedTo: {resolvedUnits[0].UnitCode} ({resolvedUnits[0].Agency}, Responders: {primaryCount}), AdminId: {adminId}"
+            : $"ReportId: {reportId}, Append: {effectiveAppend}, AllocatedUnits: {string.Join(", ", resolvedUnits.Select(u => $"{u.UnitCode} ({u.Agency}, Responders: {ResolveResponderCount(resolvedCountsByUnitId, u.Id)})"))}, AdminId: {adminId}";
 
         await AppendAuditLogAsync(adminId, auditAction, auditPayload, ct);
+
+        if (tx is not null)
+            await tx.CommitAsync(ct);
+
         await PublishReportUpdatedAsync(report, ct: ct);
+        await PublishTacticalChangesAsync(changedUnits, changedDispatches, ct);
 
         return (true, null);
     }
@@ -467,19 +566,28 @@ public class TriageService(
         List<Guid> addedUnitIds = unitsToAdd.Select(u => u.Id).ToList();
         string adminName = await ResolveAdminDisplayNameAsync(adminId, ct);
         var releasedToOnDutyUnitIds = new List<Guid>();
+        var changedUnits = new List<DutyUnit>();
+        var changedDispatches = new List<DispatchRequestRecord>();
+
+        bool needsLegacyAnchorForCountUpdate = report.AllocatedUnitId.HasValue &&
+            request.UnitResponderCounts is not null &&
+            request.UnitResponderCounts.TryGetValue(report.AllocatedUnitId.Value, out int legacyRequestedCount) &&
+            legacyRequestedCount > 0;
 
         if (db is not null &&
             hasLegacyPrimaryWithoutRecord &&
             report.AllocatedUnitId.HasValue &&
             !cancelledUnitIds.Contains(report.AllocatedUnitId.Value) &&
-            unitsToAdd.Count > 0)
+            (unitsToAdd.Count > 0 || needsLegacyAnchorForCountUpdate))
         {
             DutyUnit? legacyPrimaryUnit = await unitRepo.GetByIdAsync(report.AllocatedUnitId.Value, ct);
             if (legacyPrimaryUnit is not null)
             {
-                DispatchRequestRecord legacyAnchorRecord = CreateAdminOrderDispatchRecord(report, legacyPrimaryUnit, adminId, adminName, utcNow);
+                int legacyCount = ResolveResponderCount(request.UnitResponderCounts, legacyPrimaryUnit.Id);
+                DispatchRequestRecord legacyAnchorRecord = CreateAdminOrderDispatchRecord(report, legacyPrimaryUnit, adminId, adminName, utcNow, legacyCount);
                 await db.DispatchRequests.AddAsync(legacyAnchorRecord, ct);
                 allReportDispatches.Add(legacyAnchorRecord);
+                changedDispatches.Add(legacyAnchorRecord);
             }
         }
 
@@ -494,6 +602,7 @@ public class TriageService(
                     record.Status = "CANCELLED";
                     record.RespondedByName = Truncate(adminName, 150);
                     record.UpdatedAtUtc = utcNow;
+                    changedDispatches.Add(record);
                 }
             }
 
@@ -501,8 +610,12 @@ public class TriageService(
                 await DispatchAllocationHelper.IsUnitActiveElsewhereAsync(db, cancelledId, report.Id, ct);
             if (!activeElsewhere)
             {
-                await unitRepo.UpdateStatusAsync(cancelledId, DutyStatus.OnDuty, ct);
-                releasedToOnDutyUnitIds.Add(cancelledId);
+                DutyUnit? released = await ReleaseDutyUnitIfDispatchedAsync(cancelledId, ct);
+                if (released is not null)
+                {
+                    releasedToOnDutyUnitIds.Add(cancelledId);
+                    changedUnits.Add(released);
+                }
             }
 
             if (report.AllocatedUnitId == cancelledId)
@@ -516,6 +629,9 @@ public class TriageService(
         foreach (DutyUnit addedUnit in unitsToAdd)
         {
             await unitRepo.UpdateStatusAsync(addedUnit.Id, DutyStatus.Dispatched, ct);
+            addedUnit.Status = DutyStatus.Dispatched;
+            addedUnit.UpdatedAt = utcNow;
+            changedUnits.Add(addedUnit);
             if (db is not null)
             {
                 bool alreadyActive = allReportDispatches.Any(d =>
@@ -523,9 +639,33 @@ public class TriageService(
                     !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status));
                 if (!alreadyActive)
                 {
-                    DispatchRequestRecord addedRecord = CreateAdminOrderDispatchRecord(report, addedUnit, adminId, adminName, utcNow);
+                    int addedCount = ResolveResponderCount(request.UnitResponderCounts, addedUnit.Id);
+                    DispatchRequestRecord addedRecord = CreateAdminOrderDispatchRecord(report, addedUnit, adminId, adminName, utcNow, addedCount);
                     await db.DispatchRequests.AddAsync(addedRecord, ct);
                     allReportDispatches.Add(addedRecord);
+                    changedDispatches.Add(addedRecord);
+                }
+            }
+        }
+
+        if (db is not null && request.UnitResponderCounts is { Count: > 0 })
+        {
+            foreach (DispatchRequestRecord activeDispatch in allReportDispatches.Where(d =>
+                !DispatchAllocationHelper.IsTerminalDispatchStatus(d.Status) &&
+                d.AllocatedUnitId.HasValue &&
+                d.AllocatedUnitId.Value != Guid.Empty &&
+                !cancelledUnitIds.Contains(d.AllocatedUnitId.Value)))
+            {
+                Guid activeUnitId = activeDispatch.AllocatedUnitId!.Value;
+                if (request.UnitResponderCounts.TryGetValue(activeUnitId, out int rawCount) && rawCount > 0)
+                {
+                    int clampedCount = Math.Clamp(rawCount, 1, 50);
+                    if (activeDispatch.RequestedResponderCount != clampedCount)
+                    {
+                        activeDispatch.RequestedResponderCount = clampedCount;
+                        activeDispatch.UpdatedAtUtc = utcNow;
+                        changedDispatches.Add(activeDispatch);
+                    }
                 }
             }
         }
@@ -535,7 +675,7 @@ public class TriageService(
 
         List<DispatchedUnitSummaryDto> activeUnits = db is not null
             ? await DispatchAllocationHelper.LoadActiveDispatchedUnitsForReportAsync(db, report, ct)
-            : await BuildFallbackActiveUnitsAsync(report, unitsToAdd, utcNow, ct);
+            : await BuildFallbackActiveUnitsAsync(report, unitsToAdd, utcNow, request.UnitResponderCounts, ct);
 
         if (activeUnits.Count > 0)
         {
@@ -580,10 +720,13 @@ public class TriageService(
         await ResetAlertReadStatesAsync(reportId, ct);
 
         string sanitizedReason = InputSanitizer.Sanitize(request.Reason);
+        string headcountSummary = activeUnits.Count > 0
+            ? string.Join(", ", activeUnits.Select(u => $"{u.UnitCode}:{u.RequestedResponderCount}"))
+            : "None";
         await AppendAuditLogAsync(
             adminId,
             "DEPLOY_MODIFIED",
-            $"ReportId: {reportId}, Added: {addedUnitIds.Count}, Cancelled: {cancelledUnitIds.Count}, Released: {releasedToOnDutyUnitIds.Count}, Remaining: {activeUnits.Count}, Reason: {(string.IsNullOrWhiteSpace(sanitizedReason) ? "None" : sanitizedReason)}, AdminId: {adminId}",
+            $"ReportId: {reportId}, Added: {addedUnitIds.Count}, Cancelled: {cancelledUnitIds.Count}, Released: {releasedToOnDutyUnitIds.Count}, Remaining: {activeUnits.Count}, Headcounts: [{headcountSummary}], Reason: {(string.IsNullOrWhiteSpace(sanitizedReason) ? "None" : sanitizedReason)}, AdminId: {adminId}",
             ct);
 
         if (tx is not null)
@@ -591,6 +734,7 @@ public class TriageService(
 
         ReportResponse reportResponse = ReportService.MapToResponse(report, dispatchedUnits: activeUnits);
         await PublishReportUpdatedAsync(report, activeUnits, ct);
+        await PublishTacticalChangesAsync(changedUnits, changedDispatches, ct);
         string summaryMessage = activeUnits.Count == 0
             ? "All unit deployments cancelled for this incident."
             : $"Deployment updated ({activeUnits.Count} active unit(s), {addedUnitIds.Count} added, {cancelledUnitIds.Count} cancelled).";
@@ -609,6 +753,9 @@ public class TriageService(
     {
         var report = await reportRepo.GetByIdAsync(reportId, ct);
         if (report == null) return (false, "Report not found.");
+
+        if (report.Status is ReportStatus.Closed or ReportStatus.Resolved or ReportStatus.Rejected)
+            throw new InvalidOperationException($"Cannot update severity of a report that is already {report.Status}.");
 
         report.Severity = severity;
         await reportRepo.UpdateAsync(report, ct);
@@ -639,6 +786,81 @@ public class TriageService(
             ReportService.MapToResponse(report, dispatchedUnits: activeUnits),
             ct);
     }
+
+    private async Task<DutyUnit?> ReleaseDutyUnitIfDispatchedAsync(Guid unitId, CancellationToken ct)
+    {
+        DutyUnit? unit = await unitRepo.GetByIdAsync(unitId, ct);
+        if (unit is null || unit.Status != DutyStatus.Dispatched)
+            return null;
+
+        await unitRepo.UpdateStatusAsync(unitId, DutyStatus.OnDuty, ct);
+        unit.Status = DutyStatus.OnDuty;
+        unit.UpdatedAt = DateTime.UtcNow;
+        return unit;
+    }
+
+    private async Task PublishTacticalChangesAsync(
+        IEnumerable<DutyUnit> updatedUnits,
+        IEnumerable<DispatchRequestRecord> updatedDispatches,
+        CancellationToken ct)
+    {
+        if (realtimePublisher is null)
+            return;
+
+        foreach (DutyUnit unit in updatedUnits.GroupBy(u => u.Id).Select(g => g.Last()))
+        {
+            await realtimePublisher.PublishDutyUnitStatusChangedAsync(MapDutyUnitToResponse(unit), ct);
+        }
+
+        foreach (DispatchRequestRecord dispatch in updatedDispatches.GroupBy(d => d.Id).Select(g => g.Last()))
+        {
+            await realtimePublisher.PublishDispatchOrderChangedAsync(MapDispatchToResponse(dispatch), ct);
+        }
+    }
+
+    private static DutyUnitResponse MapDutyUnitToResponse(DutyUnit unit) =>
+        new(
+            unit.Id,
+            unit.UnitCode,
+            unit.UnitName,
+            unit.Agency,
+            unit.CommanderName,
+            unit.Status,
+            unit.BaseLatitude,
+            unit.BaseLongitude,
+            unit.ContactHotline,
+            unit.ActivePersonnelCount,
+            unit.ShiftSchedule,
+            unit.UpdatedAt);
+
+    private static DispatchRequestResponse MapDispatchToResponse(DispatchRequestRecord d) =>
+        new(
+            d.Id,
+            d.RequestCode,
+            d.Direction,
+            d.TargetUnit,
+            d.OriginUnit,
+            d.Title,
+            d.Description,
+            d.Severity,
+            d.Status,
+            d.LocationLabel,
+            d.Latitude,
+            d.Longitude,
+            d.IpAddress,
+            d.RequestedByUserId,
+            d.RequestedByName,
+            d.RespondedByName,
+            d.CreatedAtUtc,
+            d.UpdatedAtUtc,
+            d.IncidentId,
+            d.Category,
+            d.EvidenceUrl,
+            d.AllocatedUnitId,
+            d.DeclineReason,
+            d.DeclinedAtUtc,
+            d.IsAutoDeclined,
+            d.RequestedResponderCount > 0 ? d.RequestedResponderCount : 1);
 
     private async Task<(DutyUnit? Unit, string? Error, bool IsNotFound, List<DutyUnit>? CachedUnits)> TryResolveDeployableUnitAsync(
         Guid unitId,
@@ -734,6 +956,7 @@ public class TriageService(
         Report report,
         IReadOnlyList<DutyUnit> addedUnits,
         DateTime utcNow,
+        IReadOnlyDictionary<Guid, int>? unitResponderCounts,
         CancellationToken ct)
     {
         var result = new List<DispatchedUnitSummaryDto>();
@@ -752,7 +975,8 @@ public class TriageService(
                     DispatchRequestCode: null,
                     DispatchStatus: "TO BE DEPLOYED",
                     IsPrimary: true,
-                    DispatchedAtUtc: report.VerifiedAt ?? utcNow));
+                    DispatchedAtUtc: report.VerifiedAt ?? utcNow,
+                    RequestedResponderCount: ResolveResponderCount(unitResponderCounts, primary.Id)));
             }
         }
 
@@ -771,26 +995,37 @@ public class TriageService(
                 DispatchRequestCode: null,
                 DispatchStatus: "TO BE DEPLOYED",
                 IsPrimary: result.Count == 0,
-                DispatchedAtUtc: utcNow));
+                DispatchedAtUtc: utcNow,
+                RequestedResponderCount: ResolveResponderCount(unitResponderCounts, added.Id)));
         }
 
         return result;
     }
+
+    private static int ResolveResponderCount(IReadOnlyDictionary<Guid, int>? unitResponderCounts, Guid unitId) =>
+        unitResponderCounts is not null &&
+        unitResponderCounts.TryGetValue(unitId, out int count) &&
+        count > 0
+            ? Math.Clamp(count, 1, 50)
+            : 1;
 
     private static DispatchRequestRecord CreateAdminOrderDispatchRecord(
         Report report,
         DutyUnit unit,
         Guid adminId,
         string adminName,
-        DateTime utcNow) =>
-        new()
+        DateTime utcNow,
+        int requestedResponderCount = 1)
+    {
+        int clampedCount = Math.Clamp(requestedResponderCount, 1, 50);
+        return new()
         {
             RequestCode = $"DSP-{utcNow:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}",
             Direction = "ADMIN_ORDER",
             TargetUnit = DispatchAllocationHelper.NormalizeCanonicalAgency(unit.Agency),
             OriginUnit = "LDRRMO",
             Title = Truncate(string.IsNullOrWhiteSpace(report.Title) ? "Emergency Dispatch Order" : report.Title, 200),
-            Description = Truncate($"Command dispatched {unit.UnitCode} ({unit.UnitName}).", 2000),
+            Description = Truncate($"Command dispatched {unit.UnitCode} ({unit.UnitName}) - {clampedCount} responder(s).", 2000),
             Severity = Truncate(report.Severity.ToString(), 32),
             Status = "TO BE DEPLOYED",
             LocationLabel = Truncate(
@@ -812,9 +1047,11 @@ public class TriageService(
                 ? $"/api/reports/{report.Id}/image"
                 : null,
             AllocatedUnitId = unit.Id,
+            RequestedResponderCount = clampedCount,
             CreatedAtUtc = utcNow,
             UpdatedAtUtc = utcNow
         };
+    }
 
     private static ResponderAgencyMask MapUnitAgencyMask(ResponderUnitType agency)
     {

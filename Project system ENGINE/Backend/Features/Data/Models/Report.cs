@@ -141,4 +141,8 @@ public class Report
     public DateTime? InvestigationStatusUpdatedAt { get; set; }
 
     public Guid? ClientRequestId { get; set; }
+
+    public DateTime? LastEditedAtUtc { get; set; }
+
+    public int EditCount { get; set; } = 0;
 }

@@ -21,7 +21,8 @@ import {
   Check,
   Megaphone,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  X
 } from 'lucide-react';
 import { getAlerts, markAlertRead, sendEmergencyBroadcast, AlertItem } from '@/Endpoints/reportsApi';
 import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
@@ -47,7 +48,6 @@ const TOAST_DURATION_MS = 3500;
 const AUTO_REFRESH_INTERVAL_MS = 6000;
 const DEFAULT_PAGE_SIZE = 8;
 const MAX_IMAGE_FILE_BYTES = 3 * 1024 * 1024;
-const MAX_VIDEO_FILE_BYTES = 1024 * 1024 * 1024;
 const BYTES_IN_MB = 1024 * 1024;
 const EMPTY_COUNT = 0;
 const MIN_ROUNDTRIP_MS = 1;
@@ -85,9 +85,10 @@ export const AlertsCenter: FC = () => {
   const [broadcastMessage, setBroadcastMessage] = useState<string>('');
   const [broadcastSeverity, setBroadcastSeverity] = useState<string>('High');
   const [broadcastImage, setBroadcastImage] = useState<File | null>(null);
-  const [broadcastVideo, setBroadcastVideo] = useState<File | null>(null);
   const [broadcastExternalLink, setBroadcastExternalLink] = useState<string>('');
   const [formError, setFormError] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [telemetryLatencyMs, setTelemetryLatencyMs] = useState<number>(0);
@@ -103,10 +104,15 @@ export const AlertsCenter: FC = () => {
       const data = await getAlerts();
       const elapsed = Math.max(MIN_ROUNDTRIP_MS, Math.round(performance.now() - startTime));
       setTelemetryLatencyMs(elapsed);
+      setSyncError(null);
       setAlerts(Array.isArray(data) ? (data as ExtendedAlertItem[]) : []);
     } catch (err: unknown) {
       console.error('[AlertsCenter] Telemetry sync error:', err);
-      setAlerts([]);
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to sync emergency advisories. Displaying last known alerts.';
+      setSyncError(msg);
     }
   }, []);
 
@@ -141,24 +147,16 @@ export const AlertsCenter: FC = () => {
     setBroadcastImage(file);
   };
 
-  const handleVideoChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > MAX_VIDEO_FILE_BYTES) {
-      setFormError('Video exceeds maximum limit of 1GB.');
-      return;
-    }
-    setFormError('');
-    setBroadcastVideo(file);
-  };
-
   const handleSendBroadcast = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!broadcastTitle.trim() || !broadcastMessage.trim()) {
       setFormError('Title and message are required.');
       return;
     }
 
+    setIsSubmitting(true);
+    setFormError('');
     try {
       const imageDataUrl = broadcastImage ? await readFileAsDataUrl(broadcastImage) : undefined;
       const payload = {
@@ -167,7 +165,6 @@ export const AlertsCenter: FC = () => {
         severity: broadcastSeverity,
         externalLink: broadcastExternalLink.trim(),
         hasImage: !!broadcastImage,
-        hasVideo: !!broadcastVideo,
         ...(imageDataUrl ? { imageDataUrl } : {})
       };
       await sendEmergencyBroadcast(payload);
@@ -177,13 +174,14 @@ export const AlertsCenter: FC = () => {
       setBroadcastTitle('');
       setBroadcastMessage('');
       setBroadcastImage(null);
-      setBroadcastVideo(null);
       setBroadcastExternalLink('');
       setFormError('');
       await loadAlerts();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to dispatch emergency broadcast.';
       setFormError(msg);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -281,6 +279,26 @@ export const AlertsCenter: FC = () => {
         <div className="fixed top-20 right-6 z-50 p-3.5 rounded-2xl bg-[#F7F1EA] border-2 border-[#670626] text-[#670626] text-sm font-mono font-bold shadow-[0_14px_34px_rgba(74,4,26,0.35)] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-[#670626]" />
           <span>{toastMessage}</span>
+        </div>
+      )}
+
+      {syncError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-700 text-rose-900 text-sm font-mono font-bold flex items-center justify-between gap-3 shadow-sm"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncError(null)}
+            className="p-1 rounded-lg hover:bg-rose-200/70 text-rose-900 cursor-pointer"
+            aria-label="Dismiss error banner"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
@@ -595,6 +613,9 @@ export const AlertsCenter: FC = () => {
         <div className="flex items-center gap-2">
           <span>Show</span>
           <select
+            id="alerts-page-size"
+            name="pageSize"
+            aria-label="Advisories per page"
             value={pageSize}
             onChange={(e) => setPageSize(Number(e.target.value))}
             className="bg-[#E9D9D0] border border-[#670626]/20 text-[#670626] font-bold text-sm rounded-lg px-2.5 py-1"
@@ -651,10 +672,12 @@ export const AlertsCenter: FC = () => {
             )}
 
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
+              <label htmlFor="broadcast-headline" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
                 Advisory Headline
               </label>
               <input
+                id="broadcast-headline"
+                name="broadcastTitle"
                 type="text"
                 value={broadcastTitle}
                 onChange={(e) => setBroadcastTitle(e.target.value)}
@@ -664,10 +687,12 @@ export const AlertsCenter: FC = () => {
             </div>
 
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
+              <label htmlFor="broadcast-details" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
                 Safety Notification Details
               </label>
               <textarea
+                id="broadcast-details"
+                name="broadcastMessage"
                 rows={3}
                 value={broadcastMessage}
                 onChange={(e) => setBroadcastMessage(e.target.value)}
@@ -677,9 +702,9 @@ export const AlertsCenter: FC = () => {
             </div>
 
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
+              <span className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
                 Alert Severity Status
-              </label>
+              </span>
               <div className="grid grid-cols-4 gap-2">
                 {['Low', 'Medium', 'High', 'Critical'].map((sev) => (
                   <button
@@ -700,10 +725,12 @@ export const AlertsCenter: FC = () => {
 
             <div className={`${CLAY_WELL} grid grid-cols-1 sm:grid-cols-2 gap-3.5 p-3.5`}>
               <div>
-                <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5">
+                <label htmlFor="broadcast-photo-upload" className="font-mono text-xs text-[#670626] font-bold block mb-1.5">
                   Attach Photo (Max 3MB)
                 </label>
                 <input
+                  id="broadcast-photo-upload"
+                  name="broadcastImage"
                   type="file"
                   accept="image/*"
                   onChange={handleImageChange}
@@ -717,30 +744,24 @@ export const AlertsCenter: FC = () => {
                 )}
               </div>
 
-              <div>
-                <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5">
-                  Attach Video (Max 1GB)
-                </label>
-                <input
-                  type="file"
-                  accept="video/*"
-                  onChange={handleVideoChange}
-                  className="w-full text-xs text-[#670626] file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-mono file:bg-[#670626] file:text-[#F7F1EA]"
-                />
-                {broadcastVideo && (
-                  <span className="inline-flex items-center gap-1 text-xs text-emerald-800 font-mono font-bold mt-1.5">
-                    <Check className="w-3.5 h-3.5" />
-                    {broadcastVideo.name} ({(broadcastVideo.size / BYTES_IN_MB).toFixed(DECIMAL_PLACES_ONE)} MB)
-                  </span>
-                )}
+              <div className="flex flex-col justify-center rounded-lg bg-[#F7F1EA]/70 border border-[#670626]/15 p-3 text-xs font-mono text-[#A83B4D]">
+                <span className="font-bold text-[#670626] uppercase tracking-wider mb-1">
+                  Supported Media
+                </span>
+                <span>
+                  Image attachments only (PNG, JPG, WebP up to 3MB) are supported by{' '}
+                  <code>/api/alerts/broadcast</code>.
+                </span>
               </div>
             </div>
 
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
+              <label htmlFor="broadcast-external-link" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">
                 External Resource Link (Optional)
               </label>
               <input
+                id="broadcast-external-link"
+                name="broadcastExternalLink"
                 type="url"
                 value={broadcastExternalLink}
                 onChange={(e) => setBroadcastExternalLink(e.target.value)}
@@ -750,11 +771,24 @@ export const AlertsCenter: FC = () => {
             </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[#670626]/15">
-              <AdminButton variant="outline" size="sm" type="button" onClick={() => setIsBroadcastModalOpen(false)}>
+              <AdminButton
+                variant="outline"
+                size="sm"
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setIsBroadcastModalOpen(false)}
+              >
                 CANCEL
               </AdminButton>
-              <AdminButton variant="primary" size="sm" type="submit" icon={<Megaphone className="w-3.5 h-3.5" />}>
-                DISPATCH ADVISORY
+              <AdminButton
+                variant="primary"
+                size="sm"
+                type="submit"
+                disabled={isSubmitting}
+                isLoading={isSubmitting}
+                icon={<Megaphone className="w-3.5 h-3.5" />}
+              >
+                {isSubmitting ? 'DISPATCHING…' : 'DISPATCH ADVISORY'}
               </AdminButton>
             </div>
           </form>

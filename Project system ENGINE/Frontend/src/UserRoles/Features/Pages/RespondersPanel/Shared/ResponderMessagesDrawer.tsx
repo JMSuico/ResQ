@@ -76,6 +76,23 @@ const formatMessageTimestamp = (iso?: string | null): string => {
   return parsed.toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 };
 
+const normalizeResponderUnit = (rawUnit?: string | null): string => {
+  const cleaned = (rawUnit || '').trim().toUpperCase();
+  if (!cleaned || cleaned === 'NONE' || cleaned === 'UNASSIGNED') return '';
+  if (cleaned === 'RHU' || cleaned.includes('RHU') || cleaned.includes('MEDIC')) return 'RHU';
+  if (cleaned === 'FIRE' || cleaned.includes('BFP') || cleaned.includes('FIRE')) return 'FIRE';
+  if (cleaned === 'PNP' || cleaned.includes('PNP') || cleaned.includes('POLICE')) return 'PNP';
+  if (cleaned === 'LDRRMO' || cleaned.includes('LDRRMO') || cleaned.includes('ADMIN')) return 'LDRRMO';
+  return cleaned;
+};
+
+const extractUnitFromChannelKey = (channelKey?: string | null): string => {
+  if (!channelKey) return '';
+  const trimmed = channelKey.trim();
+  if (!trimmed.toLowerCase().startsWith('unit:')) return '';
+  return normalizeResponderUnit(trimmed.slice(5));
+};
+
 const getChannelIcon = (channelType: MessageChannelType) => {
   switch (channelType) {
     case 'CommandAll':
@@ -152,38 +169,34 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const activeChannelKeyRef = useRef<string>('');
   const lastMarkedKeyRef = useRef<string>('');
+  const isPollInFlightRef = useRef<boolean>(false);
 
   activeChannelKeyRef.current = activeChannelKey;
 
-  const notifyTotalUnread = useCallback(
-    (nextChannels: MessageChannelSummary[]) => {
-      if (!onUnreadCountChange) return;
-      const total = nextChannels.reduce(
-        (sum, channel) => sum + Math.max(0, channel.unreadCount || 0),
-        0
-      );
-      onUnreadCountChange(total);
-    },
-    [onUnreadCountChange]
-  );
+  useEffect(() => {
+    if (!isOpen || !onUnreadCountChange) return;
+    const total = channels.reduce(
+      (sum, channel) => sum + Math.max(0, channel.unreadCount || 0),
+      0
+    );
+    onUnreadCountChange(total);
+  }, [channels, isOpen, onUnreadCountChange]);
 
   const acknowledgeChannelRead = useCallback(
     async (channelKey: string) => {
       if (!channelKey) return;
       try {
         await markMessageChannelRead(channelKey);
-        setChannels((prev) => {
-          const updated = prev.map((ch) =>
+        setChannels((prev) =>
+          prev.map((ch) =>
             ch.channelKey === channelKey ? { ...ch, unreadCount: 0 } : ch
-          );
-          notifyTotalUnread(updated);
-          return updated;
-        });
+          )
+        );
       } catch {
         // Non-blocking read cursor update
       }
     },
-    [notifyTotalUnread]
+    []
   );
 
   const loadChannels = useCallback(
@@ -194,10 +207,16 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
       try {
         const fetched = await fetchMessageChannels();
         setChannels(fetched);
-        notifyTotalUnread(fetched);
         setErrorMessage(null);
 
-        if (!activeChannelKeyRef.current && fetched.length > 0) {
+        if (fetched.length === 0) {
+          if (activeChannelKeyRef.current) {
+            setActiveChannelKey('');
+          }
+        } else if (
+          !activeChannelKeyRef.current ||
+          !fetched.some((c) => c.channelKey === activeChannelKeyRef.current)
+        ) {
           const preferred =
             fetched.find((c) => c.channelKey.toLowerCase() === 'command:all') || fetched[0];
           setActiveChannelKey(preferred.channelKey);
@@ -216,7 +235,7 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
         }
       }
     },
-    [notifyTotalUnread]
+    []
   );
 
   const loadChannelThread = useCallback(
@@ -242,7 +261,7 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
         const markSignature = `${channelKey}:${latestId}`;
         if (lastMarkedKeyRef.current !== markSignature) {
           lastMarkedKeyRef.current = markSignature;
-          void acknowledgeChannelRead(channelKey);
+          await acknowledgeChannelRead(channelKey);
         }
       } catch (err: unknown) {
         if (!silent) {
@@ -282,24 +301,43 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
 
   useEffect(() => {
     if (!isOpen || !activeChannelKey) return;
+    pendingClientMessageIdRef.current = null;
     setMessages([]);
     setHasMoreOlder(false);
     setNextBeforeUtc(null);
     setReplyTarget(null);
+    setSelectedColleagues([]);
+    setShowMentionPicker(false);
+    setErrorMessage(null);
     lastMarkedKeyRef.current = '';
     void loadChannelThread(activeChannelKey, false);
   }, [isOpen, activeChannelKey, loadChannelThread]);
 
   useEffect(() => {
     if (!isOpen) return;
-    const intervalId = window.setInterval(() => {
-      void loadChannels(true);
-      if (activeChannelKeyRef.current) {
-        void loadChannelThread(activeChannelKeyRef.current, true);
+    let isCancelled = false;
+
+    const runPoll = async () => {
+      if (isPollInFlightRef.current) return;
+      isPollInFlightRef.current = true;
+      try {
+        if (activeChannelKeyRef.current) {
+          await loadChannelThread(activeChannelKeyRef.current, true);
+        }
+        if (!isCancelled) {
+          await loadChannels(true);
+        }
+      } finally {
+        isPollInFlightRef.current = false;
       }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void runPoll();
     }, ACTIVE_POLL_INTERVAL_MS);
 
     return () => {
+      isCancelled = true;
       window.clearInterval(intervalId);
     };
   }, [isOpen, loadChannels, loadChannelThread]);
@@ -367,7 +405,25 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
     return map;
   }, [messages]);
 
+  const participantNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const selfId = currentUserId.trim().toLowerCase();
+    if (selfId) {
+      map.set(selfId, 'You');
+    }
+    channels.forEach((ch) => {
+      if (ch.participantUserId && ch.title) {
+        map.set(ch.participantUserId.trim().toLowerCase(), ch.title);
+      }
+    });
+    return map;
+  }, [channels, currentUserId]);
+
   const handleSelectChannel = (channelKey: string) => {
+    pendingClientMessageIdRef.current = null;
+    setSelectedColleagues([]);
+    setShowMentionPicker(false);
+    setReplyTarget(null);
     setActiveChannelKey(channelKey);
     setMobileShowThread(true);
     setErrorMessage(null);
@@ -422,10 +478,17 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
   }
 
   const normalizedCurrentUserId = currentUserId.trim().toLowerCase();
+  const normalizedUserUnit =
+    normalizeResponderUnit(currentUserUnit) ||
+    extractUnitFromChannelKey(channels.find((ch) => ch.channelType === 'UnitChannel')?.channelKey);
+  const activeChannelUnit =
+    activeChannel?.channelType === 'UnitChannel'
+      ? extractUnitFromChannelKey(activeChannel.channelKey)
+      : '';
   const mentionUnitLabel =
-    currentUserRole === 'responder' && currentUserUnit && currentUserUnit !== 'NONE'
-      ? currentUserUnit
-      : undefined;
+    currentUserRole === 'admin'
+      ? activeChannelUnit || 'LDRRMO'
+      : normalizedUserUnit || undefined;
 
   return createPortal(
     <>
@@ -448,12 +511,12 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
               <MessageSquare className="w-4 h-4 text-[#FFD9DD]" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm sm:text-base font-black tracking-wide text-[#F7F1EA] truncate">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <h2 className="text-sm sm:text-base font-black tracking-wide text-[#F7F1EA]">
                   Responder Tactical Comms
                 </h2>
                 <span className="px-2 py-0.5 rounded-md bg-[#670626] border border-[#FFD9DD]/25 text-[11px] font-mono font-bold text-[#FFD9DD] flex-shrink-0">
-                  {currentUserRole === 'admin' ? 'LDRRMO' : currentUserUnit || 'RESPONDER'}
+                  {currentUserRole === 'admin' ? 'LDRRMO' : normalizedUserUnit || 'RESPONDER'}
                 </span>
                 {totalUnreadCount > 0 && (
                   <span className="px-2 py-0.5 rounded-md bg-[#F7F1EA] text-[#670626] text-[11px] font-mono font-extrabold flex-shrink-0">
@@ -513,6 +576,8 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
                   aria-hidden="true"
                 />
                 <input
+                  id="responder-comms-channel-search"
+                  name="channelSearch"
                   type="text"
                   value={channelSearch}
                   onChange={(e) => setChannelSearch(e.target.value)}
@@ -789,7 +854,7 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
                             : 'bg-[#FFFBF7] text-[#2B010E] border-[#670626]/20 rounded-tl-sm'
                         }`}
                       >
-                        {repliedMessage && (
+                        {msg.replyToMessageId && (
                           <div
                             className={`mb-2 px-2.5 py-1.5 rounded-lg border-l-2 text-[11px] ${
                               isOwnMessage
@@ -797,8 +862,14 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
                                 : 'bg-[#E9D9D0]/70 border-[#670626] text-[#670626]'
                             }`}
                           >
-                            <span className="font-bold">{repliedMessage.senderName}: </span>
-                            <span className="line-clamp-1">{repliedMessage.body}</span>
+                            {repliedMessage ? (
+                              <>
+                                <span className="font-bold">{repliedMessage.senderName}: </span>
+                                <span className="line-clamp-1">{repliedMessage.body}</span>
+                              </>
+                            ) : (
+                              <span className="italic opacity-85">Replying to an earlier message</span>
+                            )}
                           </div>
                         )}
 
@@ -807,19 +878,31 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
                         </p>
 
                         <div className="mt-1.5 flex items-center justify-between gap-3">
-                          {msg.taggedUserIds.length > 0 ? (
-                            <span
-                              className={`inline-flex items-center gap-1 text-[10px] font-mono font-bold ${
-                                isOwnMessage ? 'text-[#FFD9DD]' : 'text-[#A83B4D]'
-                              }`}
-                            >
-                              <Users className="w-3 h-3" aria-hidden="true" />
-                              <span>
-                                {msg.taggedUserIds.length}{' '}
-                                {msg.taggedUserIds.length === 1 ? 'colleague tagged' : 'colleagues tagged'}
+                          {msg.taggedUserIds.length > 0 ? (() => {
+                            const resolvedNames = msg.taggedUserIds
+                              .map((uid) => participantNameMap.get(uid.trim().toLowerCase()))
+                              .filter((n): n is string => Boolean(n));
+                            const summaryText =
+                              resolvedNames.length > 0
+                                ? `${resolvedNames.slice(0, 3).map((n) => `@${n}`).join(', ')}${
+                                    msg.taggedUserIds.length > 3
+                                      ? ` +${msg.taggedUserIds.length - 3}`
+                                      : ''
+                                  }`
+                                : `${msg.taggedUserIds.length} ${
+                                    msg.taggedUserIds.length === 1 ? 'colleague tagged' : 'colleagues tagged'
+                                  }`;
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1 text-[10px] font-mono font-bold ${
+                                  isOwnMessage ? 'text-[#FFD9DD]' : 'text-[#A83B4D]'
+                                }`}
+                              >
+                                <Users className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+                                <span className="truncate max-w-[220px]">{summaryText}</span>
                               </span>
-                            </span>
-                          ) : (
+                            );
+                          })() : (
                             <span />
                           )}
 
@@ -864,9 +947,11 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
               )}
 
               {showMentionPicker && (
-                <div className="p-3 rounded-xl bg-[#F7F1EA] border border-[#670626]/20">
+                <div className="p-2.5 rounded-xl bg-[#F7F1EA] border border-[#670626]/20 max-h-[140px] sm:max-h-[155px] overflow-y-auto">
                   <ColleagueMentionPicker
                     unitLabel={mentionUnitLabel}
+                    currentUserId={currentUserId}
+                    defaultOpen
                     selectedColleagues={selectedColleagues}
                     onChange={setSelectedColleagues}
                     disabled={isSending || !activeChannelKey}
@@ -878,6 +963,8 @@ export const ResponderMessagesDrawer: React.FC<ResponderMessagesDrawerProps> = (
               <div className="flex items-end gap-2">
                 <div className="flex-1 flex flex-col gap-1.5">
                   <textarea
+                    id="responder-comms-composer-input"
+                    name="messageBody"
                     rows={2}
                     maxLength={MAX_MESSAGE_LENGTH}
                     value={draftBody}

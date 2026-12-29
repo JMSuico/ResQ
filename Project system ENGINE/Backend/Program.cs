@@ -2,6 +2,7 @@
 // Responsibility: Configures dependency injection, EF Core database context, middleware pipeline, and OpenAPI.
 // DO NOT bypass GlobalExceptionMiddleware or SessionVerificationMiddleware in the HTTP pipeline.
 
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Scalar.AspNetCore;
@@ -133,6 +134,7 @@ builder.Services.AddScoped<IFacialVerificationProvider>(sp =>
 builder.Services.AddHttpClient<IClaudeMessagesClient, ClaudeMessagesClient>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IReportService, ReportService>();
+builder.Services.AddScoped<IHealthProbeService, HealthProbeService>();
 builder.Services.AddScoped<IAlertService, AlertService>();
 builder.Services.AddScoped<IIdentityAiService, IdentityAiService>();
 builder.Services.AddScoped<ITriageService, TriageService>();
@@ -140,6 +142,7 @@ builder.Services.AddScoped<IResponderOpsService, RespondersService>();
 builder.Services.AddScoped<IDispatchRequestService, DispatchRequestService>();
 builder.Services.AddSingleton<IDispatchDeclinePolicyStrategy, DispatchDeclinePolicyStrategy>();
 builder.Services.AddSingleton<IIncidentLocationContextStrategy, DefaultIncidentLocationContextStrategy>();
+builder.Services.AddSingleton<IReportEditPolicyStrategy, DefaultReportEditPolicyStrategy>();
 builder.Services.AddScoped<IMessageChannelAccessStrategy, UnitChannelAccessStrategy>();
 builder.Services.AddScoped<IMessageChannelAccessStrategy, DirectMessageAccessStrategy>();
 builder.Services.AddScoped<IMessageChannelAccessStrategy, IncidentThreadAccessStrategy>();
@@ -309,6 +312,15 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
+// Reverse-proxy forwarded headers (Render / cloud TLS termination) so Request.Scheme and RemoteIpAddress are accurate
+var forwardedHeadersOptions = new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+};
+forwardedHeadersOptions.KnownIPNetworks.Clear();
+forwardedHeadersOptions.KnownProxies.Clear();
+app.UseForwardedHeaders(forwardedHeadersOptions);
+
 // Telemetry & Exception Handling Middleware
 app.UseMiddleware<ApiTelemetryLoggingMiddleware>();
 app.UseMiddleware<GlobalExceptionMiddleware>();
@@ -354,6 +366,13 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
     context.Response.Headers["X-Frame-Options"] = "SAMEORIGIN";
     context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    if (string.Equals(
+        Environment.GetEnvironmentVariable("STAGING_NOINDEX") ?? app.Configuration["Staging:NoIndex"],
+        "true",
+        StringComparison.OrdinalIgnoreCase))
+    {
+        context.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+    }
     if (context.Request.Path.Value?.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase) == true)
     {
         context.Response.ContentType = "text/javascript; charset=utf-8";

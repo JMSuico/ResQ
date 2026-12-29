@@ -136,8 +136,11 @@ export type DispatchRequestStatus =
   | 'DEPLOY'
   | 'TO BE DEPLOYED'
   | 'DECLINED'
+  | 'CANCELLED'
   | 'RESPONDED'
   | 'CLOSED';
+
+export type DispatchStatus = DispatchRequestStatus;
 
 export type ResponderNotificationCategory =
   | 'REQUEST_DISPATCH_DEPLOY'
@@ -171,6 +174,7 @@ export interface DispatchRequestRecord {
   declineReason?: string | null;
   declinedAtUtc?: string | null;
   isAutoDeclined?: boolean;
+  requestedResponderCount?: number;
 }
 
 export interface CreateMedicDispatchRequestPayload {
@@ -193,6 +197,7 @@ export interface CreateMedicDispatchRequestPayload {
   direction?: DispatchRequestDirection;
   status?: DispatchRequestStatus;
   notes?: string;
+  requestedResponderCount?: number;
 }
 
 export type CreateDispatchPayload = CreateMedicDispatchRequestPayload;
@@ -247,6 +252,7 @@ export interface RawBackendDispatchRequest {
   declineReason?: string | null;
   declinedAtUtc?: string | null;
   isAutoDeclined?: boolean;
+  requestedResponderCount?: number;
 }
 
 export type RawDispatchRecord = RawBackendDispatchRequest;
@@ -285,11 +291,13 @@ const normalizeDispatchStatus = (raw?: string): DispatchRequestStatus => {
     upper === 'DEPLOY' ||
     upper === 'TO BE DEPLOYED' ||
     upper === 'DECLINED' ||
+    upper === 'CANCELLED' ||
     upper === 'RESPONDED' ||
     upper === 'CLOSED'
   ) {
     return upper;
   }
+  if (upper === 'CANCELED') return 'CANCELLED';
   if (upper === 'TO_BE_DEPLOYED' || upper === 'APPROVED') return 'TO BE DEPLOYED';
   if (upper === 'DISPATCHED' || upper === 'ACCEPTED') return 'DEPLOY';
   return 'PENDING';
@@ -357,7 +365,8 @@ const mapDispatchRecord = (raw: RawBackendDispatchRequest): DispatchRequestRecor
     notes: raw.notes ?? raw.description,
     declineReason: raw.declineReason ?? null,
     declinedAtUtc: raw.declinedAtUtc ?? null,
-    isAutoDeclined: Boolean(raw.isAutoDeclined)
+    isAutoDeclined: Boolean(raw.isAutoDeclined),
+    requestedResponderCount: Number(raw.requestedResponderCount) > 0 ? Number(raw.requestedResponderCount) : 1
   };
 };
 
@@ -460,7 +469,10 @@ export const createMedicDispatchRequest = async (
       direction,
       status,
       description: payload.notes || '',
-      notes: payload.notes || ''
+      notes: payload.notes || '',
+      ...(typeof payload.requestedResponderCount === 'number' && payload.requestedResponderCount >= 1
+        ? { requestedResponderCount: Math.min(50, Math.floor(payload.requestedResponderCount)) }
+        : {})
     })
   });
 
@@ -519,6 +531,7 @@ export const updateDispatchRequestStatus = async (
     'TO BE DEPLOYED': 'ADMIN_REQUEST_DEPLOY',
     DEPLOY: 'REQUEST_DISPATCH_DEPLOY',
     DECLINED: 'ADMIN_REQUEST_DEPLOY',
+    CANCELLED: 'ADMIN_REQUEST_DEPLOY',
     RESPONDED: 'SUBMITTED_INCIDENT_LOGS',
     CLOSED: 'CLOSE_CASE'
   };
@@ -526,8 +539,8 @@ export const updateDispatchRequestStatus = async (
   pushResponderNotification({
     title: `Incident Status Updated: ${updatedRecord.status} (${updatedRecord.incidentCode})`,
     message:
-      updatedRecord.status === 'DECLINED' && updatedRecord.declineReason
-        ? `"${updatedRecord.incidentTitle}" declined: ${updatedRecord.declineReason}`
+      (updatedRecord.status === 'DECLINED' || updatedRecord.status === 'CANCELLED') && updatedRecord.declineReason
+        ? `"${updatedRecord.incidentTitle}" ${updatedRecord.status.toLowerCase()}: ${updatedRecord.declineReason}`
         : `"${updatedRecord.incidentTitle}" transitioned to ${updatedRecord.status}.`,
     category: categoryMap[updatedRecord.status],
     incidentId: updatedRecord.incidentId

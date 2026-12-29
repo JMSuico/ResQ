@@ -25,7 +25,7 @@ import {
   Edit2,
   X
 } from 'lucide-react';
-import { RadioButton } from '@/Shared';
+import { AuthenticatedImage, RadioButton } from '@/Shared';
 import { usePagination } from '@/Hooks';
 import { useSession } from '@/Hooks/useSession';
 import {
@@ -39,6 +39,7 @@ import {
 } from '@/Endpoints/adminGovernanceApi';
 import { AdminButton } from './Shared/AdminButton';
 import { CLAY_SURFACE, CLAY_WELL, CLAY_INPUT, CLAY_SELECT } from './Shared/adminCommandHelpers';
+import { parseUtcTimestamp } from '@/Endpoints/analyticsApi';
 
 type AdminProfileDto = UserProfileDto;
 
@@ -70,9 +71,87 @@ const MAX_AVATAR_FILE_BYTES = 2 * 1024 * 1024;
 const MIN_LAPLACIAN_THRESHOLD = 40;
 const MAX_LAPLACIAN_THRESHOLD = 95;
 const STEP_LAPLACIAN_THRESHOLD = 5;
+const DEFAULT_BROADCAST_RADIUS = '5000';
 const DEFAULT_LAPLACIAN_VALUE = 70;
 const DEFAULT_REFRESH_RATE_SEC = 6;
 const EMPTY_COUNT = 0;
+
+interface BroadcastRadiusPreset {
+  value: string;
+  shortLabel: string;
+  optionLabel: string;
+  badgeLabel: string;
+}
+
+const BROADCAST_RADIUS_PRESETS: BroadcastRadiusPreset[] = [
+  {
+    value: '5000',
+    shortLabel: '5 km',
+    optionLabel: 'Local Sector (5 km / 5,000 m)',
+    badgeLabel: '5 km (5,000 m)'
+  },
+  {
+    value: '15000',
+    shortLabel: '15 km',
+    optionLabel: 'Katipunan Urban (15 km / 15,000 m)',
+    badgeLabel: '15 km (15,000 m)'
+  },
+  {
+    value: '30000',
+    shortLabel: '30 km',
+    optionLabel: 'Municipal & Coast (30 km / 30,000 m)',
+    badgeLabel: '30 km (30,000 m)'
+  },
+  {
+    value: 'wide',
+    shortLabel: 'Wide',
+    optionLabel: 'Province Wide (All Registered Civilians)',
+    badgeLabel: 'Province Wide'
+  }
+];
+
+const LAPLACIAN_PRESETS: { value: number; label: string }[] = [
+  { value: MIN_LAPLACIAN_THRESHOLD, label: `Tolerant (${MIN_LAPLACIAN_THRESHOLD}.0)` },
+  { value: DEFAULT_LAPLACIAN_VALUE, label: `Standard (${DEFAULT_LAPLACIAN_VALUE}.0)` },
+  { value: MAX_LAPLACIAN_THRESHOLD, label: `Strict (${MAX_LAPLACIAN_THRESHOLD}.0)` }
+];
+
+const POLLING_RATE_PRESETS: { value: number; shortLabel: string; optionLabel: string }[] = [
+  { value: 3, shortLabel: '3s', optionLabel: 'High Velocity (Every 3s)' },
+  { value: 6, shortLabel: '6s', optionLabel: 'Standard (Every 6s)' },
+  { value: 12, shortLabel: '12s', optionLabel: 'Battery Saver (Every 12s)' }
+];
+
+const normalizeBroadcastRadius = (raw: string): string => {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return DEFAULT_BROADCAST_RADIUS;
+  if (cleaned === 'wide' || cleaned === 'province' || cleaned === 'province-wide') return 'wide';
+  if (cleaned === '5km' || cleaned === '5000' || cleaned === '5000m') return '5000';
+  if (cleaned === '15km' || cleaned === '15000' || cleaned === '15000m') return '15000';
+  if (cleaned === '30km' || cleaned === '30000' || cleaned === '30000m') return '30000';
+  if (cleaned.endsWith('km')) {
+    const km = Number(cleaned.slice(0, -2));
+    if (Number.isFinite(km) && km > 0) return String(Math.round(km * 1000));
+  }
+  const numericMeters = Number(cleaned.replace(/m$/i, ''));
+  if (Number.isFinite(numericMeters) && numericMeters > 0) {
+    return String(Math.round(numericMeters));
+  }
+  return DEFAULT_BROADCAST_RADIUS;
+};
+
+const formatBroadcastRadiusDisplay = (value: string): string => {
+  const normalized = normalizeBroadcastRadius(value);
+  const preset = BROADCAST_RADIUS_PRESETS.find((item) => item.value === normalized);
+  if (preset) return preset.badgeLabel;
+  const meters = Number(normalized);
+  if (Number.isFinite(meters) && meters > 0) {
+    const km = meters / 1000;
+    const kmText = Number.isInteger(km) ? String(km) : km.toFixed(1);
+    return `${kmText} km (${meters.toLocaleString('en-US')} m)`;
+  }
+  return value;
+};
 
 export const SettingsPage: FC = () => {
   const { session, refreshSession } = useSession();
@@ -97,12 +176,12 @@ export const SettingsPage: FC = () => {
     avatarUrl: ''
   });
 
-  const [broadcastRadius, setBroadcastRadius] = useState<string>('15km');
+  const [broadcastRadius, setBroadcastRadius] = useState<string>(DEFAULT_BROADCAST_RADIUS);
   const [laplacianThreshold, setLaplacianThreshold] = useState<number>(DEFAULT_LAPLACIAN_VALUE);
-  const [autoDispatchMode, setAutoDispatchMode] = useState<boolean>(true);
+  const [autoDispatchMode, setAutoDispatchMode] = useState<boolean>(false);
   const [audioChimesEnabled, setAudioChimesEnabled] = useState<boolean>(true);
   const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(DEFAULT_REFRESH_RATE_SEC);
-  const [highContrastHud, setHighContrastHud] = useState<boolean>(true);
+  const [highContrastHud, setHighContrastHud] = useState<boolean>(false);
 
   const [auditLogs, setAuditLogs] = useState<CryptographicAuditItem[]>([]);
   const [isLoadingAudit, setIsLoadingAudit] = useState<boolean>(false);
@@ -150,14 +229,22 @@ export const SettingsPage: FC = () => {
       const settings = await getSystemSettings();
       if (Array.isArray(settings)) {
         settings.forEach((s: SystemSetting) => {
-          if (s.key === 'broadcastRadius' && s.value) setBroadcastRadius(s.value);
-          if (s.key === 'laplacianThreshold' && s.value) setLaplacianThreshold(Number(s.value));
+          if (s.key === 'broadcastRadius' && s.value) {
+            setBroadcastRadius(normalizeBroadcastRadius(s.value));
+          }
+          if (s.key === 'laplacianThreshold' && s.value) {
+            const parsed = Number(s.value);
+            if (Number.isFinite(parsed) && parsed > 0) setLaplacianThreshold(parsed);
+          }
           if (s.key === 'autoDispatchMode' && s.value !== undefined) {
             const normalized = s.value.trim().toLowerCase();
             setAutoDispatchMode(normalized === 'true' || normalized === 'automatic');
           }
           if (s.key === 'audioChimesEnabled' && s.value !== undefined) setAudioChimesEnabled(s.value === 'true');
-          if (s.key === 'refreshIntervalSec' && s.value) setRefreshIntervalSec(Number(s.value));
+          if (s.key === 'refreshIntervalSec' && s.value) {
+            const parsed = Number(s.value);
+            if (Number.isFinite(parsed) && parsed > 0) setRefreshIntervalSec(parsed);
+          }
           if (s.key === 'highContrastHud' && s.value !== undefined) setHighContrastHud(s.value === 'true');
         });
       }
@@ -364,7 +451,7 @@ export const SettingsPage: FC = () => {
     try {
       await Promise.all([
         updateSystemSetting('broadcastRadius', broadcastRadius),
-        updateSystemSetting('laplacianThreshold', String(laplacianThreshold)),
+        updateSystemSetting('laplacianThreshold', laplacianThreshold.toFixed(1)),
         updateSystemSetting('autoDispatchMode', String(autoDispatchMode)),
         updateSystemSetting('audioChimesEnabled', String(audioChimesEnabled)),
         updateSystemSetting('refreshIntervalSec', String(refreshIntervalSec)),
@@ -498,7 +585,21 @@ export const SettingsPage: FC = () => {
           <div className={`${CLAY_WELL} flex flex-wrap items-center gap-6 p-4`}>
             <div className="relative w-20 h-20 rounded-2xl overflow-hidden border-2 border-[#670626] shadow-md bg-[#F7F1EA] flex items-center justify-center flex-shrink-0">
               {avatarUrl ? (
-                <img src={avatarUrl} alt="Administrator Avatar" className="w-full h-full object-cover" />
+                avatarUrl.startsWith('data:') || avatarUrl.startsWith('blob:') ? (
+                  <img src={avatarUrl} alt="Administrator Avatar" className="w-full h-full object-cover" />
+                ) : (
+                  <AuthenticatedImage
+                    src={avatarUrl}
+                    alt="Administrator Avatar"
+                    className="w-full h-full object-cover"
+                    fallback={
+                      <div className="flex flex-col items-center justify-center text-[#A83B4D]">
+                        <User className="w-10 h-10 text-[#670626]" />
+                        <span className="text-xs font-mono font-bold">DEFAULT</span>
+                      </div>
+                    }
+                  />
+                )
               ) : (
                 <div className="flex flex-col items-center justify-center text-[#A83B4D]">
                   <User className="w-10 h-10 text-[#670626]" />
@@ -513,9 +614,14 @@ export const SettingsPage: FC = () => {
               <div className="flex items-center gap-3 pt-1">
                 {isEditingProfile && !isCliProtectedSuperAdmin ? (
                   <>
-                    <label className="cursor-pointer px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-xs font-mono font-bold text-[#F7F1EA] transition-all inline-block">
+                    <label
+                      htmlFor="admin-profile-avatar"
+                      className="cursor-pointer px-3.5 py-2 rounded-xl bg-[#670626] hover:bg-[#4A041A] text-xs font-mono font-bold text-[#F7F1EA] transition-all inline-block"
+                    >
                       Upload Photo
                       <input
+                        id="admin-profile-avatar"
+                        name="avatar"
                         type="file"
                         accept="image/*"
                         disabled={!isEditingProfile || isCliProtectedSuperAdmin || isSaving}
@@ -547,24 +653,36 @@ export const SettingsPage: FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Full Legal Name</label>
-              <input type="text" value={fullName} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setFullName(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <label htmlFor="admin-profile-full-name" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Full Legal Name</label>
+              <input id="admin-profile-full-name" name="fullName" type="text" value={fullName} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setFullName(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Command Email</label>
-              <input type="email" value={email} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setEmail(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <label htmlFor="admin-profile-email" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Command Email</label>
+              <input
+                id="admin-profile-email"
+                name="email"
+                type="email"
+                value={email}
+                readOnly
+                disabled={isCliProtectedSuperAdmin || !isEditingProfile}
+                title="Email changes must be performed in User Management"
+                className={`${CLAY_INPUT} read-only:bg-[#E9D9D0]/60 read-only:opacity-75 read-only:cursor-not-allowed disabled:opacity-60 disabled:cursor-not-allowed`}
+              />
+              <p className="text-[11px] font-mono text-[#A83B4D] mt-1">
+                Email changes must be performed in User Management.
+              </p>
             </div>
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Personal Contact Phone</label>
-              <input type="text" value={phone} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setPhone(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <label htmlFor="admin-profile-phone" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Personal Contact Phone</label>
+              <input id="admin-profile-phone" name="phone" type="text" value={phone} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setPhone(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div>
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Executive Rank / Position</label>
-              <input type="text" value={rank} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setRank(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <label htmlFor="admin-profile-rank" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Executive Rank / Position</label>
+              <input id="admin-profile-rank" name="rank" type="text" value={rank} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setRank(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
             <div className="sm:col-span-2">
-              <label className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Employee / Plantilla Clearance ID</label>
-              <input type="text" value={employeeId} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setEmployeeId(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
+              <label htmlFor="admin-profile-employee-id" className="font-mono text-xs text-[#670626] font-bold block mb-1.5 uppercase tracking-wider">Employee / Plantilla Clearance ID</label>
+              <input id="admin-profile-employee-id" name="employeeId" type="text" value={employeeId} disabled={isCliProtectedSuperAdmin || !isEditingProfile} onChange={(e) => setEmployeeId(e.target.value)} className={`${CLAY_INPUT} disabled:opacity-60 disabled:cursor-not-allowed`} />
             </div>
           </div>
         </form>
@@ -596,52 +714,95 @@ export const SettingsPage: FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             <div className={`${CLAY_WELL} p-4 space-y-2.5`}>
-              <div className="flex items-center justify-between">
-                <label className="font-mono text-sm text-[#670626] font-bold flex items-center gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="platform-broadcast-radius" className="font-mono text-sm text-[#670626] font-bold flex items-center gap-1.5">
                   <Radio className="w-4 h-4 text-[#A83B4D]" />
                   Emergency Broadcast Radius
                 </label>
-                <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-[#670626] text-[#F7F1EA] font-bold">
-                  {broadcastRadius}
+                <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-[#670626] text-[#F7F1EA] font-bold whitespace-nowrap">
+                  {formatBroadcastRadiusDisplay(broadcastRadius)}
                 </span>
               </div>
               <p className="text-xs text-[#A83B4D]">Filters resident bell pushes.</p>
               <select
+                id="platform-broadcast-radius"
+                name="broadcastRadius"
                 value={broadcastRadius}
-                onChange={(e) => setBroadcastRadius(e.target.value)}
+                onChange={(e) => setBroadcastRadius(normalizeBroadcastRadius(e.target.value))}
                 className={CLAY_SELECT}
               >
-                <option value="5km">Local Sector (5 km radius)</option>
-                <option value="15km">Katipunan Urban (15 km radius)</option>
-                <option value="30km">Municipal & Coast (30 km radius)</option>
-                <option value="wide">Province Wide (All Registered Civilians)</option>
+                {BROADCAST_RADIUS_PRESETS.map((preset) => (
+                  <option key={preset.value} value={preset.value}>
+                    {preset.optionLabel}
+                  </option>
+                ))}
+                {!BROADCAST_RADIUS_PRESETS.some((preset) => preset.value === broadcastRadius) && (
+                  <option value={broadcastRadius}>
+                    Custom ({formatBroadcastRadiusDisplay(broadcastRadius)})
+                  </option>
+                )}
               </select>
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {BROADCAST_RADIUS_PRESETS.map((preset) => {
+                  const isActive = broadcastRadius === preset.value;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => setBroadcastRadius(preset.value)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] shadow-sm'
+                          : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:bg-[#E9D9D0]'
+                      }`}
+                    >
+                      {preset.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className={`${CLAY_WELL} p-4 space-y-2.5`}>
-              <div className="flex items-center justify-between">
-                <label className="font-mono text-sm text-[#670626] font-bold flex items-center gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="platform-blur-threshold" className="font-mono text-sm text-[#670626] font-bold flex items-center gap-1.5">
                   <ShieldAlert className="w-4 h-4 text-emerald-700" />
                   Blur Threshold
                 </label>
-                <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-emerald-100 border border-emerald-700/30 text-emerald-900 font-bold">
-                  {laplacianThreshold}.0 Min
+                <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-emerald-100 border border-emerald-700/30 text-emerald-900 font-bold whitespace-nowrap">
+                  {laplacianThreshold.toFixed(1)} Min
                 </span>
               </div>
               <p className="text-xs text-[#A83B4D]">Min sharpness for photo uploads.</p>
               <input
+                id="platform-blur-threshold"
+                name="laplacianThreshold"
                 type="range"
                 min={MIN_LAPLACIAN_THRESHOLD}
-                max={MAX_LAPLACIAN_THRESHOLD}
+                max={Math.max(MAX_LAPLACIAN_THRESHOLD, laplacianThreshold)}
                 step={STEP_LAPLACIAN_THRESHOLD}
                 value={laplacianThreshold}
                 onChange={(e) => setLaplacianThreshold(Number(e.target.value))}
                 className="w-full accent-[#670626]"
               />
-              <div className="flex justify-between text-xs font-mono text-[#A83B4D]">
-                <span>Tolerant ({MIN_LAPLACIAN_THRESHOLD}.0)</span>
-                <span>Standard ({DEFAULT_LAPLACIAN_VALUE}.0)</span>
-                <span>Strict ({MAX_LAPLACIAN_THRESHOLD}.0)</span>
+              <div className="flex flex-wrap justify-between gap-1.5">
+                {LAPLACIAN_PRESETS.map((preset) => {
+                  const isActive = Math.abs(laplacianThreshold - preset.value) < 0.01;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => setLaplacianThreshold(preset.value)}
+                      className={`px-2 py-1 rounded-lg text-xs font-mono font-bold border transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] shadow-sm'
+                          : 'bg-[#F7F1EA] text-[#A83B4D] border-[#670626]/20 hover:bg-[#E9D9D0] hover:text-[#670626]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -696,25 +857,53 @@ export const SettingsPage: FC = () => {
             </div>
 
             <div className={`${CLAY_WELL} p-4 space-y-2.5`}>
-              <div className="flex items-center justify-between">
-                <label className="font-mono text-sm text-[#670626] font-bold flex items-center gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="platform-polling-rate" className="font-mono text-sm text-[#670626] font-bold flex items-center gap-1.5">
                   <Clock className="w-4 h-4 text-[#A83B4D]" />
                   Polling Rate
                 </label>
-                <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold">
+                <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-[#F7F1EA] border border-[#670626]/20 text-[#670626] font-bold whitespace-nowrap">
                   {refreshIntervalSec} Seconds
                 </span>
               </div>
               <p className="text-xs text-[#A83B4D]">Telemetry refresh interval.</p>
               <select
+                id="platform-polling-rate"
+                name="refreshIntervalSec"
                 value={refreshIntervalSec}
                 onChange={(e) => setRefreshIntervalSec(Number(e.target.value))}
                 className={CLAY_SELECT}
               >
-                <option value={3}>High Velocity (Every 3s)</option>
-                <option value={6}>Standard (Every 6s)</option>
-                <option value={12}>Battery Saver (Every 12s)</option>
+                {POLLING_RATE_PRESETS.map((preset) => (
+                  <option key={preset.value} value={preset.value}>
+                    {preset.optionLabel}
+                  </option>
+                ))}
+                {!POLLING_RATE_PRESETS.some((preset) => preset.value === refreshIntervalSec) && (
+                  <option value={refreshIntervalSec}>
+                    Custom (Every {refreshIntervalSec}s)
+                  </option>
+                )}
               </select>
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {POLLING_RATE_PRESETS.map((preset) => {
+                  const isActive = refreshIntervalSec === preset.value;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => setRefreshIntervalSec(preset.value)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#670626] text-[#F7F1EA] border-[#670626] shadow-sm'
+                          : 'bg-[#F7F1EA] text-[#670626] border-[#670626]/20 hover:bg-[#E9D9D0]'
+                      }`}
+                    >
+                      {preset.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className={`${CLAY_WELL} p-4 flex items-center justify-between gap-4`}>
@@ -804,7 +993,7 @@ export const SettingsPage: FC = () => {
                     return (
                       <tr key={log.id} className="hover:bg-[#F7F1EA]/70 transition-colors">
                         <td className="py-3.5 px-3.5 text-xs text-[#A83B4D] whitespace-nowrap">
-                          {log.timestamp ? new Date(log.timestamp).toLocaleString('en-PH') : 'Live'}
+                          {log.timestamp ? (parseUtcTimestamp(log.timestamp) ?? new Date(log.timestamp)).toLocaleString('en-PH') : 'Live'}
                         </td>
                         <td className="py-3.5 px-3.5">
                           <span className="text-[#670626] text-sm font-bold block truncate max-w-[190px]">{actorDisplay}</span>
@@ -848,6 +1037,8 @@ export const SettingsPage: FC = () => {
             <div className="flex items-center gap-2">
               <span>Show</span>
               <select
+                id="audit-page-size"
+                name="auditPageSize"
                 aria-label="Audit rows per page"
                 value={auditPageSize}
                 onChange={(e) => setAuditPageSize(Number(e.target.value))}
