@@ -284,7 +284,7 @@ using (var scope = app.Services.CreateScope())
         roboflowConfigured);
     try
     {
-        await StartupSchemaReconciler.ReconcileAsync(db, ddlLogger);
+        await StartupSchemaReconciler.PreparePreMigrationAsync(db, ddlLogger);
 
         if (db.Database.GetMigrations().Any())
         {
